@@ -1470,10 +1470,9 @@ export function SwarmDashboardPanel({
       ...DEFAULT_BOARD_MESSAGE_FILTER,
       taskId: trimmed,
     });
-    const linkInfo = buildSwarmTaskMessageLinkMap(
-      board?.recentMessages,
-      dashboard?.messageRoutes ?? null,
-    ).get(trimmed);
+    const linkInfo = buildSwarmTaskMessageLinkMap(board?.recentMessages).get(
+      trimmed,
+    );
     if (linkInfo?.latestMessageId) {
       boardJumpNonceRef.current += 1;
       setBoardJumpRequest({

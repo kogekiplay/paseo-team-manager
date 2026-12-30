@@ -142,7 +142,7 @@ export interface SwarmMessageBoardProps {
   readonly messages: readonly WorkspaceSwarmMessageSummary[];
   /** Multi-recipient routes from dashboard v1 projection (null/undefined on legacy servers). */
   readonly messageRoutes?: readonly SwarmDashboardMessageRoute[] | null;
-  /** Current board tasks used to recognize explicit task references in public body text. */
+  /** Current board tasks used to recognize explicit task references in body text. */
   readonly tasks?: readonly BoardTask[] | null;
   /**
    * The run's worker pool, from the activity store's snapshot. Turns on the participant
@@ -281,6 +281,15 @@ function parseRootCommanderIdFromScopeKey(
     return null;
   }
   return null;
+}
+
+function toggleId(
+  ids: ReadonlySet<string>,
+  id: string,
+): ReadonlySet<string> {
+  const next = new Set(ids);
+  if (!next.delete(id)) next.add(id);
+  return next;
 }
 
 function pruneCardOffsetsForVisibleOrderChange(
@@ -677,6 +686,10 @@ export const SwarmMessageBoard = memo(function SwarmMessageBoard({
   const [expandedRecipientIds, setExpandedRecipientIds] = useState<
     ReadonlySet<string>
   >(() => new Set());
+  /** The long messages shown in full, by ID so that they stay open through updates. */
+  const [expandedBodyIds, setExpandedBodyIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
   const [highlightState, setHighlightState] =
     useState<BoardMessageHighlightState>(INITIAL_BOARD_MESSAGE_HIGHLIGHT_STATE);
   const [jumpBanner, setJumpBanner] = useState<JumpFeedbackBanner | null>(null);
@@ -775,6 +788,7 @@ export const SwarmMessageBoard = memo(function SwarmMessageBoard({
     setHighlightState(INITIAL_BOARD_MESSAGE_HIGHLIGHT_STATE);
     setJumpBanner(null);
     setExpandedRecipientIds(new Set());
+    setExpandedBodyIds(new Set());
     setSuppressedFocusMemberId(null);
     listLayoutEpochRef.current += 1;
     cardLayoutVersionRef.current += 1;
@@ -881,6 +895,8 @@ export const SwarmMessageBoard = memo(function SwarmMessageBoard({
     rawSearchQuery.trim().length > SWARM_BOARD_SEARCH_MAX_LENGTH;
 
   const hasActiveFilters = activeFilterCount > 0;
+  // A search shows each message in full, or it could find one without showing why.
+  const isSearching = filterResult.normalizedQuery.length > 0;
 
   const hasPool = pool != null;
   const selectedParticipantIds =
@@ -914,7 +930,8 @@ export const SwarmMessageBoard = memo(function SwarmMessageBoard({
   ]);
   const showParticipantFilter = participantOptions.length > 0;
 
-  // Axis 1: Full geometry reset (scope/layoutMode/scrollable/empty/revoked or list unmount).
+  // Axis 1: Full geometry reset (scope/layoutMode/scrollable/empty/revoked, list unmount, or
+  // a search that opens or closes the long messages).
   const fullResetSignature = useMemo(
     () =>
       [
@@ -924,10 +941,12 @@ export const SwarmMessageBoard = memo(function SwarmMessageBoard({
         directoryRevoked ? "1" : "0",
         emptyRun ? "1" : "0",
         visibleMessageIds.length > 0 ? "1" : "0",
+        isSearching ? "1" : "0",
       ].join("|"),
     [
       directoryRevoked,
       emptyRun,
+      isSearching,
       layoutMode,
       normalizedScopeKey,
       scrollable,
@@ -1486,26 +1505,24 @@ export const SwarmMessageBoard = memo(function SwarmMessageBoard({
     },
   );
 
-  const toggleExpandedRecipients = useStableCallback((messageId: string) => {
+  /** For a card that is about to grow or shrink, which moves the ones below it. */
+  const forgetCardOffsetsBelow = (messageId: string) => {
     const idx = visibleMessageIds.indexOf(messageId);
-    if (idx >= 0) {
-      cardLayoutVersionRef.current += 1;
-      for (let i = idx + 1; i < visibleMessageIds.length; i += 1) {
-        const id = visibleMessageIds[i];
-        if (id !== undefined) {
-          cardOffsetYRef.current.delete(id);
-        }
-      }
+    if (idx < 0) return;
+    cardLayoutVersionRef.current += 1;
+    for (const id of visibleMessageIds.slice(idx + 1)) {
+      cardOffsetYRef.current.delete(id);
     }
-    setExpandedRecipientIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(messageId)) {
-        next.delete(messageId);
-      } else {
-        next.add(messageId);
-      }
-      return next;
-    });
+  };
+
+  const toggleExpandedRecipients = useStableCallback((messageId: string) => {
+    forgetCardOffsetsBelow(messageId);
+    setExpandedRecipientIds((prev) => toggleId(prev, messageId));
+  });
+
+  const toggleExpandedBody = useStableCallback((messageId: string) => {
+    forgetCardOffsetsBelow(messageId);
+    setExpandedBodyIds((prev) => toggleId(prev, messageId));
   });
 
   const handleJumpToMessage = useStableCallback((revision: number) =>
@@ -1601,9 +1618,7 @@ export const SwarmMessageBoard = memo(function SwarmMessageBoard({
             token.kind === "message"
               ? index.byRevision.get(token.revision)
               : undefined;
-          return target?.isPrivate || target?.isPrivatePlaceholder
-            ? { kind: "text", raw: token.raw }
-            : token;
+          return target?.isRedacted ? { kind: "text", raw: token.raw } : token;
         }),
         openableAgentIds: onOpenAgent
           ? entry.participantAgentIds.filter((agentId) =>
@@ -2143,6 +2158,13 @@ export const SwarmMessageBoard = memo(function SwarmMessageBoard({
               card={card}
               isHighlighted={highlightState.messageId === card.messageId}
               isExpanded={expandedRecipientIds.has(card.messageId)}
+              bodyView={
+                isSearching || !card.presentation.isLongBody
+                  ? "whole"
+                  : expandedBodyIds.has(card.messageId)
+                    ? "expanded"
+                    : "collapsed"
+              }
               theme={theme}
               styles={cardStyles}
               t={customTranslate}
@@ -2150,6 +2172,7 @@ export const SwarmMessageBoard = memo(function SwarmMessageBoard({
               onCardLayout={handleCardLayout}
               onPressParticipant={handleParticipantPress}
               onToggleRecipients={toggleExpandedRecipients}
+              onToggleBody={toggleExpandedBody}
               onJumpToMessage={handleJumpToMessage}
               onJumpToTask={onJumpToTask}
               onJumpToContract={onJumpToContract}

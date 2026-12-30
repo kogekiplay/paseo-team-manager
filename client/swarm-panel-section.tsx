@@ -49,6 +49,7 @@ import {
   type SwarmHierarchyTree,
   type SwarmPanelSubtab,
 } from "./settings-layout-model.ts";
+import { isRedactedSwarmText } from "./swarm-board-model.ts";
 import {
   SwarmTaskDependencyBadges,
   SwarmTaskMetaBadges,
@@ -3650,6 +3651,7 @@ export function SwarmPanelSection({
                   const directedTaskId = route.directedTaskId;
                   const sourceTaskId = route.sourceTaskId;
                   const isBlocker = route.isBlocker;
+                  const isRedacted = isRedactedSwarmText(msg.body);
                   return (
                     <View
                       key={`swarm-feed-${msg.messageId}`}
@@ -3696,7 +3698,14 @@ export function SwarmPanelSection({
                           <Text style={styles.mutedText}>{timeStr}</Text>
                         ) : null}
                       </View>
-                      <Text style={styles.bodyText}>{msg.body}</Text>
+                      <Text
+                        numberOfLines={3}
+                        style={isRedacted ? styles.mutedText : styles.bodyText}
+                      >
+                        {isRedacted
+                          ? ts("board.privateMessagePlaceholder")
+                          : msg.body}
+                      </Text>
                       {directedTaskId ||
                       (sourceTaskId && sourceTaskId !== directedTaskId) ? (
                         <View style={styles.pillRow}>

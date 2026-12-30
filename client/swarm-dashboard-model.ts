@@ -3,7 +3,6 @@ import type {
   SwarmChangesInput,
   SwarmChangesOutput,
   SwarmDashboardMember,
-  SwarmDashboardMessageRoute,
   SwarmDashboardProjectionV1,
   SwarmPoolDetailOutput,
   SwarmPoolProjection,
@@ -26,11 +25,7 @@ import type {
   SwarmDashboardPresenceRegistry,
   SwarmDashboardWindowRect,
 } from "./settings-layout-model.ts";
-import {
-  isSwarmBoardDefensivePrivateMessage,
-  isSwarmBoardPrivatePlaceholder,
-  type BoardMessageAudience,
-} from "./swarm-board-model.ts";
+import { isRedactedSwarmText } from "./swarm-board-model.ts";
 import { classifySwarmTaskGroup, type SwarmTaskGroupKey } from "./swarm-task-model.ts";
 
 export const SWARM_DASHBOARD_TABS = [
@@ -642,25 +637,13 @@ export interface SwarmTaskMessageLinkInfo {
   readonly latestMessageId: string;
 }
 
-function inferTaskMessageLegacyAudience(
-  msg: WorkspaceSwarmMessageSummary,
-): BoardMessageAudience {
-  if (msg.toAgentId?.trim()) return "direct";
-  if (msg.toRoleId?.trim()) return "role";
-  if (msg.toTaskId?.trim()) return "task";
-  if (msg.taskId?.trim()) return "scoped";
-  return "unknown";
-}
-
 /**
- * Indexes recent public, jumpable board messages by associated task ID
- * (`msg.taskId` and `msg.toTaskId`) so Overview task cards link straight to
- * Board filtered by that task and jump ONLY to the latest public message,
- * skipping private/directed/redacted messages (Wave 5B P1-5 / Wave 6B R2-3-P2-2).
+ * Indexes recent jumpable board messages by associated task ID (`msg.taskId` and
+ * `msg.toTaskId`) so Overview task cards link straight to Board filtered by that
+ * task and jump to the latest message. Redacted messages have nothing to jump to.
  */
 export function buildSwarmTaskMessageLinkMap(
   messages: readonly WorkspaceSwarmMessageSummary[] | null | undefined,
-  messageRoutes?: readonly SwarmDashboardMessageRoute[] | null,
 ): ReadonlyMap<string, SwarmTaskMessageLinkInfo> {
   const map = new Map<
     string,
@@ -668,15 +651,6 @@ export function buildSwarmTaskMessageLinkMap(
   >();
   if (!messages || messages.length === 0) {
     return new Map();
-  }
-  const routesById = new Map<string, SwarmDashboardMessageRoute>();
-  if (Array.isArray(messageRoutes)) {
-    for (const route of messageRoutes) {
-      const id = route.messageId?.trim();
-      if (id && !routesById.has(id)) {
-        routesById.set(id, route);
-      }
-    }
   }
   const record = (
     taskId: string | null | undefined,
@@ -701,18 +675,7 @@ export function buildSwarmTaskMessageLinkMap(
     }
   };
   for (const msg of messages) {
-    const trimmedMsgId = msg.messageId?.trim();
-    if (!trimmedMsgId) continue;
-    const route = routesById.get(trimmedMsgId) ?? null;
-    const audience: BoardMessageAudience = route
-      ? route.audience
-      : inferTaskMessageLegacyAudience(msg);
-    const isPrivate =
-      isSwarmBoardPrivatePlaceholder(msg.body) ||
-      isSwarmBoardDefensivePrivateMessage(msg, route, audience);
-    if (isPrivate) {
-      continue;
-    }
+    if (isRedactedSwarmText(msg.body)) continue;
     const sourceTaskId = msg.taskId?.trim() || null;
     const targetTaskId = msg.toTaskId?.trim() || null;
     if (sourceTaskId) {

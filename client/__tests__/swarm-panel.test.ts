@@ -1646,6 +1646,9 @@ describe("v0.17.0 Wave 3C SwarmPanelSection & SwarmLiveUpdatesBridge logic", () 
         if (specifier === "./swarm-task-model.ts") {
           return swarmTaskModelModule;
         }
+        if (specifier === "./swarm-board-model.ts") {
+          return swarmBoardModelModule;
+        }
         if (specifier === "./swarm-dashboard-model.ts") {
           return swarmDashboardModelModule;
         }
@@ -5531,6 +5534,23 @@ it("shows the parent capacity, watchdog and waiting reason and follows a blocker
   assert.deepEqual(rowStyle(), highlighted);
   press(action(view.tree, "worker"));
   assert.deepEqual(opened, ["worker"]);
+});
+
+it("shows up to three lines of each message in the feed, or why it is hidden", async () => {
+  const { mount, props } = sectionFixture();
+  const text = "Line 1\nLine 2\nLine 3\nLine 4";
+  const message = { messageId: "note", fromAgentId: "worker", fromRoleId: "backend", kind: "contract",
+    body: text, toAgentId: "root", createdAtMs: 2000 };
+  const view = mount({
+    board: { ...props.board, recentMessages: [message,
+      { ...message, messageId: "secret", body: "[REDACTED]", createdAtMs: 1000 }] },
+  });
+  await flushReact(() => press(action(view.tree, "subtabs.feed")));
+  assert.deepEqual(
+    nodes(view.tree, n => n.type === "Text" && n.props.numberOfLines === 3).map(textContent),
+    [text, "board.privateMessagePlaceholder"],
+  );
+  assert.doesNotMatch(textContent(view.tree), /REDACTED/);
 });
 
 it("refreshes stale picker candidates before selection and bounds the 32-row scroll area", async () => {

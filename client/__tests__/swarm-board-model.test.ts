@@ -27,8 +27,7 @@ import {
   formatLocalTimeHHMM,
   hasActiveBoardMessageFilter,
   isLegacySwarmAnnouncementMessage,
-  isSwarmBoardDefensivePrivateMessage,
-  isSwarmBoardPrivatePlaceholder,
+  isRedactedSwarmText,
   listBoardCollaborators,
   normalizeBoardSearchText,
   parseBoardMessageRevision,
@@ -259,7 +258,7 @@ describe("swarm-board-model (v0.20.0 Wave 2A)", () => {
     assert.equal(legacyIndex.byMessageId.get("legacy-uuid-9")?.audience, "unknown");
   });
 
-  it("filters messages by Chinese/English keywords, regex metacharacters, disambiguated names, kind, scope, task, and Graph focus member while never searching private placeholders", () => {
+  it("filters messages by Chinese/English keywords, regex metacharacters, disambiguated names, kind, scope, task, and Graph focus member while never searching redacted messages", () => {
     const tasks = [
       makeTask({ taskId: "api", ownerAgentId: "agent-worker-alpha-1111", ownerRoleId: "backend" }),
       makeTask({ taskId: "web", ownerAgentId: "agent-worker-beta-2222", ownerRoleId: "backend" }),
@@ -358,9 +357,8 @@ describe("swarm-board-model (v0.20.0 Wave 2A)", () => {
     const publicEnglishRes = filterBoardMessages(index, { query: "SMOKE TEST" });
     assert.deepEqual(publicEnglishRes.items.map((e) => e.messageId), ["message-12"]);
 
-    // R4-3-P1-1: private contract entry (message-13) MUST return 0 hits for keyword search
     const contractRes = filterBoardMessages(index, { query: "AUTH-SCHEMA" });
-    assert.equal(contractRes.matchedCount, 0);
+    assert.deepEqual(contractRes.items.map((e) => e.messageId), ["message-13"]);
 
     // Literal regex metacharacters search (never compiled as RegExp)
     const regexLiteralRes = filterBoardMessages(index, {
@@ -368,15 +366,16 @@ describe("swarm-board-model (v0.20.0 Wave 2A)", () => {
     });
     assert.deepEqual(regexLiteralRes.items.map((e) => e.messageId), ["message-10"]);
 
-    // Disambiguator tag search matches public entries only (never private contract message-13)
+    // The disambiguator tag finds everything from that member
     const alphaSearch = filterBoardMessages(index, {
       query: alphaDisambiguator,
     });
     assert.deepEqual(alphaSearch.items.map((e) => e.messageId), [
       "message-10",
+      "message-13",
     ]);
 
-    // Private placeholder body MUST NEVER be searchable by "redacted"
+    // A redacted body MUST NEVER be searchable by "redacted"
     const redactedSearch = filterBoardMessages(index, { query: "redacted" });
     assert.equal(redactedSearch.matchedCount, 0);
     // Yet message-11 is still filterable by its public kind/task metadata
@@ -580,7 +579,7 @@ describe("swarm-board-model (v0.20.0 Wave 2A)", () => {
     assert.equal(invalidRef.status, "invalid");
   });
 
-  it("builds card presentation with collapsed recipients (+N), role icons, deterministic HH:mm, taskId vs toTaskId, and private placeholders", () => {
+  it("builds card presentation with collapsed recipients (+N), role icons, deterministic HH:mm, taskId vs toTaskId, and redacted messages", () => {
     const msgDirectedMulti = makeMessage({
       messageId: "message-42",
       kind: "finding",
@@ -599,7 +598,7 @@ describe("swarm-board-model (v0.20.0 Wave 2A)", () => {
       body: "Sync complete.",
       createdAtMs: Date.UTC(2026, 5, 1, 9, 6, 0),
     });
-    const msgPrivate = makeMessage({
+    const msgRedacted = makeMessage({
       messageId: "opaque-legacy-id-abcdef123456",
       kind: "blocker",
       fromAgentId: "be-1",
@@ -639,7 +638,7 @@ describe("swarm-board-model (v0.20.0 Wave 2A)", () => {
     ]);
 
     const index = buildBoardMessageIndex(
-      [msgDirectedMulti, msgPublicScoped, msgPrivate],
+      [msgDirectedMulti, msgPublicScoped, msgRedacted],
       routes,
       [],
       displayMap,
@@ -665,8 +664,8 @@ describe("swarm-board-model (v0.20.0 Wave 2A)", () => {
     assert.equal(presDirected.recipientsTruncated, true);
     assert.equal(presDirected.sourceTaskId, "api");
     assert.equal(presDirected.targetTaskId, null);
-    assert.equal(presDirected.isPrivatePlaceholder, true);
-    assert.equal(presDirected.displayBody, null);
+    assert.equal(presDirected.isRedacted, false);
+    assert.equal(presDirected.displayBody, "Directed multi-recipient note.");
 
     const presPublic = buildBoardMessagePresentation(
       index.byMessageId.get("message-43")!,
@@ -677,335 +676,158 @@ describe("swarm-board-model (v0.20.0 Wave 2A)", () => {
       },
     );
     assert.equal(presPublic.numberLabel, "#43");
-    assert.equal(presPublic.isPrivatePlaceholder, false);
+    assert.equal(presPublic.isRedacted, false);
     assert.equal(presPublic.displayBody, "Sync complete.");
 
-    const presPrivate = buildBoardMessagePresentation(
+    const presRedacted = buildBoardMessagePresentation(
       index.byMessageId.get("opaque-legacy-id-abcdef123456")!,
       {
         agentDisplayMap: displayMap,
         formatTime: utcFormatter,
       },
     );
-    assert.equal(presPrivate.numberLabel, null);
-    assert.equal(presPrivate.canReferenceByNumber, false);
-    assert.equal(presPrivate.fallbackIdLabel, "opaque…3456");
-    assert.equal(presPrivate.timeLabel, "23:59");
-    assert.equal(presPrivate.from.iconName, "Server");
-    assert.equal(presPrivate.isPrivatePlaceholder, true);
-    assert.equal(presPrivate.displayBody, null);
-    assert.equal(presPrivate.routeDegraded, true);
+    assert.equal(presRedacted.numberLabel, null);
+    assert.equal(presRedacted.canReferenceByNumber, false);
+    assert.equal(presRedacted.fallbackIdLabel, "opaque…3456");
+    assert.equal(presRedacted.timeLabel, "23:59");
+    assert.equal(presRedacted.from.iconName, "Server");
+    assert.equal(presRedacted.isRedacted, true);
+    assert.equal(presRedacted.displayBody, null);
+    assert.equal(presRedacted.routeDegraded, true);
 
-    assert.equal(isSwarmBoardPrivatePlaceholder("[REDACTED]"), true);
-    assert.equal(isSwarmBoardPrivatePlaceholder("  [PRIVATE]  "), true);
-    assert.equal(isSwarmBoardPrivatePlaceholder("Public message"), false);
     assert.equal(resolveSwarmRoleIconName("frontend", "worker"), "Layout");
     assert.equal(resolveSwarmRoleIconName("custom", "helper"), "Sparkles");
   });
 
-  it("P1-1: defensively redacts legacy unredacted directed and contract messages before presentation and search indexing", () => {
+  it("shows directed messages and contracts, finds them by their text, and jumps to them", () => {
+    const messages = [
+      makeMessage({ messageId: "message-1", toAgentId: "fe-1", body: "Note to a member" }),
+      makeMessage({ messageId: "message-2", toRoleId: "qa", body: "Note to a role" }),
+      makeMessage({ messageId: "message-3", toTaskId: "web", body: "Note to a task" }),
+      makeMessage({ messageId: "message-4", kind: "contract", body: "Agreed fields" }),
+      // Only the route tells that these two are directed, or a contract.
+      makeMessage({ messageId: "message-5", body: "Note with a route" }),
+      makeMessage({ messageId: "message-6", body: "Agreed endpoint" }),
+      // Fields from servers without routes.
+      { ...makeMessage({ messageId: "message-7", body: "Note to tasks" }), toTaskIds: ["web"] },
+      { ...makeMessage({ messageId: "message-8", body: "Note to members" }), toAgentIds: ["fe-2"] },
+      { ...makeMessage({ messageId: "message-9", body: "Agreed schema" }), contractKey: "schema" },
+    ];
+    const route = { toAgentIds: [], recipientCount: 0, recipientsTruncated: false };
+    const index = buildBoardMessageIndex(messages, [
+      {
+        ...route,
+        messageId: "message-5",
+        revision: 5,
+        audience: "direct",
+        toAgentIds: ["fe-1"],
+        recipientCount: 1,
+      },
+      {
+        ...route,
+        messageId: "message-6",
+        revision: 6,
+        audience: "scoped",
+        contractKey: "openapi.v3",
+        contractVersion: 1,
+      },
+    ]);
+    const filter = { ...DEFAULT_BOARD_MESSAGE_FILTER, kind: "evidence" as const };
+
+    for (const { messageId, body } of messages) {
+      const entry = index.byMessageId.get(messageId)!;
+      const presentation = buildBoardMessagePresentation(entry);
+      assert.equal(presentation.isRedacted, false, body);
+      assert.equal(presentation.displayBody, body);
+      assert.deepEqual(filterBoardMessages(index, { query: body }).items, [entry]);
+
+      const jump = resolveBoardJump({ kind: "messageId", messageId }, filter, index);
+      assert.equal(jump.status, "unfiltered", body);
+      assert.deepEqual(jump.clearedFilterKeys, ["kind"]);
+    }
+    for (const query of ["openapi.v3@v1", "#6"]) {
+      assert.deepEqual(
+        filterBoardMessages(index, { query }).items.map((entry) => entry.messageId),
+        ["message-6"],
+      );
+    }
+  });
+
+  it("hides only a text that the server has redacted, and keeps it out of searches and jumps", () => {
+    for (const text of ["[REDACTED]", " [REDACTED]\n"]) assert.equal(isRedactedSwarmText(text), true);
+    for (const text of ["[PRIVATE]", "The key was [REDACTED].", "", null, undefined]) {
+      assert.equal(isRedactedSwarmText(text), false, String(text));
+    }
+
     const messages = [
       makeMessage({
-        messageId: "message-101",
-        kind: "finding",
-        fromAgentId: "be-1",
-        toAgentId: "fe-1",
-        body: "TOPSECRET_DIRECT_LEGACY_PAYLOAD",
-      }),
-      makeMessage({
-        messageId: "message-102",
-        kind: "finding",
-        fromAgentId: "be-1",
-        toRoleId: "qa",
-        body: "TOPSECRET_ROLE_LEGACY_PAYLOAD",
-      }),
-      makeMessage({
-        messageId: "message-103",
-        kind: "finding",
-        fromAgentId: "be-1",
-        toTaskId: "task-secret",
-        body: "TOPSECRET_TASK_LEGACY_PAYLOAD",
-      }),
-      makeMessage({
-        messageId: "message-104",
+        messageId: "message-30",
         kind: "contract",
         fromAgentId: "be-1",
-        body: "TOPSECRET_CONTRACT_LEGACY_PAYLOAD",
+        fromRoleId: "devops",
+        taskId: "deploy",
+        body: "[REDACTED]",
       }),
-      makeMessage({
-        messageId: "message-105",
-        kind: "finding",
-        fromAgentId: "be-1",
-        body: "TOPSECRET_DIRECT_ROUTE_PAYLOAD",
-      }),
+      makeMessage({ messageId: "message-31", body: "[PRIVATE] is a word like any other." }),
     ];
-    // Routes omit 101-103 (legacy server degradation) and mark 105 as direct
-    const routes: SwarmDashboardMessageRoute[] = [
+    const route = { toAgentIds: [], recipientCount: 0, recipientsTruncated: false };
+    const index = buildBoardMessageIndex(messages, [
       {
-        messageId: "message-104",
-        revision: 104,
-        toAgentIds: [],
-        audience: "scoped",
-        recipientCount: 0,
-        recipientsTruncated: false,
-      },
-      {
-        messageId: "message-105",
-        revision: 105,
-        toAgentIds: ["fe-1"],
-        audience: "direct",
-        recipientCount: 1,
-        recipientsTruncated: false,
-      },
-    ];
-
-    const index = buildBoardMessageIndex(messages, routes);
-    for (const id of [
-      "message-101",
-      "message-102",
-      "message-103",
-      "message-104",
-      "message-105",
-    ]) {
-      const entry = index.byMessageId.get(id)!;
-      assert.equal(entry.isPrivate, true, `${id} must be marked isPrivate=true`);
-      assert.equal(entry.isPrivatePlaceholder, true);
-      assert.equal(entry.message.body.includes("TOPSECRET"), false);
-      assert.equal(entry.searchableText.includes("topsecret"), false);
-      const pres = buildBoardMessagePresentation(entry);
-      assert.equal(pres.isPrivate, true);
-      assert.equal(pres.isPrivatePlaceholder, true);
-      assert.equal(pres.displayBody, null);
-    }
-
-    // Searching any leaked plaintext keyword MUST return 0 hits!
-    for (const secret of [
-      "TOPSECRET_DIRECT_LEGACY_PAYLOAD",
-      "TOPSECRET_ROLE_LEGACY_PAYLOAD",
-      "TOPSECRET_TASK_LEGACY_PAYLOAD",
-      "TOPSECRET_CONTRACT_LEGACY_PAYLOAD",
-      "TOPSECRET_DIRECT_ROUTE_PAYLOAD",
-      "TOPSECRET",
-    ]) {
-      assert.equal(
-        filterBoardMessages(index, { query: secret }).matchedCount,
-        0,
-        `Search for "${secret}" must return 0 hits`,
-      );
-    }
-  });
-
-  it("P1-3: blocks #N and messageId jumps targeting private/redacted messages without clearing active filters", () => {
-    const messages = [
-      makeMessage({
-        messageId: "message-30",
-        kind: "finding",
-        fromAgentId: "be-1",
-        toAgentId: "fe-1",
-        body: "Secret directed payload",
-      }),
-      makeMessage({
-        messageId: "message-31",
-        kind: "evidence",
-        fromAgentId: "cmd-1",
-        body: "Public announcement",
-      }),
-    ];
-    const routes: SwarmDashboardMessageRoute[] = [
-      {
+        ...route,
         messageId: "message-30",
         revision: 30,
-        toAgentIds: ["fe-1"],
-        audience: "direct",
-        recipientCount: 1,
-        recipientsTruncated: false,
+        audience: "scoped",
+        contractKey: "openapi.v3",
+        contractVersion: 1,
       },
-      {
-        messageId: "message-31",
-        revision: 31,
-        toAgentIds: [],
-        audience: "announcement",
-        recipientCount: 0,
-        recipientsTruncated: false,
-      },
-    ];
-    const index = buildBoardMessageIndex(messages, routes);
-    const activeFilter = {
+      { ...route, messageId: "message-31", revision: 31, audience: "announcement" },
+    ]);
+    const [redacted, plain] = index.entries.map((entry) => buildBoardMessagePresentation(entry));
+    assert.equal(redacted!.isRedacted, true);
+    assert.equal(redacted!.displayBody, null);
+    assert.equal(plain!.isRedacted, false);
+    assert.equal(plain!.displayBody, messages[1]!.body);
+
+    for (const query of ["redacted", "openapi.v3", "@v1", "#30", "be-1", "devops", "deploy"]) {
+      assert.equal(filterBoardMessages(index, { query }).matchedCount, 0, query);
+    }
+    // The card itself stays, so the other filters still list it.
+    assert.deepEqual(
+      filterBoardMessages(index, { query: "   ", kind: "contract" }).items.map((e) => e.messageId),
+      ["message-30"],
+    );
+
+    const filter = {
       ...DEFAULT_BOARD_MESSAGE_FILTER,
-      query: "announcement",
-      kind: "evidence" as const,
+      query: "word",
+      kind: "finding" as const,
       scope: "announcement" as const,
     };
-
-    const byRev = resolveBoardJump(
+    for (const target of [
       { kind: "message", revision: 30 },
-      activeFilter,
-      index,
-    );
-    assert.equal(byRev.status, "blocked");
-    assert.equal(byRev.targetMessageId, "message-30");
-    assert.deepEqual(byRev.clearedFilterKeys, []);
-    assert.equal(byRev.previousFilter, null);
-    assert.deepEqual(byRev.nextFilter, activeFilter);
-
-    const byId = resolveBoardJump(
       { kind: "messageId", messageId: "message-30" },
-      activeFilter,
-      index,
-    );
-    assert.equal(byId.status, "blocked");
-    assert.deepEqual(byId.clearedFilterKeys, []);
-    assert.deepEqual(byId.nextFilter, activeFilter);
+    ] as const) {
+      const jump = resolveBoardJump(target, filter, index);
+      assert.equal(jump.status, "blocked");
+      assert.equal(jump.targetMessageId, "message-30");
+      assert.deepEqual(jump.clearedFilterKeys, []);
+      assert.equal(jump.previousFilter, null);
+      assert.deepEqual(jump.nextFilter, filter);
+    }
   });
 
-  it("R2-3-P1-1 & #3: combines all route and summary directed evidence across scoped+toRoleId, unknown+toAgentIds, and legacy toTaskIds/toAgentIds/toRoleId/toTaskId", () => {
-    const legacyWithTaskIds = {
-      ...makeMessage({
-        messageId: "message-203",
-        kind: "finding",
-        fromAgentId: "be-1",
-        taskId: "api",
-        body: "LEAKED_LEGACY_TOTASKIDS_SECRET",
-      }),
-      toTaskIds: ["task-target-9"],
-    } as WorkspaceSwarmMessageSummary;
-    const legacyWithAgentIds = {
-      ...makeMessage({
-        messageId: "message-204",
-        kind: "finding",
-        fromAgentId: "be-1",
-        body: "LEAKED_LEGACY_TOAGENTIDS_SECRET",
-      }),
-      toAgentIds: ["fe-2"],
-    } as WorkspaceSwarmMessageSummary;
-
-    const messages: WorkspaceSwarmMessageSummary[] = [
-      // Combo 1: audience "scoped" with non-empty msg.toRoleId
-      makeMessage({
-        messageId: "message-201",
-        kind: "finding",
-        fromAgentId: "be-1",
-        toRoleId: "reviewer",
-        taskId: "api",
-        body: "LEAKED_SCOPED_TOROLE_SECRET",
-      }),
-      // Combo 2: audience "unknown" with non-empty route.toAgentIds
-      makeMessage({
-        messageId: "message-202",
-        kind: "finding",
-        fromAgentId: "be-1",
-        body: "LEAKED_UNKNOWN_ROUTE_AGENTS_SECRET",
-      }),
-      // Combo 3: legacy/extra directed fields (toTaskIds, toAgentIds, toRoleId, toTaskId)
-      legacyWithTaskIds,
-      legacyWithAgentIds,
-      makeMessage({
-        messageId: "message-205",
-        kind: "finding",
-        fromAgentId: "be-1",
-        toTaskId: "task-secret",
-        body: "LEAKED_SCOPED_TOTASKID_SECRET",
-      }),
-      // Control: plain public task-scoped message without any directed target remains public
-      makeMessage({
-        messageId: "message-206",
-        kind: "evidence",
-        fromAgentId: "be-1",
-        taskId: "api",
-        body: "PUBLIC_SCOPED_PROGRESS_NOTE",
-      }),
-    ];
-
-    const routes: SwarmDashboardMessageRoute[] = [
-      {
-        messageId: "message-201",
-        revision: 201,
-        toAgentIds: [],
-        audience: "scoped",
-        recipientCount: 0,
-        recipientsTruncated: false,
-      },
-      {
-        messageId: "message-202",
-        revision: 202,
-        toAgentIds: ["fe-1"],
-        audience: "unknown",
-        recipientCount: 1,
-        recipientsTruncated: false,
-      },
-      {
-        messageId: "message-205",
-        revision: 205,
-        toAgentIds: [],
-        audience: "scoped",
-        recipientCount: 0,
-        recipientsTruncated: false,
-      },
-      {
-        messageId: "message-206",
-        revision: 206,
-        toAgentIds: [],
-        audience: "scoped",
-        recipientCount: 0,
-        recipientsTruncated: false,
-      },
-    ];
-
-    const index = buildBoardMessageIndex(messages, routes);
-    const activeFilter = {
-      ...DEFAULT_BOARD_MESSAGE_FILTER,
-      kind: "evidence" as const,
+  it("calls a text long once it has more than 300 characters or 6 lines", () => {
+    const isLong = (body: string) => {
+      const [entry] = buildBoardMessageIndex([makeMessage({ messageId: "message-1", body })]).entries;
+      return buildBoardMessagePresentation(entry!).isLongBody;
     };
-
-    for (const [id, rev, secret] of [
-      ["message-201", 201, "LEAKED_SCOPED_TOROLE_SECRET"],
-      ["message-202", 202, "LEAKED_UNKNOWN_ROUTE_AGENTS_SECRET"],
-      ["message-203", 203, "LEAKED_LEGACY_TOTASKIDS_SECRET"],
-      ["message-204", 204, "LEAKED_LEGACY_TOAGENTIDS_SECRET"],
-      ["message-205", 205, "LEAKED_SCOPED_TOTASKID_SECRET"],
-    ] as const) {
-      const entry = index.byMessageId.get(id)!;
-      assert.equal(entry.isPrivate, true, `${id} must be private`);
-      assert.equal(entry.isPrivatePlaceholder, true, `${id} must be redacted`);
-      const pres = buildBoardMessagePresentation(entry);
-      assert.equal(pres.isPrivate, true);
-      assert.equal(pres.displayBody, null);
-
-      // Search must return 0 hits for leaked secret body
-      assert.equal(filterBoardMessages(index, { query: secret }).matchedCount, 0);
-
-      // Both #N and messageId jumps MUST return blocked and preserve kind filter
-      const revJump = resolveBoardJump(
-        { kind: "message", revision: rev },
-        activeFilter,
-        index,
-      );
-      assert.equal(revJump.status, "blocked");
-      assert.deepEqual(revJump.clearedFilterKeys, []);
-      assert.deepEqual(revJump.nextFilter, activeFilter);
-
-      const idJump = resolveBoardJump(
-        { kind: "messageId", messageId: id },
-        activeFilter,
-        index,
-      );
-      assert.equal(idJump.status, "blocked");
-      assert.deepEqual(idJump.clearedFilterKeys, []);
-      assert.deepEqual(idJump.nextFilter, activeFilter);
-    }
-
-    // Control: plain public task-scoped message stays public & searchable
-    const publicEntry = index.byMessageId.get("message-206")!;
-    assert.equal(publicEntry.isPrivate, false);
-    assert.equal(
-      buildBoardMessagePresentation(publicEntry).displayBody,
-      "PUBLIC_SCOPED_PROGRESS_NOTE",
-    );
-    assert.equal(
-      filterBoardMessages(index, { query: "PUBLIC_SCOPED_PROGRESS_NOTE" })
-        .matchedCount,
-      1,
-    );
+    const lines = (count: number) => Array.from({ length: count }, (_, i) => `${i + 1}`).join("\n");
+    assert.equal(isLong("字".repeat(300)), false);
+    assert.equal(isLong("字".repeat(301)), true);
+    assert.equal(isLong(lines(6)), false);
+    assert.equal(isLong(`${lines(6)}\n\n`), false);
+    assert.equal(isLong(lines(7)), true);
+    assert.equal(isLong("[REDACTED]"), false);
   });
 
   it("P2-3: enforces strict contiguous literal substring matching for multi-word search queries", () => {
@@ -1050,180 +872,6 @@ describe("swarm-board-model (v0.20.0 Wave 2A)", () => {
         (e) => e.messageId,
       ),
       ["message-50"],
-    );
-  });
-
-  it("R3-3-P1-1: defensively redacts scoped finding with route.contractKey or msg.contractKey while preserving plain public scoped updates", () => {
-    const legacyMsgWithContractKey = {
-      ...makeMessage({
-        messageId: "message-302",
-        kind: "finding",
-        fromAgentId: "be-1",
-        taskId: "api",
-        body: "LEAKED_LEGACY_MSG_CONTRACT_KEY_SECRET",
-      }),
-      contractKey: "schema.legacy",
-    } as WorkspaceSwarmMessageSummary;
-
-    const messages: WorkspaceSwarmMessageSummary[] = [
-      makeMessage({
-        messageId: "message-301",
-        kind: "finding",
-        fromAgentId: "be-1",
-        taskId: "api",
-        body: "LEAKED_ROUTE_CONTRACT_KEY_SECRET",
-      }),
-      legacyMsgWithContractKey,
-      makeMessage({
-        messageId: "message-303",
-        kind: "finding",
-        fromAgentId: "be-1",
-        taskId: "api",
-        body: "PUBLIC_PLAIN_SCOPED_PROGRESS_UPDATE",
-      }),
-      makeMessage({
-        messageId: "message-304",
-        kind: "evidence",
-        fromAgentId: "be-1",
-        taskId: "api",
-        body: "Visible evidence anchor",
-      }),
-    ];
-
-    const routes: SwarmDashboardMessageRoute[] = [
-      {
-        messageId: "message-301",
-        revision: 301,
-        toAgentIds: [],
-        audience: "scoped",
-        recipientCount: 0,
-        recipientsTruncated: false,
-        contractKey: "openapi.v3",
-        contractVersion: 1,
-      },
-      {
-        messageId: "message-303",
-        revision: 303,
-        toAgentIds: [],
-        audience: "scoped",
-        recipientCount: 0,
-        recipientsTruncated: false,
-      },
-      {
-        messageId: "message-304",
-        revision: 304,
-        toAgentIds: [],
-        audience: "scoped",
-        recipientCount: 0,
-        recipientsTruncated: false,
-      },
-    ];
-
-    assert.equal(
-      isSwarmBoardDefensivePrivateMessage(messages[0]!, routes[0]!, "scoped"),
-      true,
-    );
-    assert.equal(
-      isSwarmBoardDefensivePrivateMessage(messages[1]!, null, "scoped"),
-      true,
-    );
-    assert.equal(
-      isSwarmBoardDefensivePrivateMessage(messages[2]!, routes[1]!, "scoped"),
-      false,
-    );
-
-    const index = buildBoardMessageIndex(messages, routes);
-    const activeFilter = {
-      ...DEFAULT_BOARD_MESSAGE_FILTER,
-      kind: "evidence" as const,
-    };
-
-    for (const [id, rev, secret] of [
-      ["message-301", 301, "LEAKED_ROUTE_CONTRACT_KEY_SECRET"],
-      ["message-302", 302, "LEAKED_LEGACY_MSG_CONTRACT_KEY_SECRET"],
-    ] as const) {
-      const entry = index.byMessageId.get(id)!;
-      assert.equal(entry.isPrivate, true, `${id} must be redacted`);
-      assert.equal(entry.isPrivatePlaceholder, true);
-      assert.equal(entry.message.body.includes(secret), false);
-      assert.equal(buildBoardMessagePresentation(entry).displayBody, null);
-      assert.equal(filterBoardMessages(index, { query: secret }).matchedCount, 0);
-
-      const byRev = resolveBoardJump(
-        { kind: "message", revision: rev },
-        activeFilter,
-        index,
-      );
-      assert.equal(byRev.status, "blocked");
-      assert.deepEqual(byRev.clearedFilterKeys, []);
-      assert.deepEqual(byRev.nextFilter, activeFilter);
-
-      const byId = resolveBoardJump(
-        { kind: "messageId", messageId: id },
-        activeFilter,
-        index,
-      );
-      assert.equal(byId.status, "blocked");
-      assert.deepEqual(byId.clearedFilterKeys, []);
-      assert.deepEqual(byId.nextFilter, activeFilter);
-    }
-
-    // Control: plain public scoped finding without contractKey remains visible, searchable, and jumpable
-    const publicEntry = index.byMessageId.get("message-303")!;
-    assert.equal(publicEntry.isPrivate, false);
-    assert.equal(publicEntry.isPrivatePlaceholder, false);
-    assert.equal(
-      buildBoardMessagePresentation(publicEntry).displayBody,
-      "PUBLIC_PLAIN_SCOPED_PROGRESS_UPDATE",
-    );
-    assert.equal(
-      filterBoardMessages(index, { query: "PUBLIC_PLAIN_SCOPED_PROGRESS_UPDATE" })
-        .matchedCount,
-      1,
-    );
-    const publicJump = resolveBoardJump(
-      { kind: "message", revision: 303 },
-      activeFilter,
-      index,
-    );
-    assert.equal(publicJump.status, "unfiltered");
-    assert.equal(publicJump.targetMessageId, "message-303");
-
-    // R4-3-P1-1: Private/redacted entries MUST return 0 hits for ANY keyword search
-    // (contractKey, contractKey@v1, contractVersion, #301, sender, task), while empty-query
-    // filters still show placeholders and public keyword search remains intact.
-    assert.equal(index.byMessageId.get("message-301")?.searchableText, "");
-    assert.equal(index.byMessageId.get("message-302")?.searchableText, "");
-    for (const privateMetadataQuery of [
-      "openapi.v3",
-      "openapi.v3@v1",
-      "@v1",
-      "v1",
-      "#301",
-      "#302",
-      "schema.legacy",
-    ]) {
-      assert.equal(
-        filterBoardMessages(index, { query: privateMetadataQuery }).matchedCount,
-        0,
-        `Private metadata query "${privateMetadataQuery}" must return 0 hits`,
-      );
-    }
-    // Public entry search by body, revision #303, and taskId still matches only public entries
-    assert.deepEqual(
-      filterBoardMessages(index, { query: "#303" }).items.map((e) => e.messageId),
-      ["message-303"],
-    );
-    assert.deepEqual(
-      filterBoardMessages(index, { query: "api" }).items.map((e) => e.messageId),
-      ["message-303", "message-304"],
-    );
-    // Empty query keeps private placeholder cards visible under kind/scope filters
-    assert.deepEqual(
-      filterBoardMessages(index, { query: "   ", kind: "finding" }).items.map(
-        (e) => e.messageId,
-      ),
-      ["message-301", "message-302", "message-303"],
     );
   });
 

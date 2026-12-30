@@ -17,6 +17,8 @@ export type VChild = VNode | string | number | boolean | null | undefined;
 
 interface HarnessState {
   windowDimensions: { width: number; height: number };
+  /** The text size of the system. */
+  fontScale: number;
   rpcHandler: (rpcDef: unknown, input: unknown) => Promise<unknown>;
   tabStateStore: Map<string, unknown>;
   toastCalls: Array<{ message: string; variant: string | undefined }>;
@@ -27,6 +29,7 @@ interface HarnessState {
 function createHarnessState(): HarnessState {
   return {
     windowDimensions: { width: 1200, height: 800 },
+    fontScale: 1,
     rpcHandler: async () => ({}),
     tabStateStore: new Map(),
     toastCalls: [],
@@ -251,6 +254,7 @@ export function createRenderer(globals?: Props) {
     View: "View", Text: "Text", Pressable: "Pressable", ScrollView: "ScrollView", TextInput: "TextInput",
     StyleSheet: { create: (styles: unknown) => styles, hairlineWidth: 1 },
     useWindowDimensions: () => state.windowDimensions,
+    PixelRatio: { getFontScale: () => state.fontScale },
     AppState: {
       currentState: "active",
       addEventListener(name: string, fn: Function) {

@@ -3,24 +3,28 @@ import {
   type PluginSurfaceProps,
 } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { memo, useCallback } from "react";
+import { memo, useCallback, useState } from "react";
 import {
+  PixelRatio,
   Pressable,
   StyleSheet,
   Text,
   View,
   type LayoutChangeEvent,
 } from "react-native";
-import type {
-  BoardMessageKindFilter,
-  BoardMessagePresentation,
-  BoardParticipantDisplay,
-  BoardReferenceToken,
-  BoardTaskCounts,
+import {
+  SWARM_BOARD_COLLAPSED_BODY_LINES,
+  type BoardMessageKindFilter,
+  type BoardMessagePresentation,
+  type BoardParticipantDisplay,
+  type BoardReferenceToken,
+  type BoardTaskCounts,
 } from "./swarm-board-model.ts";
 import { swarmMessages } from "./swarm-translations.ts";
 
 type PluginTheme = PluginSurfaceProps["theme"];
+
+const BODY_LINE_HEIGHT = 18;
 
 export type SwarmMessageBoardTranslator = (
   key: string,
@@ -187,7 +191,7 @@ export function createMessageCardStyles(theme: PluginTheme, compact: boolean) {
     bodyText: {
       color: theme.colors.foreground,
       fontSize: 12.5,
-      lineHeight: 18,
+      lineHeight: BODY_LINE_HEIGHT,
     },
     inlineReferenceLink: {
       color: theme.colors.accent,
@@ -216,6 +220,20 @@ export function createMessageCardStyles(theme: PluginTheme, compact: boolean) {
       alignItems: "center",
       flexWrap: "wrap",
       gap: 6,
+      // As high as the button for the text, so that a card without one is no lower.
+      minHeight: 18,
+    },
+    bodyToggle: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 2,
+      height: 18,
+      marginLeft: "auto",
+    },
+    bodyToggleText: {
+      color: theme.colors.foreground,
+      fontSize: 11,
+      fontWeight: "700",
     },
     mutedText: {
       color: theme.colors.foregroundMuted,
@@ -234,7 +252,7 @@ interface MessageCardTaskCounts extends BoardTaskCounts {
 export interface SwarmMessageCardModel {
   readonly messageId: string;
   readonly presentation: BoardMessagePresentation;
-  /** The text in parts. A reference to a private message is plain text. */
+  /** The text in parts. A reference to a redacted message is plain text. */
   readonly bodyTokens: readonly BoardReferenceToken[];
   /** The participants whose session a press opens. For the others it sets the filter. */
   readonly openableAgentIds: readonly string[];
@@ -248,6 +266,8 @@ export interface SwarmMessageCardProps {
   readonly isHighlighted: boolean;
   /** Whether all recipients are listed instead of the first few. */
   readonly isExpanded: boolean;
+  /** How much of the text is there. A "whole" one can't be collapsed. */
+  readonly bodyView: "whole" | "collapsed" | "expanded";
   readonly theme: PluginTheme;
   readonly styles: ReturnType<typeof createMessageCardStyles>;
   /** Replaces the texts, as on the board. */
@@ -256,6 +276,7 @@ export interface SwarmMessageCardProps {
   readonly onCardLayout: (messageId: string, y: number) => void;
   readonly onPressParticipant: (participant: BoardParticipantDisplay) => void;
   readonly onToggleRecipients: (messageId: string) => void;
+  readonly onToggleBody: (messageId: string) => void;
   readonly onJumpToMessage: (revision: number) => void;
   readonly onJumpToTask: ((taskId: string) => void) | undefined;
   readonly onJumpToContract:
@@ -267,6 +288,7 @@ export const SwarmMessageCard = memo(function SwarmMessageCard({
   card,
   isHighlighted,
   isExpanded,
+  bodyView,
   theme,
   styles,
   t,
@@ -274,6 +296,7 @@ export const SwarmMessageCard = memo(function SwarmMessageCard({
   onCardLayout,
   onPressParticipant,
   onToggleRecipients,
+  onToggleBody,
   onJumpToMessage,
   onJumpToTask,
   onJumpToContract,
@@ -288,6 +311,17 @@ export const SwarmMessageCard = memo(function SwarmMessageCard({
     },
     [messageId, onAttach],
   );
+
+  // On a wide screen, a text that counts as long can still fit. Then there is nothing to open.
+  const [bodyFits, setBodyFits] = useState(false);
+  const handleBodyLayout = (event: LayoutChangeEvent) => {
+    const fontScale = Math.min(1, PixelRatio.getFontScale());
+    setBodyFits(
+      event.nativeEvent.layout.height <
+        (SWARM_BOARD_COLLAPSED_BODY_LINES - 0.5) * BODY_LINE_HEIGHT * fontScale,
+    );
+  };
+  const isBodyExpanded = bodyView === "expanded";
 
   const displayedRecipients = isExpanded
     ? presentation.recipients
@@ -555,8 +589,8 @@ export const SwarmMessageCard = memo(function SwarmMessageCard({
         </Text>
       ) : null}
 
-      {/* Body: Private Placeholder OR Tokenized Public Text */}
-      {presentation.isPrivatePlaceholder ? (
+      {/* Body: why it is hidden OR the text with its references */}
+      {presentation.isRedacted ? (
         <View
           style={styles.privatePlaceholderBox}
           testID={`board-message-private-${messageId}`}
@@ -568,6 +602,12 @@ export const SwarmMessageCard = memo(function SwarmMessageCard({
         </View>
       ) : (
         <Text
+          numberOfLines={
+            bodyView === "collapsed"
+              ? SWARM_BOARD_COLLAPSED_BODY_LINES
+              : undefined
+          }
+          onLayout={presentation.isLongBody ? handleBodyLayout : undefined}
           style={styles.bodyText}
           testID={`board-message-body-${messageId}`}
         >
@@ -606,8 +646,11 @@ export const SwarmMessageCard = memo(function SwarmMessageCard({
         </Text>
       )}
 
-      {/* Footer Row: Source Task / Target Task / Contract Pills */}
-      {showSourceTaskPill || showTargetTaskPill || showContractPill ? (
+      {/* Footer Row: Source Task / Target Task / Contract Pills + Show more or less */}
+      {showSourceTaskPill ||
+      showTargetTaskPill ||
+      showContractPill ||
+      bodyView !== "whole" ? (
         <View style={styles.footerRow}>
           {showSourceTaskPill && presentation.sourceTaskId ? (
             <Pressable
@@ -674,6 +717,30 @@ export const SwarmMessageCard = memo(function SwarmMessageCard({
                       contractKey: presentation.contractKey,
                     })}
               </Text>
+            </Pressable>
+          ) : null}
+
+          {bodyView !== "whole" && !bodyFits ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityState={{ expanded: isBodyExpanded }}
+              hitSlop={6}
+              onPress={() => onToggleBody(messageId)}
+              style={styles.bodyToggle}
+              testID={`board-message-toggle-${messageId}`}
+            >
+              <Text style={styles.bodyToggleText}>
+                {translate(
+                  isBodyExpanded
+                    ? "board.messageCollapseAction"
+                    : "board.messageExpandAction",
+                )}
+              </Text>
+              <Icon
+                name={isBodyExpanded ? "ChevronUp" : "ChevronDown"}
+                size={12}
+                color={theme.colors.foregroundMuted}
+              />
             </Pressable>
           ) : null}
         </View>

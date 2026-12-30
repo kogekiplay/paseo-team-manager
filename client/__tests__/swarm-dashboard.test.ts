@@ -4192,12 +4192,9 @@ function dashboardScenario() {
     }
     return { view, get, find, button, tap, layout, wrapper, switchRun };
   }
-  function addMessage(privateRoute = false) {
-    Object.assign(board, { recentMessages: [{ ...messages[0], taskId: "task" }] });
-    Object.assign(dashboard, { messageRoutes: [{
-      ...messageRoutes[0], audience: privateRoute ? "direct" : "scoped",
-      toAgentIds: privateRoute ? ["root"] : [], recipientCount: privateRoute ? 1 : 0,
-    }] });
+  function addMessage(message: Record<string, unknown> = {}) {
+    Object.assign(board, { recentMessages: [{ ...messages[0], taskId: "task", ...message }] });
+    Object.assign(dashboard, { messageRoutes });
   }
   return { ...workspace, board, dashboard, props, mount, scrolls, addMessage };
 }
@@ -4365,9 +4362,31 @@ describe("dashboard navigation and live updates", () => {
     }
   });
 
-  it("skips task messages marked private only by the directory route and disables a revoked owner", async () => {
+  it("shows up to three lines of each message and contract on the overview, or why it is hidden", async () => {
+    const { mount, addMessage, board } = dashboardScenario();
+    const text = "Line 1\nLine 2\nLine 3\nLine 4";
+    addMessage({ body: text, toAgentId: "worker" });
+    const [message] = board.recentMessages as readonly object[];
+    const contract = {
+      contractKey: "api", version: 1, status: "accepted", summary: text, taskId: null, breaking: false,
+      updatedAtMs: 1000,
+    };
+    Object.assign(board, {
+      recentMessages: [message, { ...message, messageId: "secret", body: "[REDACTED]" }],
+      contracts: [contract, { ...contract, version: 2, summary: "[REDACTED]" }],
+    });
+    const { view } = mount();
+    await flushDashMicrotasks();
+    const texts = collectNodesByPredicate(view.tree, node =>
+      node.type === "Text" && node.props.numberOfLines === 3).map(textContent);
+    const placeholder = "board.privateMessagePlaceholder";
+    assert.deepEqual(texts, [text, placeholder, text, placeholder]);
+    assert.doesNotMatch(textContent(view.tree), /REDACTED/);
+  });
+
+  it("skips redacted task messages and disables a revoked owner", async () => {
     const { mount, addMessage, dashboard, board, scrolls, samples } = dashboardScenario();
-    addMessage(true);
+    addMessage({ body: "[REDACTED]" });
     const { messages, messageRoutes } = samples.SwarmMessageBoard[1];
     Object.assign(board, {
       recentMessages: [

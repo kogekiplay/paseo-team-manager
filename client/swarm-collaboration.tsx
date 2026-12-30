@@ -20,6 +20,7 @@ import { compareBy, compareProps } from "./stable-data.ts";
 import { useStableCallback, useStableMemo } from "./stable-hooks.ts";
 import {
   buildBoardFileOccupancy,
+  isRedactedSwarmText,
   listBoardCollaborators,
   resolveBoardParticipantDisplay,
   type BoardAgentDisplayMap,
@@ -299,6 +300,23 @@ function createStyles(theme: PluginTheme) {
   });
 }
 
+/** The start of a message or contract, or why it is hidden. The message board has all of it. */
+function renderText(
+  text: string,
+  placeholder: string,
+  styles: ReturnType<typeof createStyles>,
+) {
+  const isRedacted = isRedactedSwarmText(text);
+  return (
+    <Text
+      numberOfLines={3}
+      style={isRedacted ? styles.mutedText : styles.bodyText}
+    >
+      {isRedacted ? placeholder : text}
+    </Text>
+  );
+}
+
 interface CollaborationPartProps {
   readonly theme: PluginTheme;
   readonly styles: ReturnType<typeof createStyles>;
@@ -388,9 +406,9 @@ const ContractCard = memo(function ContractCard({
         ) : null}
       </View>
 
-      {contract.summary ? (
-        <Text style={styles.bodyText}>{contract.summary}</Text>
-      ) : null}
+      {contract.summary
+        ? renderText(contract.summary, t("board.privateMessagePlaceholder"), styles)
+        : null}
     </View>
   );
 });
@@ -845,7 +863,7 @@ const CollaborationMessage = memo(function CollaborationMessage({
         {timeStr ? <Text style={styles.mutedText}>{timeStr}</Text> : null}
       </View>
 
-      <Text style={styles.bodyText}>{message.body}</Text>
+      {renderText(message.body, t("board.privateMessagePlaceholder"), styles)}
 
       {showDirectedTaskPill || showSourceTaskPill ? (
         <View style={styles.titleRow}>

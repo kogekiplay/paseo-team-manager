@@ -24,26 +24,19 @@ import { buildSwarmTaskCollaboration } from "./swarm-task-model.ts";
  * - Message `#N` numbers come ONLY from server `route.revision` or an exact
  *   positive safe-integer `^message-([1-9][0-9]*)$` match (never array index
  *   or `eventSeq`).
- * - Redacted / private placeholder markers are NEVER indexed for search and
- *   NEVER surfaced as raw body text.
+ * - A redacted text is NEVER indexed for search and NEVER surfaced as raw body
+ *   text. Every other text is shown, no matter whom the message is for.
  * - The server uses "claim" for both a held file and a seat in a task. Files count
  *   toward `claimCount`, seats toward `participantCount` and `submittedCount`.
  */
 
 export const SWARM_BOARD_SEARCH_MAX_LENGTH = 128;
 export const SWARM_BOARD_DEFAULT_COLLAPSED_RECIPIENT_LIMIT = 2;
-export const SWARM_BOARD_REDACTED_MARKER = "[REDACTED]";
-export const SWARM_BOARD_PRIVATE_PLACEHOLDER_MARKERS: readonly string[] =
-  Object.freeze([
-    "[REDACTED]",
-    "[PRIVATE]",
-    "[PRIVATE_MESSAGE]",
-    "[REDACTED_PRIVATE]",
-  ]);
-
-const PRIVATE_MARKER_SET: ReadonlySet<string> = new Set(
-  SWARM_BOARD_PRIVATE_PLACEHOLDER_MARKERS,
-);
+/** A longer text starts out with this many lines. */
+export const SWARM_BOARD_COLLAPSED_BODY_LINES = 6;
+const COLLAPSED_BODY_MAX_LENGTH = 300;
+/** What the server sends in place of a text that may contain a secret. */
+const REDACTED_TEXT = "[REDACTED]";
 
 const MESSAGE_ID_REVISION_RE = /^message-([1-9][0-9]*)$/;
 
@@ -121,8 +114,7 @@ export interface BoardMessageEntry {
   readonly createdAtMs: number;
   readonly participantAgentIds: readonly string[];
   readonly relatedTaskIds: readonly string[];
-  readonly isPrivate: boolean;
-  readonly isPrivatePlaceholder: boolean;
+  readonly isRedacted: boolean;
   readonly routeDegraded: boolean;
   readonly searchableText: string;
 }
@@ -283,9 +275,11 @@ export interface BoardMessagePresentation {
   readonly targetTaskId: string | null;
   readonly contractKey: string | null;
   readonly contractVersion: number | null;
-  readonly isPrivate: boolean;
-  readonly isPrivatePlaceholder: boolean;
+  readonly isRedacted: boolean;
+  /** Null when the text is redacted. */
   readonly displayBody: string | null;
+  /** Whether the text is too long to show all of it from the start. */
+  readonly isLongBody: boolean;
   readonly routeDegraded: boolean;
 }
 
@@ -366,11 +360,16 @@ function matchesAnyMember(
   return !selectedIds?.length || selectedIds.some((id) => memberIds.includes(id));
 }
 
-export function isSwarmBoardPrivatePlaceholder(
-  body: string | null | undefined,
-): boolean {
-  if (typeof body !== "string") return false;
-  return PRIVATE_MARKER_SET.has(body.trim());
+/** Whether the server has replaced a message or contract, as it may contain a secret. */
+export function isRedactedSwarmText(text: string | null | undefined): boolean {
+  return text?.trim() === REDACTED_TEXT;
+}
+
+function isLongBody(body: string): boolean {
+  return (
+    body.length > COLLAPSED_BODY_MAX_LENGTH ||
+    body.trimEnd().split("\n").length > SWARM_BOARD_COLLAPSED_BODY_LINES
+  );
 }
 
 function hasNonEmptyIdList(value: unknown): boolean {
@@ -378,12 +377,6 @@ function hasNonEmptyIdList(value: unknown): boolean {
   return value.some(
     (item) => typeof item === "string" && item.trim().length > 0,
   );
-}
-
-function isDirectedBoardAudience(
-  audience: BoardMessageAudience | null | undefined,
-): boolean {
-  return audience === "direct" || audience === "task" || audience === "role";
 }
 
 function readOptionalExtraField(
@@ -459,59 +452,6 @@ export function isLegacySwarmAnnouncementMessage(
     return false;
   }
   return true;
-}
-
-/**
- * Client-side defensive privacy gate: inspects ALL directed and contract
- * evidence across both route projection and message summary (`msg.kind === "contract"`,
- * non-empty `contractKey`/`contractVersion` on route or message, directed audiences
- * `direct`/`task`/`role`, any non-empty `toAgentId`/`toRoleId`/`toTaskId`/
- * `toAgentIds`/`toRoleIds`/`toTaskIds`, or non-zero `route.recipientCount`),
- * even when `audience` is `"scoped"` or `"unknown"` or when route projection is
- * degraded (`route === null`).
- *
- * Plain task-scoped public updates (`audience === "scoped"`, `kind !== "contract"`,
- * no contract markers, no directed targets) and global announcements remain public.
- */
-export function isSwarmBoardDefensivePrivateMessage(
-  msg: WorkspaceSwarmMessageSummary,
-  route?: SwarmDashboardMessageRoute | null,
-  audience?: BoardMessageAudience | null,
-): boolean {
-  if (msg.kind === "contract" || hasNonEmptyContractMarker(msg)) {
-    return true;
-  }
-  if (hasNonEmptyContractMarker(route)) {
-    return true;
-  }
-  const effectiveAudience =
-    audience ?? route?.audience ?? inferLegacyAudience(msg);
-  if (
-    isDirectedBoardAudience(effectiveAudience) ||
-    isDirectedBoardAudience(route?.audience)
-  ) {
-    return true;
-  }
-  if (
-    normalizeOptionalId(msg.toAgentId) !== null ||
-    normalizeOptionalId(msg.toRoleId) !== null ||
-    normalizeOptionalId(msg.toTaskId) !== null ||
-    hasExtraDirectedTargetFields(msg)
-  ) {
-    return true;
-  }
-  if (route) {
-    if (
-      hasNonEmptyIdList(route.toAgentIds) ||
-      (typeof route.recipientCount === "number" &&
-        Number.isFinite(route.recipientCount) &&
-        route.recipientCount > 0) ||
-      hasExtraDirectedTargetFields(route)
-    ) {
-      return true;
-    }
-  }
-  return false;
 }
 
 /**
@@ -859,12 +799,7 @@ export function buildBoardMessageIndex(
     if (toTaskId) taskSet.add(toTaskId);
     const relatedTaskIds = [...taskSet];
 
-    const isPrivatePlaceholder =
-      isSwarmBoardPrivatePlaceholder(msg.body) ||
-      isSwarmBoardDefensivePrivateMessage(msg, route, audience);
-    const sanitizedMessage: WorkspaceSwarmMessageSummary = isPrivatePlaceholder
-      ? { ...msg, body: SWARM_BOARD_REDACTED_MARKER }
-      : msg;
+    const isRedacted = isRedactedSwarmText(msg.body);
 
     const fromDisplay = resolveBoardParticipantDisplay(
       fromAgentId,
@@ -879,13 +814,12 @@ export function buildBoardMessageIndex(
       ),
     );
 
-    // Build searchable text strictly for public (non-private) messages.
-    // Private/redacted entries MUST NOT index body, contractKey/contractVersion,
-    // revision (#N), sender/recipient labels, or task metadata.
+    // Redacted entries MUST NOT index body, contractKey/contractVersion, revision (#N),
+    // sender/recipient labels, or task metadata.
     let searchableText = "";
-    if (!isPrivatePlaceholder) {
+    if (!isRedacted) {
       const searchableParts: (string | null)[] = [
-        sanitizedMessage.body,
+        msg.body,
         fromDisplay.fullLabel,
         fromDisplay.label,
         fromDisplay.disambiguator,
@@ -910,7 +844,7 @@ export function buildBoardMessageIndex(
     }
 
     const entry: BoardMessageEntry = {
-      message: sanitizedMessage,
+      message: msg,
       messageId,
       kind: msg.kind,
       revision,
@@ -928,8 +862,7 @@ export function buildBoardMessageIndex(
       createdAtMs: msg.createdAtMs,
       participantAgentIds,
       relatedTaskIds,
-      isPrivate: isPrivatePlaceholder,
-      isPrivatePlaceholder,
+      isRedacted,
       routeDegraded,
       searchableText,
     };
@@ -990,7 +923,7 @@ function matchesNormalizedQuery(
   normalizedQuery: string,
 ): boolean {
   if (!normalizedQuery) return true;
-  if (entry.isPrivate || entry.isPrivatePlaceholder) return false;
+  if (entry.isRedacted) return false;
   return entry.searchableText.includes(normalizedQuery);
 }
 
@@ -1530,7 +1463,7 @@ export function resolveBoardJump(
   }
 
   const entry = resolved.entry;
-  if (entry.isPrivate || entry.isPrivatePlaceholder) {
+  if (entry.isRedacted) {
     return {
       status: "blocked",
       targetMessageId: entry.messageId,
@@ -1710,12 +1643,9 @@ export function buildBoardMessagePresentation(
     targetTaskId: entry.toTaskId,
     contractKey: entry.contractKey,
     contractVersion: entry.contractVersion,
-    isPrivate: entry.isPrivate || entry.isPrivatePlaceholder,
-    isPrivatePlaceholder: entry.isPrivatePlaceholder,
-    displayBody:
-      entry.isPrivate || entry.isPrivatePlaceholder
-        ? null
-        : entry.message.body,
+    isRedacted: entry.isRedacted,
+    displayBody: entry.isRedacted ? null : entry.message.body,
+    isLongBody: isLongBody(entry.message.body),
     routeDegraded: entry.routeDegraded,
   };
 }
