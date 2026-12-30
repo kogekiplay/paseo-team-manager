@@ -366,10 +366,12 @@ function poolProjection({ board, workerPool, workerDispatchJobs, deliveryState }
   const workerSummaries: SwarmPoolProjection["workerSummaries"] = [];
   const workers = workerPool.workers.slice().sort((a, b) => Number(a.state === "retired") - Number(b.state === "retired"));
   for (const worker of workers) {
-    const { workerId, roleId, provider, model, workspaceId, state, updatedAtMs, idleSinceMs } = worker;
+    const { workerId, roleId, provider, model, workspaceId, updatedAtMs, idleSinceMs } = worker;
     if (!matchesSwarmRunScope(board, worker)) continue;
     const claim = byWorker.get(workerId);
     const job = jobs.get(workerId);
+    // Legacy workspace recovery left the worker unknown even after authorization became actionable.
+    const state = worker.state === "unknown" && job?.phase === "awaiting_authorization" ? "opening" : worker.state;
     const agentId = visibleSwarmWorkerAgentId(worker.agentId, job);
     const cursor = agentId && job ? deliveryState?.[swarmDeliveryKey({
       runId: board.runId, generation: board.generation, agentId,

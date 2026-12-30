@@ -2439,6 +2439,14 @@ test("approval after an uncertain workspace receipt handles both opening and leg
   })));
   await f.restart();
   success(await f.board({ action: "read" }));
+  const snapshot = await f.runtime.changes(f.paseo, {
+    workspaceId: scope.workspaceId, rootCommanderId: f.root.id, runId: job.runId, generation: job.generation,
+    afterSeq: 0, dashboardVersion: 1, poolProjectionVersion: 1,
+  });
+  assert.partialDeepStrictEqual(snapshot?.dashboard?.workerSummaries, [
+    { workerId: job.workerId, state: "opening", pauseReason: "MODE_CEILING_UNVERIFIED" },
+  ]);
+  assert.equal(f.worker().state, "unknown");
   success(await f.runtime.decideSwarmPool(f.paseo, f.root, {
     ...scope, decision: "approve_authorization", authorizationId: job.workerId,
     operationId: "approve", expectedVersion: f.state().workerPool!.poolVersion,
