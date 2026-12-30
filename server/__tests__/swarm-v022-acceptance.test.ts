@@ -399,8 +399,13 @@ for (const resolution of ["cancel_task", "reassign_task", "drop_task"] as const)
     assert.equal(f.worker().assignment?.taskId, claim.taskId);
     assert.equal(f.state().board.claims?.length, 1);
     const before = f.worker().workerVersion;
-    if (resolution === "drop_task") f.agent().status = "closed";
-    else if (resolution === "cancel_task") f.agent().archivedAt = new Date().toISOString();
+    if (resolution === "drop_task") {
+      // A closed row alone can be a sleeping owner. Interrupt an active turn
+      // to exercise the host-exit path without archiving the session.
+      await f.runtime.onAgentTurnBefore(f.paseo, f.agent(), "interrupted");
+      f.agent().status = "closed";
+      await f.runtime.onAgentEnded(f.paseo, f.agent());
+    } else if (resolution === "cancel_task") f.agent().archivedAt = new Date().toISOString();
     else f.rows.delete(claim.agentId);
     const input = command("revoke");
     const result = success(await f.board(input));

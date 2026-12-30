@@ -674,6 +674,13 @@ export function computeSwarmWakeRoutes(input: SwarmWakeInput): SwarmWakeResult {
     if (task.status === "failed") failureAlert(task);
     if (task.status === "blocked") parentAlert(task);
     if (task.status !== "done") return result;
+    // Explicit waits belong to an individual seat, even on a collaborative task.
+    for (const claim of board.claims ?? []) {
+      if (!claim.waitingOn?.includes(task.taskId) || !isActiveSwarmClaim(claim) ||
+          !claim.waitingOn.every(id => tasks.get(id)?.status === "done")) continue;
+      const target = recipients.find(member => member.claimId === claim.claimId);
+      notify(target, "dependency", tasks.get(claim.taskId));
+    }
     for (const candidate of board.tasks) {
       if (candidate.status !== "pending" || !byTask.has(candidate.taskId)) continue;
       const prior = input.previousBoard.tasks.find(item => item.taskId === candidate.taskId);
