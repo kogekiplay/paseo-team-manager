@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { builtinModules } from "node:module";
 import { readdirSync, readFileSync } from "node:fs";
 import { extname, join, relative } from "node:path";
@@ -104,13 +105,13 @@ test("all plugin source imports resolve through the Paseo host boundary", () => 
   assert.deepEqual(boundaryProblems, [], boundaryProblems.join("\n"));
 });
 
-test("v0.22.7 pins the development SDK and requires compatible app and daemon without runtime packages", () => {
+test("release metadata agrees and the SDK, host requirements and dependency boundaries stay pinned", () => {
   const read = (path: string) => JSON.parse(readFileSync(join(root, path), "utf8"));
   const pkg = read("package.json");
   const lockfile = read("package-lock.json");
   const lock = lockfile.packages;
   assert.equal(lockfile.version, pkg.version);
-  assert.equal(pkg.version, "0.22.7");
+  execFileSync(process.execPath, [join(root, "scripts/set-version.mjs"), "--check"]);
   assert.equal(read("paseo-plugin.json").version, pkg.version);
   assert.equal(lock[""].version, pkg.version);
   assert.equal(pkg.devDependencies["@getpaseo/plugin"], "0.22.3");

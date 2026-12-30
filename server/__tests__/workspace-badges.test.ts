@@ -621,19 +621,29 @@ test("an upstream gap, generation change or incomplete window invalidates even a
   }
 });
 
-test("incomplete page, duplicate cursor and missing cursor degrade conservatively with one coalesced retry", async () => {
-  for (const first of [
-    { ...page([chief, worker("a")]), complete: false },
-    { ...page([chief, worker("a")]), pageInfo: { hasMore: true } },
-    page([chief, worker("a")], "loop"),
-  ]) {
+test("incomplete page, duplicate cursor and missing cursor degrade conservatively with one coalesced retry", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  for (const [first, startupScans, totalScans] of [
+    [{ ...page([chief, worker("a")]), complete: false }, 0, 1],
+    [{ ...page([chief, worker("a")]), pageInfo: { hasMore: true } }, 0, 1],
+    [page([chief, worker("a")], "loop"), 1, 3],
+  ] as const) {
     const source = fixture(first);
-    const hub = new WorkspaceBadgeHub(source.ports);
+    const hub = new WorkspaceBadgeHub({ ...source.ports, flushMs: 10 });
+    t.after(() => hub.dispose());
     hub.subscribe(() => {});
-    await wait(15);
+    await setImmediate();
+    t.mock.timers.tick(9);
+    await setImmediate();
+    assert.equal(source.counts().scans, startupScans);
+    t.mock.timers.tick(1);
+    await setImmediate();
     assert.equal(hub.snapshot().complete, false);
     assert.deepEqual(hub.snapshot().rows, []);
-    assert.ok(source.counts().scans >= 1 && source.counts().scans <= 3);
+    assert.equal(source.counts().scans, totalScans);
+    t.mock.timers.tick(100);
+    await setImmediate();
+    assert.equal(source.counts().scans, totalScans);
     await hub.dispose();
   }
 });

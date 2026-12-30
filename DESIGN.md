@@ -814,3 +814,9 @@ v0.21.1 新增两项预检。
 - [ ] Helium、Astra 6.3、Sol 和 Luna 同时可用时，确认 `devops` 依次列出 Helium（`high`）和 Astra（`medium`），`explorer`、`scene-scout` 使用 Helium（`medium`），`exporter` 使用 Luna（`high`）。去掉 Helium 后，确认 `devops` 仅保留 Astra，轻量角色在 Antigravity 上跳过 Hydrogen 并回退到 Argon。旧宿主机只有 Astra 6.2、Sol 和 Luna 时，确认 `devops` 使用 Sol。
 - [ ] 完整撰写 `OVERVIEW.md` 与 `OVERVIEW.zh-CN.md`（遵循 Paseo 官方 listing 规范）。
 - [ ] 不重启 Paseo daemon。
+
+### 6.1 自动检查与版本更新
+
+推送到 `main` 或更新拉取请求时，GitHub Actions 在 macOS 和 Linux 上使用 Node 26.14.0，依次执行 `npm ci`、`npm run typecheck`、`npm test` 和 `npm run version:check`。`main` 的推送另跑 `npm run test:scale`，验证 128 个常驻工人的基线。
+
+准备发版时运行 `npm run version:set -- 0.23.0`（把示例替换成目标版本）。脚本同步 npm 清单与锁文件、插件清单及文档开头的当前版本。运行 `npm run version:check` 可检查一致性，失败时会列出文件和行号。
