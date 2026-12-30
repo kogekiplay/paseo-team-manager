@@ -1608,9 +1608,9 @@ test("scoped worker posting uses claim CAS, proposal review, frozen quotas and R
 
 // Paseo 0.23.2 publishes only the identity to lifecycle hooks. Turn state is
 // visible through refresh(), and a replacement reserves its start before cancel.
-async function turnFixture(t: TestContext) {
+async function turnFixture(t: TestContext, tasks = [task("first"), task("next")]) {
   const f = await fixture(t);
-  await f.plan({ operationId: "launch", pool: pool(1), tasks: [task("first"), task("next")] });
+  await f.plan({ operationId: "launch", pool: pool(1), tasks });
   const agent = Object.assign(f.agent(), {
     activeTurn: null as { turnId: string; startedAt: string } | null,
     lastSettledTurnId: null as string | null,
@@ -1775,6 +1775,34 @@ test("host signals: a rejected start after a completed turn alerts once across r
   assert.equal(f.state().parentAlerts?.length, 2);
 });
 
+test("host signals: a rejected start on a claim requires archive then reassignment before another worker can take it", async t => {
+  const { f, agent, begin, finish, failStart, bell } = await turnFixture(t, [task("review")]);
+  await begin("welcome");
+  const claim = await f.pull();
+  await finish("completed");
+  await failStart("bf7f4fdf-573a-4881-b88f-0c742eb8332b");
+  await bell().flush(f.root.id, f.root.id);
+  const [alert] = f.state().parentAlerts!;
+  assert.partialDeepStrictEqual(alert, { kind: "turn_failed", lastErrorCode: "TURN_START_FAILED", claimId: claim.claimId });
+  assert.match(f.queue.get(alert.messageId)!.text,
+    /review 回合启动失败.*队列可能已挂起.*请用户打开该会话发一条消息。要换人，先归档该会话，再用 resolve 的 reassign_task 让任务重新排队。/);
+
+  agent.status = "archived";
+  agent.archivedAt = new Date().toISOString();
+  await f.runtime.onAgentEnded(f.paseo, agent, true);
+  const [archivedTask] = f.state().board.tasks;
+  assert.partialDeepStrictEqual(archivedTask, { taskId: claim.taskId, status: "claimed", attempt: 1 });
+  success(await f.board({ action: "resolve", resolution: "reassign_task", operationId: "replace",
+    taskId: claim.taskId, expectedVersion: archivedTask.version }));
+  assert.partialDeepStrictEqual(f.state().board.tasks[0], { status: "pending", attempt: 2 });
+  await f.runtime["scheduler"](f.paseo, scope.serverId).flush();
+  const replacement = await f.pull(1);
+  assert.equal(replacement.taskId, claim.taskId);
+  assert.equal(replacement.taskAttempt, 2);
+  assert.notEqual(replacement.workerId, claim.workerId);
+  assert.notEqual(replacement.agentId, agent.id);
+});
+
 test("host signals: a failed replacement start is distinct from its canceled predecessor", async t => {
   const { f, begin, finish, failStart, pauses } = await turnFixture(t);
   await begin("old");
@@ -1802,8 +1830,8 @@ test("host signals: an unassigned worker needs its own welcome in the held queue
   const settled = "7f2bbe4d-ee08-47d8-bce6-89578976cc87";
   await failStart(settled);
   await bell().flush(f.root.id, f.root.id);
-  assert.equal(f.state().parentAlerts?.[0].lastErrorCode, "TURN_START_FAILED");
-  assert.match([...f.queue.values()][0].text, /回合启动失败.*用户.*发.*消息/);
+  assert.partialDeepStrictEqual(f.state().parentAlerts?.[0], { kind: "dispatch_failed", lastErrorCode: "TURN_START_FAILED" });
+  assert.match([...f.queue.values()][0].text, /回合启动失败，队列可能已挂起。请用户打开该会话发一条消息，或归档该会话后换人。$/);
   await f.restart();
   await failStart(settled);
   success(await f.board({ action: "read" }));

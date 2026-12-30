@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { setImmediate } from "node:timers/promises";
 import { test } from "node:test";
-import { createSwarmBoard, registerSwarmTasks } from "../../shared/swarm-board.ts";
+import { createSwarmBoard, MAX_SWARM_TASKS, registerSwarmTasks } from "../../shared/swarm-board.ts";
 import { evaluateSwarmStall } from "../swarm-stall.ts";
 import { SwarmReservationSchema } from "../../shared/swarm-capacity.ts";
 import {
@@ -149,6 +149,29 @@ for (const kind of SwarmParentAlertKindSchema.options) {
     SwarmRuntimePrivateStateSchema.parse({ parentAlerts: [alert] });
   });
 }
+
+test("a claimed start failure fits the longest task ID, both reassignment prerequisites and the sibling and child notices", t => {
+  const { root, bell } = fixture();
+  t.after(() => bell.dispose());
+  const [lead, child] = root.board.tasks;
+  lead.taskId = "审".repeat(256);
+  lead.allowLeadSpawn = true;
+  lead.slots = ["a", "b"].map(slotId => ({
+    slotId, slotAttempt: 1, roleId: lead.roleId, priority: 1, retries: 0, claimId: null,
+  }));
+  child.parentTaskId = lead.taskId;
+  const childCount = MAX_SWARM_TASKS - 1;
+  const alert = stageSwarmParentAlert(root, root, {
+    kind: "turn_failed", lastErrorCode: "TURN_START_FAILED", ticket: { ...root.reservations[0], taskId: lead.taskId },
+    settledSiblings: true, childCount,
+  }, 10)!;
+  const text = alert.frozenText!;
+  assert.ok(text.startsWith(lead.taskId + " 回合启动失败"));
+  assert.match(text, /先归档该会话，等其他认领人退出，处理完子任务，再用 resolve 的 reassign_task 让任务重新排队。/);
+  assert.ok(text.endsWith(`同级任务中暂时没有其他工人在执行。还有 ${childCount} 个子任务未结束。`));
+  assert.ok(Buffer.byteLength(text) <= limits.maxInlineBytes);
+  SwarmRuntimePrivateStateSchema.parse({ parentAlerts: [alert] });
+});
 
 test("a Root Stall can address itself while ordinary self-mentions stay suppressed", async t => {
   const f = fixture();

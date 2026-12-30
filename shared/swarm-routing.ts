@@ -732,6 +732,7 @@ interface DoorbellWakeInput {
 }
 
 const blockedNotice = "任务受阻，请查看阻塞原因并协助解决。";
+const startFailureNotice = "回合启动失败，队列可能已挂起。请用户打开该会话发一条消息";
 
 export function containsBlockedNotice(text?: string) {
   return !!text && (text.includes(blockedNotice) || /(?:^|\s)TASK_BLOCKED(?:\s|$)/.test(text));
@@ -755,20 +756,22 @@ const alertNotices: Record<SwarmParentAlertKind, string> = {
 
 export function swarmAlertNotice(kind: SwarmParentAlertKind, code?: string,
   recovery: { userCanceled?: boolean; collaborative?: boolean; activeHelpers?: boolean } = {}) {
-  if (code === "TURN_START_FAILED") {
-    return "回合启动失败，队列可能已挂起。请用户打开该会话发一条消息，或归档该会话后换人。";
+  if (code === "TURN_START_FAILED" && kind !== "turn_failed") {
+    return startFailureNotice + "，或归档该会话后换人。";
   }
   if (kind === "task_stalled" && code === "TASK_BLOCKED") return blockedNotice;
   if (kind.startsWith("turn_")) {
+    const others = recovery.collaborative ? "等其他认领人退出，" : "";
+    const children = recovery.activeHelpers ? "处理完子任务，" : "";
+    const reassign = "。要换人，先归档该会话，" + others + children +
+      "再用 resolve 的 reassign_task 让任务重新排队。";
+    if (code === "TURN_START_FAILED") return startFailureNotice + reassign;
     const outcome = kind === "turn_error_output" && code === "UPSTREAM_TIMEOUT"
       ? "的工人等待模型响应超时" : alertNotices[kind];
     const resume = kind === "turn_canceled" || recovery.userCanceled
       ? "请用户亲自在该会话发消息，新回合成功后才会恢复"
       : "请先发消息让它继续";
-    const others = recovery.collaborative ? "等其他认领人退出，" : "";
-    const children = recovery.activeHelpers ? "处理完子任务，" : "";
-    return outcome + "，" + resume + "。要换人，先归档该会话，" + others + children +
-      "再用 resolve 的 reassign_task 让任务重新排队。";
+    return outcome + "，" + resume + reassign;
   }
   if (kind === "dispatch_failed") {
     if (code === "WORKSPACE_CREATE_UNAUTHORIZED") return "派发失败，缺少创建工作区的权限。请用户检查工作区授权。";

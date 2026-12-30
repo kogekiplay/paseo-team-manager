@@ -934,7 +934,11 @@ test("automatic cleanup is nonblocking, per commander, deduplicated during work 
   }, { paseo });
   const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
   const waitArchived = async (count: number) => {
-    for (let i = 0; i < 1000 && archived.length < count; i++) await flush();
+    const deadline = performance.now() + 10_000;
+    while (archived.length < count) {
+      assert.ok(performance.now() < deadline, `Timed out waiting for ${count} archives, received ${archived.length}`);
+      await flush();
+    }
     await flush();
   };
   await open({ ...interactiveOpen, purpose: "history" });
@@ -2053,7 +2057,9 @@ test("Paseo 0.22.4 opens bind labels once, route Helper cleanup to Root and resu
   const leadPrompt = leadOpen!.appendSystemPrompt![0];
   assert.match(leadPrompt, /team_swarm_plan/);
   assert.match(leadPrompt, /主动拆细.*直派≤8个Helper/);
-  assert.ok(leadPrompt.length <= 590, String(leadPrompt.length));
+  assert.ok(leadPrompt.includes(`工作目录 \`${lead.cwd}\``));
+  const normalizedLeadPrompt = leadPrompt.replace(lead.cwd, cwd);
+  assert.ok(normalizedLeadPrompt.length <= 590, String(normalizedLeadPrompt.length));
   const workerOpen = await open(worker, "create");
   assert.deepEqual(names(workerOpen), [board]);
   assert.match(workerOpen!.appendSystemPrompt![0], /team_swarm_board/);
