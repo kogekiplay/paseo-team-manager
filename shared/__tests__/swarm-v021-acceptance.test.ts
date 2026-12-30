@@ -103,7 +103,7 @@ test("both styles preserve current and legacy generations for all nine switch pa
         const swarmMode = applySwarmModePatch(configured, { dispatchStyle }, 124);
         const state = resolveSwarmModeState(swarmMode, 125);
         assert.deepEqual(swarmDispatchGenerations({ ...state, ...context }, state.configured), {
-          configGeneration: current,
+          configGeneration: current, stableGeneration: current,
           ...((autoDispatch === undefined || peerWake === undefined) && { legacyDefaultGeneration: legacy }),
         });
         const settings = parseTeamSettings({ swarmMode });

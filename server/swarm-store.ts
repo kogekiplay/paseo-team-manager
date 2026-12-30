@@ -18,6 +18,7 @@ import {
   isUnsettledAssignment, pruneSwarmRuntimePrivateState, SWARM_RUNTIME_PRIVATE_SOFT_LIMIT_BYTES,
   swarmParentAlertOverflowKey, swarmRuntimePrivateFields, swarmV022PrivateFields, type SwarmRuntimePrivateState,
 } from "../shared/swarm-runtime-state.ts";
+import { isPendingPoolWorker, transitionPoolWorker, type PoolWorker } from "../shared/swarm-worker-pool.ts";
 import { prepareSwarmJournalCommit, prepareWatchdogJournalCommit, type JournalWarning } from "./swarm-journal.ts";
 import {
   hasUnsettledParentAlerts, hasUnsettledPoolWorkers, hasUnsettledSwarmDispatch,
@@ -64,14 +65,55 @@ export interface SwarmRootPatch extends SwarmRuntimePrivateState {
 export type SwarmInitialRoot = Pick<SwarmPersistedRootState, "board" | "reservations"> & SwarmRuntimePrivateState;
 
 export function hasPendingSwarmRuntimeWork(state: SwarmPersistedRootState): boolean {
-  return !!state.workerDispatchJobs?.some(job => job.phase !== "queued" && job.phase !== "failed") ||
-    !!state.workerPool?.leases.some(lease => lease.status === "active") ||
-    hasUnsettledPoolWorkers(state) ||
+  return hasUnsettledPoolWorkers(state) || !!state.workerPool?.leases.some(lease => lease.status === "active") ||
     !!state.executionLeases?.some(lease => lease.status === "active") ||
     !!state.assignmentOutbox?.some(isUnsettledAssignment) || !!state.board.claims?.length ||
     !!state.pendingNotifications?.length || !!state.criticalAlerts?.length ||
     Object.values(state.deliveryState ?? {}).some(item => item.inFlightMessageId || item.nextRetryAtMs !== null) ||
     hasUnsettledParentAlerts(state) || hasUnsettledSwarmDispatch(state);
+}
+
+// Only an explicit run boundary can discard an authorization request. If any
+// transition fails, leave the original pending work in place to block the write.
+function settleUncreatedPendingAuthWorkers(
+  state: SwarmPersistedRootState, nowMs: number,
+): Pick<SwarmRuntimePrivateState, "workerPool" | "workerDispatchJobs"> {
+  const { workerPool, workerDispatchJobs } = state;
+  if (!workerPool || !workerDispatchJobs?.length) return {};
+  const pending = new Set(workerDispatchJobs.filter(job =>
+    job.phase === "awaiting_authorization" && !job.createNonce && !job.openedWithSwarmTools).map(job => job.workerId));
+  if (!pending.size || !Number.isSafeInteger(workerPool.poolVersion + 1)) return {};
+  const retired = new Map<string, PoolWorker>();
+  for (const worker of workerPool.workers) {
+    if (!pending.has(worker.workerId) || !isPendingPoolWorker(worker)) continue;
+    const atMs = Math.max(nowMs, worker.updatedAtMs);
+    const retiring = transitionPoolWorker(worker, {
+      expectedWorkerVersion: worker.workerVersion, state: "retiring", nowMs: atMs,
+    });
+    if (!retiring.ok) return {};
+    const result = transitionPoolWorker(retiring.worker, {
+      expectedWorkerVersion: retiring.worker.workerVersion, state: "retired", nowMs: atMs,
+    });
+    if (!result.ok) return {};
+    retired.set(worker.workerId, result.worker);
+  }
+  if (!retired.size) return {};
+  return {
+    workerPool: {
+      ...workerPool, poolVersion: workerPool.poolVersion + 1,
+      workers: workerPool.workers.map(worker => retired.get(worker.workerId) ?? worker),
+      leases: workerPool.leases.map(lease => lease.status === "active" && retired.has(lease.workerId)
+        ? { ...lease, status: "released" } : lease),
+    },
+    workerDispatchJobs: workerDispatchJobs.map(job => {
+      const worker = retired.get(job.workerId);
+      if (!worker) return job;
+      return {
+        ...job, phase: "failed", phaseUpdatedAtMs: Math.max(nowMs, job.phaseUpdatedAtMs),
+        workerVersion: worker.workerVersion, errorCode: "CANCELLED",
+      };
+    }),
+  };
 }
 
 // Direct state patches can omit the staging delta. Balance each recipient and
@@ -1391,8 +1433,11 @@ export class SwarmStore {
           return { ok: true, state: prev };
         }
       }
-      if (prev && hasPendingSwarmRuntimeWork(prev)) return { ok: false, code: "INVALID_TRANSITION" };
       const nowMs = Math.max(this.now(), prev?.updatedAtMs ?? 0);
+      if (prev) {
+        const previous = mode === "new" ? { ...prev, ...settleUncreatedPendingAuthWorkers(prev, nowMs) } : prev;
+        if (hasPendingSwarmRuntimeWork(previous)) return { ok: false, code: "INVALID_TRANSITION" };
+      }
       const runGeneration = await this.nextRunGeneration(serverId, rootCommanderId, prev).catch(() => null);
       if (shouldCommit && !await shouldCommit("prepare")) return { ok: false, code: "VERSION_CONFLICT" };
       if (!runGeneration) return { ok: false, code: "WRITE_FAILED" };
@@ -1567,14 +1612,17 @@ export class SwarmStore {
   ): Promise<SwarmStoreResult> {
     return this.updateRoot(serverId, rootCommanderId, (key, state) => {
       if (state.board.status === status) return { ok: true, state };
+      const nowMs = Math.max(this.now(), state.updatedAtMs);
+      const settledAuth = status === "completed" ? settleUncreatedPendingAuthWorkers(state, nowMs) : {};
       // Once draining starts no ordinary notification can be sent. Preserve
       // all unresolved host receipts, including initial dispatch handoffs.
       const retired = {
+        ...settledAuth,
         // An accepted first message has no unresolved host effect. Draining
         // prevents any new claim. Retire the unclaimed assignment on close.
         ...(status === "completed" && state.board.status === "draining" && state.dispatchJobs && {
           dispatchJobs: state.dispatchJobs.map(job => job.phase === "queued"
-            ? { ...job, phase: "cancelled" as const, phaseUpdatedAtMs: Math.max(this.now(), job.phaseUpdatedAtMs) } : job),
+            ? { ...job, phase: "cancelled" as const, phaseUpdatedAtMs: Math.max(nowMs, job.phaseUpdatedAtMs) } : job),
         }),
         ...(state.pendingNotifications && { pendingNotifications: [] }),
         ...(state.capacityDeferrals && { capacityDeferrals: [] }),
@@ -1588,10 +1636,10 @@ export class SwarmStore {
         return { ok: false, code: "INVALID_TRANSITION" };
       }
       const { runId, generation } = state.board;
-      const nowMs = Math.max(this.now(), state.updatedAtMs);
       const actor = { serverId, rootCommanderId, runId, generation, agentId: rootCommanderId, roleId: "commander", bound: true };
       let board = state.board;
-      const transitions = status === "completed" && receipt && board.status === "active"
+      // A direct close that settles pending authorizations must drain in the same publication.
+      const transitions = status === "completed" && (receipt || settledAuth.workerPool) && board.status === "active"
         ? ["draining", "completed"] as const : [status];
       for (const target of transitions) {
         const result = resolveSwarmItem(board, {

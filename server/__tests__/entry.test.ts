@@ -12,6 +12,7 @@ import { DesktopQaCoordinator } from "../desktop-qa-lock.ts";
 import { FreefallModelHealthService } from "../freefall-model-health.ts";
 import {
   getSessionTeamStateRpc, setSessionTeamModeRpc, clearSessionOverridesRpc, getProviderCatalogRpc, getProviderControlsRpc, getRosterCallDetailRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc, setSessionTitleManagementRpc,
+  type SessionTeamStateOutput,
 } from "../../shared/contracts.ts";
 import { LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL, parseTeamSettings, teamSettings } from "../../shared/settings.ts";
 import { buildSwarmModeTogglePatch } from "../../shared/swarm-mode.ts";
@@ -1064,6 +1065,29 @@ function setupSessionTitleEntry() {
     await fixture.handlers.get(getWorkspaceTeamStateRpc.name)!({ workspaceId, ...fields }, { paseo }));
   return { fixture, calls, handle, writer, paseo, current, agents, open, toggle, state, hook, dispose };
 }
+
+test("agent.open.before resolves workspace creation from each host snapshot for Swarm only", async t => {
+  const observer = t.mock.method(SwarmRuntimeService.prototype, "observePaseo");
+  const f = setupSessionTitleEntry();
+  t.after(f.dispose);
+  const agentId = f.current.id;
+  const state = f.fixture.handlers.get(getSessionTeamStateRpc.name)!;
+  for (const [overrides, workspaceManage] of [
+    [{}, true],
+    [{ disabledTools: ["create_workspace"] }, false],
+    [{ tools: false }, false],
+    [{ disabledTools: ["other_tool"] }, true],
+    [{ workspaceManage: false }, false],
+    [{ workspaceManage: true, disabledTools: ["create_workspace"] }, true],
+  ] as const) {
+    await f.open({ capabilities: { ...capabilities, ...overrides } });
+    const runtime = observer.mock.calls[0].this as SwarmRuntimeService;
+    const summary = (await state({ agentId }, { paseo: f.paseo }) as SessionTeamStateOutput).capabilities;
+    assert.ok(summary);
+    assert.equal(Object.hasOwn(summary, "workspaceManage"), false);
+    assert.deepEqual(runtime["options"].getAgentCapabilities?.(agentId), { ...summary, workspaceManage });
+  }
+});
 
 test("commander open recovers scoped Swarm after the title probe invalidates the drift catalog", async (t) => {
   const f = setupSessionTitleEntry();

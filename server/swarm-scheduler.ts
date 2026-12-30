@@ -105,6 +105,16 @@ interface RootState {
   replacement?: SwarmRotationSeat;
 }
 
+type ScaleScope = Pick<SwarmSchedulerRoot, "board" | "workerPool" | "authorizationVersion">;
+interface ScaleFailure {
+  runId: string;
+  boardRevision: number;
+  poolVersion: number;
+  desired: number;
+  authorizationVersion: string;
+  errorCode: string;
+}
+
 function failure(code: string): Failure {
   return { ok: false, code };
 }
@@ -339,6 +349,7 @@ export class SwarmPoolScheduler {
   private readonly options: SwarmPoolSchedulerOptions;
   private readonly now: () => number;
   private readonly roots = new Map<string, RootState>();
+  private readonly scaleFailures = new Map<string, Map<string, ScaleFailure>>();
   private timer?: { handle: TimerHandle; deadline: number };
   private disposed = false;
 
@@ -400,8 +411,11 @@ export class SwarmPoolScheduler {
     const host = await this.options.readHost(rootKey);
     if (!host || this.disposed) return failure("UNAUTHORIZED");
     const preview = prepare(host, host, input, this.now());
-    if (!preview.ok) return preview;
-    const result = await this.transact(rootKey, host, input);
+    const result = preview.ok ? await this.transact(rootKey, host, input) : preview;
+    // NO_READY_TASK is normally persisted as a waiting receipt by prepare().
+    const retry = result.ok ? !result.replayed && (result.status === "WAITING_RESOURCE" || result.status === "NO_MATCH")
+      : result.code === "NO_READY_TASK" || result.code === "FILE_CLAIM_CONFLICT";
+    if (!("claimId" in input) && retry && rankSwarmPoolTasks(host.board, this.now()).length) this.markDirty(rootKey);
     if (!result.ok) return result;
     const { status, claim, receipt, replayed } = result;
     if (status === "DONE" && !replayed) this.markDirty(rootKey);
@@ -510,6 +524,27 @@ export class SwarmPoolScheduler {
     }
   }
 
+  recordScaleFailure(rootKey: string, root: ScaleScope, roleId: string, errorCode: string) {
+    if (this.disposed) return;
+    const failures = this.scaleFailures.get(rootKey) ?? new Map<string, ScaleFailure>();
+    failures.set(roleId, {
+      runId: root.board.runId, boardRevision: root.board.revision, poolVersion: root.workerPool.poolVersion,
+      desired: root.workerPool.desiredByRole[roleId] ?? 0, authorizationVersion: root.authorizationVersion, errorCode,
+    });
+    this.scaleFailures.set(rootKey, failures);
+  }
+
+  scaleBlocked(rootKey: string, root: ScaleScope, roleId: string) {
+    const failure = this.scaleFailures.get(rootKey)?.get(roleId);
+    // Retiring a sibling advances poolVersion without changing the rejected request.
+    return !!failure && failure.runId === root.board.runId && failure.boardRevision === root.board.revision &&
+      failure.authorizationVersion === root.authorizationVersion && failure.desired === (root.workerPool.desiredByRole[roleId] ?? 0);
+  }
+
+  clearScaleFailures(rootKey: string) {
+    return this.scaleFailures.delete(rootKey);
+  }
+
   private async maintenance(rootKey: string, root: SwarmSchedulerHost, idle: PoolWorker[], afterScale: boolean): Promise<number> {
     const nowMs = this.now();
     const { workerPool, capacity, policy } = root;
@@ -528,13 +563,14 @@ export class SwarmPoolScheduler {
     if (!afterScale && this.options.onScaleUp && capacity.capacityKnown) {
       let available = capacity.totalCap === null ? Infinity : capacity.totalAvailableSlots;
       for (const target of plan.provision) {
+        if (this.scaleBlocked(rootKey, root, target.roleId)) continue;
         const count = Math.min(target.count, capacity.byRole[target.roleId]?.available ?? 0, available);
         if (count > 0) targets.push({ roleId: target.roleId, count });
         available -= count;
       }
     }
     if (!afterScale && (this.options.onRetireIdle || this.options.onScaleUp) && idle.length) {
-      const rotation = rotationCandidate(root, idle, ready, nowMs);
+      const rotation = rotationCandidate(root, idle.filter(worker => !this.scaleBlocked(rootKey, root, worker.roleId)), ready, nowMs);
       if (rotation && !targets.some(target => target.roleId === rotation.worker.roleId.toLowerCase())) {
         await this.rotateIdle(rootKey, root, rotation.worker, rotation.candidate);
         return nowMs + (this.options.debounceMs ?? 10);
@@ -639,5 +675,6 @@ export class SwarmPoolScheduler {
     this.disposed = true;
     this.cancel();
     this.roots.clear();
+    this.scaleFailures.clear();
   }
 }

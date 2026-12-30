@@ -4,7 +4,7 @@
 
 让 Paseo 顶层会话与显式指定的下级指挥（「指挥 / Commander」）**自动知道**自己需要统筹当前工作区项目、如何组建并调度子智能体团队，同时坚持**指挥只负责规划、拆解、派发与验收，不直接修改业务代码**。
 
-v0.22.1 使用开发 SDK `@getpaseo/plugin@0.22.3`，daemon 和 app 均要求 Paseo `>=0.22.0`。插件由宿主提供运行环境，零运行时第三方依赖，兼容桌面端、Web 与移动端（iOS/Android）及明暗主题、中英文界面。
+v0.22.2 使用开发 SDK `@getpaseo/plugin@0.22.3`，daemon 和 app 均要求 Paseo `>=0.22.0`。插件由宿主提供运行环境，零运行时第三方依赖，兼容桌面端、Web 与移动端（iOS/Android）及明暗主题、中英文界面。
 
 自 v0.22.1 起，同一 Paseo 宿主的黑板协作文本保留 Web/API 路由和本机文件路径。密钥、密码、带凭据的 URL 和内部票据仍须脱敏。共享投影继续省略私有字段，黑板可见性在同一宿主上仍严格按 Root 隔离。
 
@@ -327,6 +327,15 @@ Paseo 0.22.x 兼容参数 `relationship: { kind: "detached" }` 会剥离 `paseo.
 **升级和离线降级**。保持 `SETTINGS_VERSION = 9`。工人池设置按需解析，池策略代次与原 Swarm 代次分别计算。四份关闭态黄金提示词和两项同步指纹沿用旧版；`team_swarm_plan` 与 `team_swarm_board` 在 draft-7 及 draft 2020-12 均小于 4096 B，分别实测 3994/3999 B 和 3861/3866 B。服务端根据独立的 `poolProjectionVersion: 1` 投影工人池字段和事件。未协商的旧客户端继续接收严格的旧形状，实时增量保留游标推进与重同步语义。
 
 降至 v0.21.2 或 v0.21.0 前，结算运行并停止宿主，成套备份设置及所有 Root 快照。使用 `preflightSwarmRootV022ToV021` 按确切目标逐个检查快照。活跃租约、未结算工人、交接、队列撤回、提议或工作树等会阻止转换，v0.21.0 还会拒绝 v0.21.1 的私有扩展。所有快照通过后，用 `downgradeSwarmRootV022ToV021` 将已结算协作成果投影至旧版单负责人结构，用 `downgradeTeamSettingsV022ToV021` 转换设置。按目标版本校验整套文件后离线替换。无法保留交付证据时转换会失败，可在 v0.22 完成结算后重试或恢复配套旧备份。
+
+#### v0.22.2 常驻工人派发与恢复
+
+- **配置代际与目录刷新**。工人池使用 `stableGeneration`，计算时固定传入 `catalogVersion: null`，避免目录刷新导致工人池配置代际变化。提供商控件读取的 `controlTimeoutMs = 5000`（毫秒）。目录刷新超时与实际待授权分开处理，避免误判为 `awaiting_authorization` 并卡住。
+- **工作树权限**。打开会话时从 Paseo 宿主传入的 `tools` 和 `disabledTools` 推导 `workspaceManage`。宿主授予工作区管理权限时，自动派发可据此创建隔离 worktree。
+- **确定性失败**。按 `(root, role, revision, poolVersion)` 熔断重复派发并上报具体错误码。公开投影对尚未创建会话的工人省略 `agentId`。
+- **重启恢复**。直接读取并核验活跃快照。重启时瞬态的 `status: "closed"` 不作为拒绝恢复的依据，避免误报 `SWARM_LAUNCH_MISMATCH`。
+- **缩容与待授权**。显式缩容立即退役空闲工人和处于 `awaiting_authorization` 且尚未创建会话的工人，同步释放槽位。未创建的待授权派发不阻塞结单或开启新轮次。Members 看板通过 `team.swarm_pool_decide` 提供一键批准和拒绝。待执行任务已有 worktree 时，调度器轮换空闲工人以承接任务。
+- **死认领**。认领持有者已退出时，允许 `cancel_task` 取消任务，池任务也可通过 `reassign_task` 改派。两条路径同步清理对应的 `workerPool` 绑定。
 
 #### v0.19.0 True Swarm 运行时
 

@@ -54,6 +54,10 @@ function useSwarmTranslator() {
   return useTranslation(swarmMessages).t;
 }
 
+export type SwarmAuthorizationDecision =
+  | "approve_authorization"
+  | "reject_authorization";
+
 export interface SwarmMembersViewProps {
   readonly board?: WorkspaceSwarmBoardSummary | null;
   readonly dashboard?: SwarmDashboardProjectionV1 | null;
@@ -82,7 +86,21 @@ export interface SwarmMembersViewProps {
   readonly onScalePool?: (
     input: SwarmPoolMutateInput,
   ) => Promise<unknown> | void;
+  /**
+   * Approves or rejects a worker that waits for the user's authorization. Without
+   * it, the worker only shows why it waits.
+   */
+  readonly onDecideAuthorization?: (
+    workerId: string,
+    decision: SwarmAuthorizationDecision,
+  ) => Promise<unknown> | void;
+  /** Locks every pool control while a change is on its way. */
   readonly poolActionPending?: boolean;
+  /** The decision on its way. Set it along with `poolActionPending`. */
+  readonly pendingAuthorization?: {
+    readonly workerId: string;
+    readonly decision: SwarmAuthorizationDecision;
+  } | null;
   /** How the last pool change went. */
   readonly poolActionNotice?: {
     readonly kind: "applied" | "proposed" | "rejected" | "failed";
@@ -888,6 +906,101 @@ function WorkerProgress({
   );
 }
 
+interface AuthorizationControls {
+  readonly onDecide: NonNullable<
+    SwarmMembersViewProps["onDecideAuthorization"]
+  >;
+  readonly locked: boolean;
+  /** The decision on its way, which can be about another worker. */
+  readonly submitting: SwarmMembersViewProps["pendingAuthorization"];
+}
+
+const AUTHORIZATION_CHOICES = [
+  { id: "approve", decision: "approve_authorization", iconName: "Check" },
+  { id: "reject", decision: "reject_authorization", iconName: "X" },
+] as const;
+
+interface WorkerAuthorizationProps extends MemberPartProps {
+  readonly worker: SwarmPoolWorkerItem;
+  /** Left out when the pool can't be changed. */
+  readonly controls?: AuthorizationControls;
+}
+
+/** Approves or rejects a worker that waits for authorization. Renders nothing for any other. */
+function WorkerAuthorization({
+  worker,
+  controls,
+  theme,
+  styles,
+  t,
+}: WorkerAuthorizationProps) {
+  const { workerId, display, state, pauseReason } = worker;
+  // A worker is already `opening` when the host refuses to create its session.
+  if (
+    !controls ||
+    (state !== "provisioning" && state !== "opening") ||
+    pauseReason !== "MODE_CEILING_UNVERIFIED"
+  ) {
+    return null;
+  }
+
+  const { onDecide, locked, submitting } = controls;
+  return (
+    <View
+      testID={`swarm-pool-worker-authorization-${workerId}`}
+      style={styles.actionsRow}
+    >
+      {AUTHORIZATION_CHOICES.map(({ id, decision, iconName }) => {
+        const isPrimary = decision === "approve_authorization";
+        const isSubmitting =
+          submitting?.workerId === workerId && submitting.decision === decision;
+        const label = isSubmitting
+          ? t("pool.submittingAction")
+          : t(`pool.action.${decision}`);
+        return (
+          <Pressable
+            key={id}
+            testID={`swarm-pool-worker-${id}-${workerId}`}
+            accessibilityRole="button"
+            accessibilityLabel={`${label}: ${display.fullLabel}`}
+            accessibilityState={{ disabled: locked, busy: isSubmitting }}
+            disabled={locked}
+            onPress={() => void onDecide(workerId, decision)}
+            style={[
+              styles.actionBtn,
+              isPrimary ? styles.actionBtnPrimary : null,
+              locked ? styles.actionBtnDisabled : null,
+            ]}
+          >
+            <Icon
+              name={iconName}
+              size={11}
+              color={
+                locked
+                  ? theme.colors.foregroundMuted
+                  : isPrimary
+                    ? theme.colors.accent
+                    : theme.colors.foreground
+              }
+            />
+            <Text
+              style={
+                locked
+                  ? styles.actionBtnDisabledText
+                  : isPrimary
+                    ? styles.actionBtnPrimaryText
+                    : styles.actionBtnText
+              }
+            >
+              {label}
+            </Text>
+          </Pressable>
+        );
+      })}
+    </View>
+  );
+}
+
 interface TaskHistoryProps extends MemberPartProps {
   readonly tasks: readonly SwarmMemberHistoryTask[];
   readonly testIdPrefix: string;
@@ -979,6 +1092,7 @@ interface OfficialMemberRowProps {
   readonly focused: boolean;
   readonly isLegacyServer: boolean;
   readonly directoryRevoked: boolean;
+  readonly authorization?: AuthorizationControls;
   readonly theme: PluginTheme;
   readonly styles: MemberStyles;
   readonly t: SwarmTranslator;
@@ -995,6 +1109,7 @@ function OfficialMemberRow({
   focused,
   isLegacyServer,
   directoryRevoked,
+  authorization,
   theme,
   styles,
   t,
@@ -1227,6 +1342,16 @@ function OfficialMemberRow({
             workspaceId: member.agentWorkspaceId,
           })}
         </Text>
+      ) : null}
+
+      {poolWorker ? (
+        <WorkerAuthorization
+          worker={poolWorker}
+          controls={authorization}
+          theme={theme}
+          styles={styles}
+          t={t}
+        />
       ) : null}
 
       <View style={styles.actionsRow}>
@@ -1763,11 +1888,13 @@ function PoolRoleRow({
 
 interface UnlistedWorkerRowProps extends MemberPartProps {
   readonly worker: SwarmPoolWorkerItem;
+  readonly authorization?: AuthorizationControls;
 }
 
 /** A pool worker without a member row, such as one that is still starting. */
 function UnlistedWorkerRow({
   worker,
+  authorization,
   theme,
   styles,
   t,
@@ -1826,6 +1953,14 @@ function UnlistedWorkerRow({
           onJumpToTask={onJumpToTask}
         />
       </View>
+
+      <WorkerAuthorization
+        worker={worker}
+        controls={authorization}
+        theme={theme}
+        styles={styles}
+        t={t}
+      />
 
       {historyTasks.length > 0 ? (
         <TaskHistory
@@ -1897,6 +2032,7 @@ interface WorkerPoolCardProps extends MemberPartProps {
   readonly isWide: boolean;
   readonly pending: boolean;
   readonly notice: PoolActionNotice | null;
+  readonly authorization?: AuthorizationControls;
   readonly onScalePool?: SwarmMembersViewProps["onScalePool"];
 }
 
@@ -1911,6 +2047,7 @@ function WorkerPoolCard({
   isWide,
   pending,
   notice,
+  authorization,
   theme,
   styles,
   t,
@@ -1937,6 +2074,8 @@ function WorkerPoolCard({
     edits[roleId] ? [{ roleId, ...edits[roleId] }] : [],
   );
   const canSubmit = changes.length > 0 && !pending;
+  // A decision on a worker locks this card too, but it is not a resize.
+  const isScaling = pending && !authorization?.submitting;
   const added = sum(changes.map(({ from, to }) => Math.max(0, to - from)));
   const removed = sum(changes.map(({ from, to }) => Math.max(0, from - to)));
   const actual = sum(roles.map((role) => role.total));
@@ -2065,7 +2204,7 @@ function WorkerPoolCard({
           <Pressable
             testID="swarm-pool-scale-confirm"
             accessibilityRole="button"
-            accessibilityState={{ disabled: !canSubmit, busy: pending }}
+            accessibilityState={{ disabled: !canSubmit, busy: isScaling }}
             accessibilityHint={
               changes.length === 0 ? t("members.scale.unchanged") : undefined
             }
@@ -2083,7 +2222,7 @@ function WorkerPoolCard({
                   : styles.actionBtnDisabledText
               }
             >
-              {pending
+              {isScaling
                 ? t("members.scale.submittingAction")
                 : t("members.scale.confirmAction")}
             </Text>
@@ -2101,6 +2240,7 @@ function WorkerPoolCard({
             <UnlistedWorkerRow
               key={worker.workerId}
               worker={worker}
+              authorization={authorization}
               theme={theme}
               styles={styles}
               t={t}
@@ -2147,7 +2287,9 @@ export function SwarmMembersView({
   runId,
   generation,
   onScalePool,
+  onDecideAuthorization,
   poolActionPending = false,
+  pendingAuthorization = null,
   poolActionNotice = null,
   theme,
   onOpenAgent,
@@ -2502,6 +2644,15 @@ export function SwarmMembersView({
           board: run,
         }
       : null;
+  const runActive = !board || board.status === "active";
+  const authorization =
+    onDecideAuthorization && runActive
+      ? {
+          onDecide: onDecideAuthorization,
+          locked: poolActionPending,
+          submitting: pendingAuthorization,
+        }
+      : undefined;
 
   return (
     <View testID="swarm-members-view" style={styles.root}>
@@ -2538,10 +2689,11 @@ export function SwarmMembersView({
           key={`pool-${run?.runId}-${run?.generation}`}
           pool={officialModel.pool}
           scaleScope={scaleScope}
-          runActive={!board || board.status === "active"}
+          runActive={runActive}
           isWide={layoutMode === "wide"}
           pending={poolActionPending}
           notice={poolActionNotice}
+          authorization={authorization}
           theme={theme}
           styles={styles}
           t={t}
@@ -2691,6 +2843,7 @@ export function SwarmMembersView({
                         focused={focusedMemberId === group.lead.agentId}
                         isLegacyServer={effectiveIsLegacyServer}
                         directoryRevoked={directoryRevoked}
+                        authorization={authorization}
                         theme={theme}
                         styles={styles}
                         t={t}
@@ -2713,6 +2866,7 @@ export function SwarmMembersView({
                           focused={focusedMemberId === helper.agentId}
                           isLegacyServer={effectiveIsLegacyServer}
                           directoryRevoked={directoryRevoked}
+                          authorization={authorization}
                           theme={theme}
                           styles={styles}
                           t={t}
@@ -2767,6 +2921,7 @@ export function SwarmMembersView({
                       focused={focusedMemberId === worker.agentId}
                       isLegacyServer={effectiveIsLegacyServer}
                       directoryRevoked={directoryRevoked}
+                      authorization={authorization}
                       theme={theme}
                       styles={styles}
                       t={t}
@@ -2817,6 +2972,7 @@ export function SwarmMembersView({
                       focused={focusedMemberId === orphan.agentId}
                       isLegacyServer={effectiveIsLegacyServer}
                       directoryRevoked={directoryRevoked}
+                      authorization={authorization}
                       theme={theme}
                       styles={styles}
                       t={t}

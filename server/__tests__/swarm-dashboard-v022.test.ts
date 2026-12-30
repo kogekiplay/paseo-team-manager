@@ -15,6 +15,7 @@ import type { HostPaseoApi } from "../paseo-types.ts";
 import { buildSwarmDashboardProjection, projectSwarmBoardSnapshot } from "../swarm-dashboard.ts";
 import { appendSwarmEvents, readSwarmJournal } from "../swarm-journal.ts";
 import { SwarmRuntimeService } from "../swarm-runtime.ts";
+import { stageSwarmWorkerDispatch, type SwarmWorkerDispatchJob } from "../swarm-worker-dispatch.ts";
 
 const scope = { serverId: "local", rootCommanderId: "root", runId: "run", generation: 1 };
 const root = { id: "root", workspaceId: "ws", status: "idle" };
@@ -66,7 +67,7 @@ function summary(board: SwarmBoard): WorkspaceSwarmBoardSummary {
   };
 }
 
-function project(board: SwarmBoard, workers: PoolWorker[]) {
+function project(board: SwarmBoard, workers: PoolWorker[], workerDispatchJobs?: SwarmWorkerDispatchJob[]) {
   const workerPool: SwarmWorkerPool = {
     ...scope, poolVersion: 7, desiredByRole: { backend: workers.length }, workers, leases: [],
   };
@@ -74,13 +75,54 @@ function project(board: SwarmBoard, workers: PoolWorker[]) {
     localServerId: scope.serverId, rootCommanderId: root.id, agentsById: new Map([[root.id, root]]),
     routing: { board, workerPool, reservations: [], members: [{ ...actor, roleKind: "commander", parentAgentId: null, status: "idle" }] },
   });
-  const base = { state: { board, workerPool }, summary: summary(board), dashboard };
+  const base = { state: { board, workerPool, workerDispatchJobs }, summary: summary(board), dashboard };
   const result = projectSwarmBoardSnapshot(base, 1);
   assert.ok(result.dashboard);
   SwarmDashboardProjectionV1Schema.parse(result.dashboard);
   WorkspaceSwarmBoardSummarySchema.parse(result.summary);
   return { ...result, dashboard: result.dashboard, workerPool, base };
 }
+
+test("worker summaries hide reserved IDs until host creation and preserve workers without a job", () => {
+  const board = { ...start(), poolProtocol: 1 as const };
+  const { state, job } = stageSwarmWorkerDispatch({
+    board, state: {
+      workerPool: { ...scope, poolVersion: 0, desiredByRole: { backend: 1 }, workers: [], leases: [] },
+      workerDispatchJobs: [],
+    },
+    expectedPoolVersion: 0, workerEpoch: 1, provider: "codex", model: "main", presetId: "preset",
+    callerWorkspaceId: root.workspaceId, nowMs: 2,
+    lease: { ...scope, leaseId: "lease", workerId: "seat", parentAgentId: root.id, roleId: "backend",
+      agentId: null, status: "active", createdAtMs: 1, expiresAtMs: 100 },
+  });
+  const [pending] = state.workerPool.workers;
+  const failed = { ...pending, state: "retired" as const, workerVersion: 3 };
+  const refusal = { ...job, phase: "failed" as const, workerVersion: 3, errorCode: "WORKSPACE_CREATE_UNAUTHORIZED" };
+  const created = {
+    ...refusal, createNonce: "00000000-0000-4000-8000-000000000001", configDigest: "a".repeat(64), checkoutDigest: "b".repeat(64),
+  };
+  const cases: [PoolWorker, SwarmWorkerDispatchJob | undefined, string | null][] = [
+    [pending, job, null],
+    [pending, { ...job, phase: "provisioning", targetWorkspaceId: null, branchName: "tree", configDigest: "a".repeat(64) }, null],
+    [pending, { ...job, phase: "awaiting_authorization", errorCode: "MODE_CEILING_UNVERIFIED" }, null],
+    [failed, refusal, null],
+    [failed, { ...refusal, errorCode: "CANCELLED" }, null],
+    [failed, created, job.preallocatedAgentId],
+    [failed, { ...created, openedWithSwarmTools: true }, job.preallocatedAgentId],
+    [pending, undefined, job.preallocatedAgentId],
+  ];
+  for (const [row, dispatch, agentId] of cases) {
+    const { dashboard, summary, pool } = project(board, [row], dispatch && [dispatch]);
+    const projected = dashboard.workerSummaries![0];
+    assert.equal(projected.agentId, agentId, dispatch?.phase ?? "no job");
+    assert.equal(projected.workerId, job.workerId);
+    assert.equal(projected.state, row.state);
+    if (dispatch?.phase === "awaiting_authorization") assert.equal(projected.pauseReason, dispatch.errorCode);
+    assert.deepEqual(summary.workerSummaries, [projected]);
+    assert.deepEqual(pool?.workerSummaries, [projected]);
+    assert.equal(row.agentId, job.preallocatedAgentId);
+  }
+});
 
 test("pool dashboard counts only live and current submitted seats and keeps collaboration independent of messages", () => {
   const initial = success(enqueueSwarmTasks(start(), { actor, operationId: "queue", nowMs: 2, tasks: [{

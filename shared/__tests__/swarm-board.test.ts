@@ -9,13 +9,15 @@ import { testV019Acceptance } from "./swarm-v019-acceptance.test.ts";
 import { testProjectTeam } from "./project-team.test.ts";
 import { testTeamPlanning } from "./team-planning.test.ts";
 import { expandSwarmPlanInput } from "../swarm-plan.ts";
+import { claimSwarmPoolTask, updateSwarmClaim, type SwarmAssignmentContext } from "../swarm-assignment.ts";
+import { cancelSwarmTask, enqueueSwarmTasks } from "../swarm-task-pool.ts";
 import type { SwarmReservation } from "../swarm-capacity.ts";
 import {
   computeSwarmEndedAlerts, computeSwarmWakeRoutes, isSwarmWakeEnabled, type SwarmWakeInput,
 } from "../swarm-routing.ts";
 import type { SwarmRunMember } from "../swarm-scope.ts";
 import {
-  claimSwarmTask, createSwarmBoard, detectSensitiveSwarmSecret, parseSwarmBoardSnapshot, postSwarmMessage,
+  claimSwarmFiles, claimSwarmTask, createSwarmBoard, detectSensitiveSwarmSecret, parseSwarmBoardSnapshot, postSwarmMessage,
   readSwarmBoardView, registerSwarmTasks, resolveSwarmItem, sanitizeSwarmText, serializeSwarmBoardSnapshot,
   SwarmBoardSnapshotSchema, updateSwarmTask, DEFAULT_SWARM_INCREMENTAL_LIMIT, MAX_SWARM_CONTRACT_CHARS,
   MAX_SWARM_MESSAGE_CHARS, MAX_SWARM_MESSAGES, MAX_SWARM_OPERATION_RECEIPTS, MAX_SWARM_SNAPSHOT_BYTES,
@@ -369,6 +371,112 @@ test("B03 reassign requires confirmed exit and CAS, stale evidence is an indepen
   expectCode(updateSwarmTask(finished, { ...late, actor: { ...worker, agentId: "outsider" } }), "UNAUTHORIZED");
   expectCode(updateSwarmTask(finished, { ...late, attempt: 2 }), "UNAUTHORIZED");
   expectCode(updateSwarmTask(active, { ...done, actor: other, expectedVersion: 6, attempt: 3 }), "VERSION_CONFLICT");
+});
+
+const poolSpec = { taskId: "T1", roleId: "backend", title: "Review", goal: "Review API" };
+const enqueue = { actor: commander, operationId: "enqueue", nowMs: 2 };
+
+function pull(board: SwarmBoard, actor = worker) {
+  const context: SwarmAssignmentContext = {
+    workerEpoch: 1,
+    worker: {
+      ...scope, workerId: "worker-" + actor.agentId, agentId: actor.agentId, roleId: actor.roleId, parentAgentId: commander.agentId,
+      provider: "codex", model: "model", workspaceId: "main", state: "idle", assignment: null,
+      workerVersion: 1, createdAtMs: 1, updatedAtMs: 1, idleSinceMs: 1,
+    },
+  };
+  const result = success(claimSwarmPoolTask(board, {
+    actor, operationId: "pull-" + board.revision, nowMs: board.updatedAtMs + 1,
+  }, context));
+  assert.ok(result.claim);
+  return { board: result.board, claim: result.claim, context };
+}
+
+test("pool reassignment after exit releases locks, clears cancellation and allows another worker to claim the next attempt", () => {
+  const queued = success(enqueueSwarmTasks(empty(), { ...enqueue, tasks: [{ ...poolSpec, claimScopes: ["src"] }] })).board;
+  const first = pull(queued);
+  const locked = success(claimSwarmFiles(first.board, {
+    ...claim, operationId: "lock", attempt: 1, expectedVersion: 2, paths: ["src/file"],
+  }, first.context.worker)).board;
+  const blocked = success(updateSwarmClaim(locked, {
+    actor: worker, operationId: "wait", nowMs: 4, claimId: first.claim.claimId, claimVersion: 1,
+    status: "blocked", waitingOn: ["review"], progressNote: "checking",
+  }, first.context)).board;
+  const before = success(cancelSwarmTask(blocked, {
+    actor: commander, operationId: "cancel", nowMs: 5, taskId: "T1", taskVersion: 4,
+  })).board;
+  const resolution = { kind: "reassign_task", taskId: "T1", expectedVersion: 5, ownerExited: true } as const;
+  expectCode(resolve(before, { ...resolution, ownerExited: false }), "INVALID_TRANSITION");
+  expectCode(resolve(before, { ...resolution, expectedVersion: 4 }), "VERSION_CONFLICT");
+  expectCode(resolve(before, resolution, worker), "UNAUTHORIZED");
+  const input = { actor: commander, operationId: "reassign", nowMs: 6, resolution };
+  const result = success(resolveSwarmItem(before, input));
+  const board = restore(result.board);
+  assert.deepEqual(result.revokedClaimIds, [first.claim.claimId]);
+  assert.deepEqual(result.receipt.revokedClaimIds, result.revokedClaimIds);
+  assert.equal(board.revision, before.revision + 1);
+  assert.deepEqual(board.claims, []);
+  assert.deepEqual(board.fileClaims, []);
+  assert.partialDeepStrictEqual(board.tasks[0], {
+    version: 6, attempt: 2, status: "pending", ownerAgentId: null, previousOwnerAgentIds: [worker.agentId],
+    cancelRequested: false, blocker: null, progressNote: null, lastProgressAtMs: null, evidence: null,
+  });
+  assert.deepEqual(board.tasks[0].waitingOn, []);
+  assert.equal(board.tasks[0].claimedAtMs, undefined);
+  assert.partialDeepStrictEqual(board.tasks[0].participations?.[0], {
+    claimId: first.claim.claimId, status: "revoked", summary: "REASSIGNED", version: 3, taskAttempt: 1, updatedAtMs: 6,
+  });
+  const second = pull(board, other);
+  assert.equal(second.claim.taskAttempt, 2);
+  assert.equal(second.board.tasks[0].ownerAgentId, other.agentId);
+  const replay = success(resolveSwarmItem(restore(second.board), input));
+  assert.ok(replay.replayed);
+  assert.deepEqual(replay.revokedClaimIds, result.revokedClaimIds);
+  assert.deepEqual(replay.board.claims, [second.claim]);
+});
+
+test("pool reassignment reopens all collaborative slots and archives only active claims", () => {
+  const queued = success(enqueueSwarmTasks(empty(), {
+    ...enqueue, tasks: [{ ...poolSpec, claimMode: "collaborative", maxParticipants: 3 }],
+  })).board;
+  const first = pull(queued);
+  const second = pull(first.board, other);
+  const third = pull(second.board, { ...worker, agentId: "third" });
+  const before = success(updateSwarmClaim(third.board, {
+    actor: worker, operationId: "submit", nowMs: 6, claimId: first.claim.claimId, claimVersion: 1,
+    status: "done", evidence: "verified",
+  }, first.context)).board;
+  const resolution = { kind: "reassign_task", taskId: "T1", expectedVersion: before.tasks[0].version, ownerExited: true } as const;
+  expectCode(resolve(before, { ...resolution, ownerExited: false }), "INVALID_TRANSITION");
+  const result = success(resolve(before, resolution));
+  const board = restore(result.board);
+  assert.deepEqual(result.revokedClaimIds, [second.claim.claimId, third.claim.claimId]);
+  assert.deepEqual(board.claims, []);
+  assert.deepEqual(board.tasks[0].previousOwnerAgentIds, [null]);
+  assert.deepEqual(board.tasks[0].slots?.map(s => s.claimId), [null, null, null]);
+  assert.deepEqual(board.tasks[0].participations?.map(p => [p.status, p.summary]),
+    [["submitted", "verified"], ["revoked", "REASSIGNED"], ["revoked", "REASSIGNED"]]);
+  assert.equal(pull(board, other).claim.taskAttempt, 2);
+});
+
+test("pool reassignment rejects settled tasks and leads with unsettled helpers even after exit", () => {
+  const queued = success(enqueueSwarmTasks(empty(), { ...enqueue, tasks: [{ ...poolSpec, allowLeadSpawn: true }] })).board;
+  const first = pull(queued);
+  const resolution = { kind: "reassign_task", taskId: "T1", ownerExited: true, expectedVersion: 2 } as const;
+  const family = success(enqueueSwarmTasks(first.board, {
+    ...enqueue, operationId: "add", tasks: [{ ...poolSpec, taskId: "helper", parentTaskId: "T1" }],
+  })).board;
+  expectCode(resolve(family, resolution), "ACTIVE_HELPERS");
+  const dropped = success(resolve(first.board, { ...resolution, kind: "drop_task" }));
+  assert.deepEqual(dropped.receipt.revokedClaimIds, [first.claim.claimId]);
+  assert.equal(restore(dropped.board).tasks[0].participations?.[0].summary, "DROPPED");
+  const complete = success(updateSwarmClaim(first.board, {
+    actor: worker, operationId: "submit", nowMs: 4, claimId: first.claim.claimId, claimVersion: 1,
+    status: "done", evidence: "verified",
+  }, first.context)).board;
+  for (const board of [dropped.board, complete]) {
+    expectCode(resolve(board, { ...resolution, expectedVersion: 3 }), "INVALID_TRANSITION");
+  }
 });
 
 test("re-registration requires an explicit pending retry, preserves history and rechecks both graphs", () => {

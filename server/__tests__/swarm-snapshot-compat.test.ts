@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import {
   initialSwarmDeliveryState, pruneSwarmRuntimePrivateState, type SwarmRuntimePrivateState,
@@ -8,6 +11,8 @@ import {
   downgradeSwarmRootV022ToV021, preflightSwarmRootV022ToV021, SwarmRootSnapshotSchema,
   SwarmRootV0210Schema, SwarmRootV021Schema, validateSwarmRootV017, validateSwarmRootV018,
 } from "../swarm-snapshot-compat.ts";
+import { fileName, SwarmStore } from "../swarm-store.ts";
+import { stageSwarmWorkerDispatch } from "../swarm-worker-dispatch.ts";
 
 function legacy() {
   const identity = { serverId: "local", rootCommanderId: "root" };
@@ -521,6 +526,56 @@ test("the projection preserves full evidence and carries the selected participan
   assert.ok(projected.ok);
   assert.equal(projected.snapshot.board.tasks[0].evidence, raw.board.tasks[0].evidence);
   assert.equal(projected.snapshot.board.tasks[0].progressNote, "review accepted | tested recovery");
+});
+
+test("offline downgrade requires the store to settle an uncreated worker, lease and authorization together", async t => {
+  const temp = await mkdtemp(join(tmpdir(), "swarm-compat-"));
+  const directory = join(temp, "snapshots");
+  const store = new SwarmStore({ directory, now: () => 10 });
+  t.after(async () => {
+    await store.dispose();
+    await rm(temp, { recursive: true, force: true });
+  });
+  const disk = async () => JSON.parse(await readFile(join(directory, fileName("local", "root")), "utf8"));
+  const initial = await store.getOrCreateRun("local", "root", "config");
+  assert.ok(initial.ok);
+  const board = { ...initial.state.board, poolProtocol: 1 as const };
+  const { serverId, rootCommanderId, runId, generation } = board;
+  const scope = { serverId, rootCommanderId, runId, generation };
+  const { state, job } = stageSwarmWorkerDispatch({
+    board, state: {
+      workerPool: { ...scope, poolVersion: 0, desiredByRole: { backend: 1 }, workers: [], leases: [] },
+      workerDispatchJobs: [],
+    },
+    expectedPoolVersion: 0, workerEpoch: 1, provider: "codex", model: "main", presetId: "preset",
+    callerWorkspaceId: "main", nowMs: 10,
+    lease: { ...scope, leaseId: "lease", workerId: "worker", parentAgentId: rootCommanderId, roleId: "backend",
+      agentId: null, status: "active", createdAtMs: 10, expiresAtMs: 600_010 },
+  });
+  const saved = await store.saveState(initial.state, {
+    board, workerPool: state.workerPool,
+    workerDispatchJobs: [{ ...job, phase: "awaiting_authorization", errorCode: "MODE_CEILING_UNVERIFIED" }],
+  });
+  assert.ok(saved.ok);
+  const pending = await disk();
+  const blocked = { ok: false, issues: ["ACTIVE_RUN", "ACTIVE_WORKER_LEASE", "UNSETTLED_WORKERS"] };
+  assert.deepEqual(preflightSwarmRootV022ToV021(pending), blocked);
+  assert.deepEqual(downgradeSwarmRootV022ToV021(pending), blocked);
+  assert.deepEqual(await disk(), pending);
+  const done = await store.completeRun(serverId, rootCommanderId, { operationId: "complete", fingerprint: "0:2:0" });
+  assert.ok(done.ok);
+  const settled = await disk();
+  for (const patch of [
+    { workerDispatchJobs: pending.workerDispatchJobs },
+    { workerPool: { ...settled.workerPool, workers: pending.workerPool.workers } },
+  ]) assert.deepEqual(preflightSwarmRootV022ToV021({ ...settled, ...patch }), { ok: false, issues: ["UNSETTLED_WORKERS"] });
+  assert.deepEqual(preflightSwarmRootV022ToV021(settled), { ok: true, issues: [] });
+  const result = downgradeSwarmRootV022ToV021(settled);
+  assert.ok(result.ok);
+  assert.equal(result.snapshot.board.status, "completed");
+  assert.equal(Object.hasOwn(result.snapshot, "workerPool"), false);
+  assert.equal(Object.hasOwn(result.snapshot, "workerDispatchJobs"), false);
+  assert.ok(SwarmRootV021Schema.safeParse(result.snapshot).success);
 });
 
 test("preflight and downgrade block unresolved authority, creation, delivery and collaboration without partial output", () => {

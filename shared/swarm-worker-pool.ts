@@ -120,10 +120,19 @@ export function transitionPoolWorker(worker: PoolWorker, input: PoolWorkerTransi
 
 const timing = z.strictObject({
   nowMs: count, idleRetireMs: count.default(DEFAULT_SWARM_IDLE_RETIRE_MS), rotateWorkerIds: z.array(id).optional(),
+  releasePendingWorkerIds: z.array(id).readonly().optional(),
 });
 const resize = timing.extend({ targets: SwarmPlanRequestSchema.shape.pool });
 
-function planResize(pool: SwarmWorkerPool, { nowMs, idleRetireMs, rotateWorkerIds }: z.output<typeof timing>) {
+// A refused create can leave a worker in opening. The host must also confirm
+// that creation never happened before releasing either kind of pending worker.
+export function isPendingPoolWorker(worker: PoolWorker) {
+  return (worker.state === "provisioning" || worker.state === "opening") && !worker.assignment;
+}
+
+function planResize(pool: SwarmWorkerPool, input: z.output<typeof resize>) {
+  const { nowMs, idleRetireMs, rotateWorkerIds, releasePendingWorkerIds, targets } = input;
+  const targetedRoles = new Set(targets?.map(target => target.roleId.toLowerCase()));
   const needed = new Map(Object.entries(pool.desiredByRole));
   for (const slot of collectWorkerSlots(pool.workers, pool.leases, nowMs).values()) {
     const role = slot.roleId.toLowerCase();
@@ -140,18 +149,28 @@ function planResize(pool: SwarmWorkerPool, { nowMs, idleRetireMs, rotateWorkerId
     const role = worker.roleId.toLowerCase();
     needed.set(role, (needed.get(role) ?? 0) + 1);
   }
+  const pending = new Set(releasePendingWorkerIds);
+  const retire: PoolWorker[] = [];
+  for (const worker of pool.workers) {
+    if (!pending.has(worker.workerId) || !isPendingPoolWorker(worker)) continue;
+    const role = worker.roleId.toLowerCase();
+    const remaining = needed.get(role) ?? 0;
+    if (!targetedRoles.has(role) || remaining >= 0) continue;
+    retire.push(worker);
+    needed.set(role, remaining + 1);
+  }
   // A worker that cannot serve the queue can rotate even at the desired count.
   // Count its departure before retiring any additional surplus seats.
   const rotate = new Set(rotateWorkerIds);
   const idle = pool.workers
     .filter(worker => worker.state === "idle" && !worker.assignment && worker.idleSinceMs !== null &&
-      (rotate.has(worker.workerId) || nowMs - worker.idleSinceMs >= idleRetireMs))
+      (rotate.has(worker.workerId) || targetedRoles.has(worker.roleId.toLowerCase()) ||
+        nowMs - worker.idleSinceMs >= idleRetireMs))
     .sort((a, b) => {
       if (rotate.has(a.workerId) !== rotate.has(b.workerId)) return rotate.has(a.workerId) ? -1 : 1;
       if (a.idleSinceMs !== b.idleSinceMs) return a.idleSinceMs! - b.idleSinceMs!;
       return a.workerId < b.workerId ? -1 : a.workerId > b.workerId ? 1 : 0;
     });
-  const retire: PoolWorker[] = [];
   for (const worker of idle) {
     const role = worker.roleId.toLowerCase();
     const remaining = needed.get(role) ?? 0;
@@ -185,21 +204,34 @@ export function reconcileSwarmWorkerPool(pool: SwarmWorkerPool, input: z.input<t
     changed = true;
   }
   const { provision, retire } = planResize({ ...pool, desiredByRole }, parsed.data);
-  const retiring = new Map<string, PoolWorker>();
+  const updated = new Map<string, PoolWorker>();
+  const retiringWorkerIds: string[] = [];
+  const released = new Set<string>();
   for (const worker of retire) {
-    const result = transitionPoolWorker(worker, {
+    let result = transitionPoolWorker(worker, {
       expectedWorkerVersion: worker.workerVersion, state: "retiring", nowMs,
     });
     if (!result.ok) return { ok: false, code: result.code, pool } as const;
-    retiring.set(worker.workerId, result.worker);
+    if (isPendingPoolWorker(worker)) {
+      result = transitionPoolWorker(result.worker, {
+        expectedWorkerVersion: result.worker.workerVersion, state: "retired", nowMs,
+      });
+      if (!result.ok) return { ok: false, code: result.code, pool } as const;
+      released.add(worker.workerId);
+    } else {
+      retiringWorkerIds.push(worker.workerId);
+    }
+    updated.set(worker.workerId, result.worker);
   }
   let next = pool;
-  if (changed || retiring.size) {
+  if (changed || updated.size) {
     if (!Number.isSafeInteger(pool.poolVersion + 1)) return { ok: false, code: "INVALID_REQUEST", pool } as const;
     next = {
       ...pool, desiredByRole, poolVersion: pool.poolVersion + 1,
-      workers: pool.workers.map(worker => retiring.get(worker.workerId) ?? worker),
+      workers: pool.workers.map(worker => updated.get(worker.workerId) ?? worker),
+      leases: released.size ? pool.leases.map(lease => lease.status === "active" && released.has(lease.workerId)
+        ? { ...lease, status: "released" } : lease) : pool.leases,
     };
   }
-  return { ok: true, pool: next, provision, retiringWorkerIds: [...retiring.keys()] } as const;
+  return { ok: true, pool: next, provision, retiringWorkerIds, releasedPendingWorkerIds: Array.from(released) } as const;
 }

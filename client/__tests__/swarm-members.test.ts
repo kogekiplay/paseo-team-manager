@@ -8,6 +8,7 @@ import { PluginTranslationRuntime } from "@getpaseo/plugin/client/host";
 import { defineTranslations, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import {
   SwarmPoolProjectionSchema,
+  SwarmPoolWorkerSummarySchema,
   swarmPoolMutateInputSchema,
   WorkspaceSwarmTaskSummarySchema,
   type SwarmDashboardGraph,
@@ -600,6 +601,18 @@ function makeWorker(
     retireRequested: false,
     ...overrides,
   };
+}
+
+/** A worker that can't start until the user approves its permissions. */
+function makeWaitingWorker(
+  workerId: string,
+  overrides: Partial<SwarmPoolWorkerSummary> = {},
+): SwarmPoolWorkerSummary {
+  return makeWorker(workerId, {
+    state: "provisioning",
+    pauseReason: "MODE_CEILING_UNVERIFIED",
+    ...overrides,
+  });
 }
 
 /** Goes through the wire schema, so each test uses a pool that a server can send. */
@@ -1974,6 +1987,208 @@ describe("SwarmMembersView worker pool (v0.22.0)", () => {
     assert.equal(textOf(tree, "swarm-members-official-title"), "本轮成员（1）");
   });
 
+  it("lets the user approve or reject a worker that waits for authorization, with or without a member row", () => {
+    const decisions: unknown[] = [];
+    const props: SwarmMembersModule.SwarmMembersViewProps = {
+      ...poolView,
+      dashboard: makeDashboard({
+        members: [makeMember({ agentId: "agent-w-listed" })],
+      }),
+      layoutMode: "narrow",
+      pool: makePool({
+        workerSummaries: [
+          makeWaitingWorker("w-listed"),
+          makeWaitingWorker("w-new", { agentId: null }),
+          makeWorker("w-idle"),
+        ],
+      }),
+      onDecideAuthorization: (...decision) => {
+        decisions.push(decision);
+      },
+    };
+    const rows = [
+      ["w-listed", "swarm-member-row-agent-w-listed"],
+      ["w-new", "swarm-pool-worker-row-w-new"],
+    ] as const;
+
+    for (const [locale, approve, reject] of [
+      ["en", "Allow", "Deny"],
+      ["zh-CN", "批准授权", "拒绝授权"],
+    ] as const) {
+      decisions.length = 0;
+      const mounted = mountMembersView(props, locale);
+      for (const [workerId, rowId] of rows) {
+        const row = findByTestId(mounted.tree, rowId);
+        const group = findByTestId(
+          row,
+          `swarm-pool-worker-authorization-${workerId}`,
+        );
+        assert.equal(collectText(group), `${approve} ${reject}`);
+        assert.equal(flattenStyle(group?.props.style).flexWrap, "wrap");
+        press(mounted, `swarm-pool-worker-approve-${workerId}`);
+        press(mounted, `swarm-pool-worker-reject-${workerId}`);
+      }
+      assert.deepEqual(decisions, [
+        ["w-listed", "approve_authorization"],
+        ["w-listed", "reject_authorization"],
+        ["w-new", "approve_authorization"],
+        ["w-new", "reject_authorization"],
+      ]);
+      // The buttons look alike in every row, so the label has to name the worker.
+      assert.equal(
+        findByTestId(mounted.tree, "swarm-pool-worker-approve-w-new")?.props
+          .accessibilityLabel,
+        `${approve}: backend · w-new`,
+      );
+      assert.equal(
+        findByTestId(mounted.tree, "swarm-pool-worker-authorization-w-idle"),
+        null,
+      );
+    }
+  });
+
+  it("offers the decision on an opening worker only while it waits for authorization", () => {
+    const decisions: unknown[] = [];
+    const mounted = mountMembersView(
+      {
+        ...poolView,
+        pool: makePool({
+          workerSummaries: [
+            makeWaitingWorker("w-refused", { state: "opening" }),
+            makeWorker("w-starting", { state: "opening" }),
+          ],
+        }),
+        onDecideAuthorization: (...decision) => {
+          decisions.push(decision);
+        },
+      },
+      "zh-CN",
+    );
+    for (const workerId of ["w-refused", "w-starting"]) {
+      assert.equal(
+        textOf(mounted.tree, `swarm-pool-worker-status-${workerId}`),
+        "启动中",
+      );
+    }
+
+    assert.equal(
+      textOf(mounted.tree, "swarm-pool-worker-authorization-w-refused"),
+      "批准授权 拒绝授权",
+    );
+    press(mounted, "swarm-pool-worker-approve-w-refused");
+    press(mounted, "swarm-pool-worker-reject-w-refused");
+    assert.deepEqual(decisions, [
+      ["w-refused", "approve_authorization"],
+      ["w-refused", "reject_authorization"],
+    ]);
+
+    assert.deepEqual(
+      findNodes(mounted.tree, ({ props }) =>
+        /^swarm-pool-worker-(?:authorization|approve|reject)-w-starting$/.test(
+          String(props.testID),
+        ),
+      ),
+      [],
+    );
+  });
+
+  it("offers no decision when read-only, once the run winds down, or on any other worker", () => {
+    const withWorker = (overrides: Partial<SwarmPoolWorkerSummary>) => ({
+      pool: makePool({ workerSummaries: [makeWaitingWorker("w1", overrides)] }),
+    });
+    const waiting: SwarmMembersModule.SwarmMembersViewProps = {
+      ...poolView,
+      ...withWorker({}),
+      onScalePool: () => {},
+      onDecideAuthorization: () => {},
+    };
+    const buttons = (tree: VirtualNode | null) =>
+      findNodes(tree, ({ props }) =>
+        /^swarm-pool-worker-(?:authorization|approve|reject)-/.test(
+          String(props.testID),
+        ),
+      );
+    assert.equal(buttons(renderView(waiting)).length, 3);
+
+    const otherStates = SwarmPoolWorkerSummarySchema.shape.state.exclude([
+      "provisioning",
+      "opening",
+    ]).options;
+    const cases: Partial<SwarmMembersModule.SwarmMembersViewProps>[] = [
+      { onDecideAuthorization: undefined },
+      { board: makeBoard({ status: "draining" }) },
+      { board: makeBoard({ status: "completed" }) },
+      { directoryRevoked: true },
+      ...otherStates.map((state) => withWorker({ state })),
+      withWorker({ pauseReason: undefined }),
+      withWorker({ pauseReason: "MODE_CEILING_EXCEEDED" }),
+    ];
+    for (const overrides of cases) {
+      const props = { ...waiting, ...overrides };
+      const tree = renderView(props);
+      assert.deepEqual(buttons(tree), [], JSON.stringify(overrides));
+      assert.equal(
+        JSON.stringify(tree),
+        JSON.stringify(renderView({ ...props, onDecideAuthorization: undefined })),
+        "the callback alone changes nothing",
+      );
+    }
+  });
+
+  it("locks every decision while a change is on its way, and marks the one being sent", () => {
+    const mounted = mountMembersView(
+      {
+        ...poolView,
+        pool: makePool({
+          workerSummaries: [makeWaitingWorker("w1"), makeWaitingWorker("w2")],
+        }),
+        onScalePool: () => {},
+        onDecideAuthorization: () => {},
+        poolActionPending: true,
+        pendingAuthorization: {
+          workerId: "w1",
+          decision: "reject_authorization",
+        },
+      },
+      "zh-CN",
+    );
+    const buttons = () =>
+      ["approve-w1", "reject-w1", "approve-w2", "reject-w2"].map((id) => {
+        const testID = `swarm-pool-worker-${id}`;
+        const { disabled, accessibilityState } =
+          findByTestId(mounted.tree, testID)?.props ?? {};
+        return [textOf(mounted.tree, testID), disabled, accessibilityState];
+      });
+    const locked = { disabled: true, busy: false };
+
+    assert.deepEqual(buttons(), [
+      ["批准授权", true, locked],
+      ["提交中...", true, { disabled: true, busy: true }],
+      ["批准授权", true, locked],
+      ["拒绝授权", true, locked],
+    ]);
+    // A decision locks the targets as well, but nothing is being resized.
+    assert.equal(textOf(mounted.tree, "swarm-pool-scale-confirm"), "确认调整");
+    assert.equal(isDisabled(mounted.tree, "swarm-pool-increase-backend"), true);
+
+    mounted.rerender({ pendingAuthorization: null });
+    assert.equal(textOf(mounted.tree, "swarm-pool-scale-confirm"), "调整中...");
+    assert.deepEqual(
+      buttons(),
+      ["批准授权", "拒绝授权", "批准授权", "拒绝授权"].map((label) => [
+        label,
+        true,
+        locked,
+      ]),
+    );
+
+    mounted.rerender({ poolActionPending: false });
+    assert.deepEqual(
+      buttons().map(([, disabled]) => disabled),
+      [false, false, false, false],
+    );
+  });
+
   it("gives members outside the pool a history only once they have one", () => {
     const tasks = [
       makeTask({ taskId: "t-old", status: "done", ownerAgentId: "lead-1" }),
@@ -2070,7 +2285,12 @@ describe("SwarmMembersView worker pool (v0.22.0)", () => {
       runId: "run-20",
       generation: 2,
       onScalePool: () => {},
+      onDecideAuthorization: () => {},
       poolActionPending: true,
+      pendingAuthorization: {
+        workerId: "w1",
+        decision: "approve_authorization",
+      },
       poolActionNotice: { kind: "applied", text: "Worker targets updated." },
     });
     assert.equal(JSON.stringify(after), JSON.stringify(before));

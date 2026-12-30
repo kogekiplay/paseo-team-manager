@@ -100,7 +100,7 @@ export function readCatalogWithinBudget<T>(
 
 export async function fetchProviderCatalogSnapshot(
   paseo: PaseoApi,
-  { cwd, refresh = false, homeDir = "/", waitForReady = true, waitReadyTimeoutMs = 3500, controlTimeoutMs = 2500, signal }: {
+  { cwd, refresh = false, homeDir = "/", waitForReady = true, waitReadyTimeoutMs = 3500, controlTimeoutMs = 5000, signal }: {
     cwd?: string;
     refresh?: boolean;
     homeDir?: string;

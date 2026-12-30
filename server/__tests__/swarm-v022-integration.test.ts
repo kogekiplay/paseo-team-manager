@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { DEFAULT_TEAM_SETTINGS } from "../../shared/settings.ts";
-import { buildSwarmModeTogglePatch } from "../../shared/swarm-mode.ts";
+import { computeTeamSyncFingerprint, DEFAULT_TEAM_SETTINGS, PARENT_AGENT_ID_LABEL } from "../../shared/settings.ts";
+import { buildSwarmModeTogglePatch, computeSwarmGeneration, resolveSwarmModeState } from "../../shared/swarm-mode.ts";
 import type { SwarmClaim } from "../../shared/swarm-board.ts";
 import type { HostPaseoApi } from "../paseo-types.ts";
+import { resolveSwarmWorkerBinding } from "../hooks.ts";
+import { capabilities } from "./test-helpers.ts";
 import { SwarmRuntimeService, type SwarmCaller, type SwarmRuntimeServiceOptions } from "../swarm-runtime.ts";
 import { SwarmStore } from "../swarm-store.ts";
 
@@ -16,6 +19,7 @@ const roleId = "backend";
 const task = (taskId: string) => ({ roleId, taskId, title: "Review " + taskId, goal: "Inspect the changes" });
 const pool = (count: number) => [{ roleId, count }];
 const scope = { serverId: "local", rootCommanderId: "root", workspaceId: "main" };
+const rootKey = JSON.stringify([scope.serverId, scope.rootCommanderId]);
 
 function success<T extends { ok: boolean }>(result: T) {
   if (!result.ok) assert.fail(JSON.stringify(result));
@@ -25,6 +29,7 @@ function success<T extends { ok: boolean }>(result: T) {
 async function fixture(t: TestContext, maxWorkerPosts = 16) {
   const directory = await mkdtemp(join(tmpdir(), "swarm-w3a-"));
   const { serverId, workspaceId } = scope;
+  const catalog = { version: "0:1" };
   const root = {
     id: "root", workspaceId, cwd: directory, status: "idle", provider: "codex", model: "main",
     availableModes: modes, currentModeId: "plan", options: { auto_accept: false },
@@ -45,7 +50,7 @@ async function fixture(t: TestContext, maxWorkerPosts = 16) {
     directory: join(directory, "state"), homeDir: directory, getSettings: () => settings, isReady: () => true,
     getAgentCapabilities: () => ({ tools: true, disabledTools: [], limited: false, reasons: [], appendSystemPrompt: true }),
     catalogCache: { ensureFreshDetailed: async () => ({
-      fresh: true, version: "catalog", providers: [{ provider: "codex", status: "ready" as const, label: "Codex",
+      fresh: true, version: catalog.version, providers: [{ provider: "codex", status: "ready" as const, label: "Codex",
         enabled: true, defaultModeId: "plan", modes, controls: [],
         models: [{ id: "main", label: "Main", isDefault: true, thinkingOptions: [] }] }],
     }) },
@@ -83,6 +88,7 @@ async function fixture(t: TestContext, maxWorkerPosts = 16) {
   }
   const workspace = { id: workspaceId, workspaceDirectory: directory, workspaceKind: "directory",
     projectId: "project", parentWorkspaceId: "", branch: "main", metadata: {} };
+  const workspaces = new Map([[workspaceId, workspace]]);
   const paseo = {
     hosts: { list: async () => ({ self: { serverId } }) },
     agents: { ref, list: async () => ({ entries: [...rows.values()].map(agent => ({ agent })), pageInfo: { nextCursor: null } }) },
@@ -91,17 +97,18 @@ async function fixture(t: TestContext, maxWorkerPosts = 16) {
       listControls: async () => ({ provider: "codex", options: root.options, controls: [] }),
     },
     workspaces: {
-      list: async () => ({ entries: [workspace], pageInfo: { nextCursor: null } }),
-      ref: () => ({ refresh: async () => workspace, agents: { async create(input: Create) {
+      list: async () => ({ entries: [...workspaces.values()], pageInfo: { nextCursor: null } }),
+      ref: (workspaceId: string) => ({ refresh: async () => workspaces.get(workspaceId), agents: { async create(input: Create) {
         try {
           assert.equal(store.isRootLockHeld(), false);
+          const cwd = workspaces.get(workspaceId)!.workspaceDirectory;
           const request = { workspaceId, metadata: input.metadata, parentAgentId: root.id, config: {
-            cwd: directory, provider: root.provider, model: root.model,
+            cwd, provider: root.provider, model: root.model,
             modeId: input.config?.modeId, providerOptions: input.config?.options,
           } };
           await runtime.authorizeCreateBefore(paseo, request);
           await assert.rejects(runtime.authorizeCreateBefore(paseo, request));
-          const opening = { workspaceId, agentId: input.agentId!, provider: root.provider, cwd: directory,
+          const opening = { workspaceId, agentId: input.agentId!, provider: root.provider, cwd,
             labels: input.labels!, metadata: input.metadata!, purpose: "interactive" as const, reason: "create" as const,
             background: false, parentAgentId: root.id,
             capabilities: { tools: true, disabledTools: [], workspaceManage: true, appendSystemPrompt: true, mcpServers: true } };
@@ -109,7 +116,8 @@ async function fixture(t: TestContext, maxWorkerPosts = 16) {
           assert.ok(auth.authorized);
           assert.ok(await auth.recordTools?.());
           assert.equal(await auth.recordTools?.(), false);
-          rows.set(opening.agentId, { ...root, id: opening.agentId, status: "running", parentAgentId: root.id,
+          rows.set(opening.agentId, { ...root, workspaceId, cwd, id: opening.agentId, parentAgentId: root.id,
+            status: workspaceId === scope.workspaceId ? "running" : "idle",
             labels: input.labels, metadata: input.metadata });
           return ref(opening.agentId);
         } catch (error) {
@@ -135,7 +143,7 @@ async function fixture(t: TestContext, maxWorkerPosts = 16) {
     expectedVersion: claim.version, evidence: "verified " + claim.taskId, next,
   }, rows.get(claim.agentId)!));
   return {
-    state, plan, board, worker, agent, pull, done, rows, queue, withdrawals, root, settings, paseo,
+    state, plan, board, worker, agent, pull, done, rows, queue, withdrawals, root, settings, paseo, workspaces, catalog,
     get runtime() { return runtime; },
     async restart() {
       await runtime.dispose();
@@ -144,6 +152,83 @@ async function fixture(t: TestContext, maxWorkerPosts = 16) {
     },
   };
 }
+
+test("a stable pool survives catalog recovery and restart through worker launch and assignment", async t => {
+  const f = await fixture(t);
+  await f.plan({ operationId: "enqueue", pool: [], tasks: [task("review")] });
+  const stable = computeSwarmGeneration({
+    ...resolveSwarmModeState(f.settings.swarmMode), catalogVersion: null,
+    presetId: f.settings.presets[0].id, teamSyncFingerprint: computeTeamSyncFingerprint(f.settings),
+  });
+  assert.equal(f.state().configGeneration, stable);
+  f.catalog.version = "0:2";
+  await f.restart();
+  await f.plan({ operationId: "start", pool: pool(1) });
+  assert.equal(f.state().workerDispatchJobs?.[0].phase, "queued");
+  assert.equal(f.state().configGeneration, stable);
+  f.agent().status = "idle";
+  f.catalog.version = "1:3";
+  await f.runtime["scheduler"](f.paseo, scope.serverId).schedule(rootKey);
+  assert.equal(f.state().board.claims?.[0].taskId, "review");
+});
+
+test("a closed resident resumes with a parent label across concurrent board writes but rejects stale placement", async t => {
+  const f = await fixture(t);
+  await f.plan({ operationId: "start", tasks: [task("review")], pool: pool(1) });
+  const agent = f.agent();
+  delete agent.parentAgentId;
+  agent.labels = { ...agent.labels, [PARENT_AGENT_ID_LABEL]: f.root.id };
+  assert.ok(resolveSwarmWorkerBinding(f.state(), agent.id, f.rows, 2));
+  agent.status = "closed";
+  const request = { agentId: agent.id, workspaceId: agent.workspaceId, provider: agent.provider, cwd: agent.cwd,
+    labels: agent.labels, metadata: agent.metadata, reason: "resume" as const, purpose: "interactive" as const, capabilities };
+  const resume = (cwd = agent.cwd) => f.runtime.authorizeOpenBefore(f.paseo, { ...request, cwd },
+    { root: f.root, parent: f.root, maxDepth: 2 });
+  await f.restart();
+  const store = f.runtime["store"];
+  const load = store.ensureLoaded.bind(store);
+  t.mock.method(store, "ensureLoaded", async (...args: Parameters<typeof load>) => {
+    const previous = await load(...args);
+    success(await f.board({ action: "resolve", resolution: "reprioritize", taskId: "review", priority: 7,
+      operationId: "concurrent", expectedVersion: 1 }));
+    return previous;
+  }, { times: 1 });
+  assert.equal((await resume()).authorized, true);
+  assert.equal(f.state().board.tasks[0].priority, 7);
+  assert.equal((await resume(join(agent.cwd, "other"))).authorized, false);
+  agent.archivedAt = new Date().toISOString();
+  assert.equal((await resume()).authorized, false);
+  agent.archivedAt = null;
+  success(await f.board({ action: "complete_run", operationId: "close", expectedVersion: f.state().board.revision }));
+  assert.equal((await resume()).authorized, false);
+});
+
+test("an idle turn rotates a resident onto an existing read-only worktree without a file claim", async t => {
+  const f = await fixture(t);
+  const tree = join(f.root.cwd, "tree");
+  execFileSync("git", ["init", "-q", "-b", "main", f.root.cwd]);
+  execFileSync("git", ["worktree", "add", "--orphan", "-b", "topic", tree], { cwd: f.root.cwd, stdio: "pipe" });
+  f.workspaces.set("tree", { id: "tree", workspaceDirectory: tree, workspaceKind: "worktree", projectId: "project",
+    parentWorkspaceId: scope.workspaceId, branch: "topic", metadata: {} });
+  await f.plan({ operationId: "start", pool: pool(1) });
+  const agent = f.agent();
+  await f.runtime.onAgentTurnBefore(f.paseo, agent, "welcome");
+  await f.plan({ operationId: "review", pool: [], tasks: [
+    { ...task("review"), isolation: "worktree", existingWorkspaceId: "tree", branchName: "topic" },
+  ] });
+  const host = await f.runtime["schedulerHost"](f.paseo, rootKey);
+  assert.ok(host?.workspaceIdentities.has("tree"));
+  assert.equal(f.worker().state, "idle");
+  const scheduler = f.runtime["scheduler"](f.paseo, scope.serverId);
+  const dirty = t.mock.method(scheduler, "markDirty");
+  agent.status = "idle";
+  await f.runtime.onAgentTurnAfter(f.paseo, agent, "welcome", "completed");
+  assert.ok(dirty.mock.calls.some(call => call.arguments[0] === rootKey));
+  await scheduler.flush(rootKey);
+  assert.equal(f.worker().state, "retired");
+  assert.equal(f.state().workerDispatchJobs?.[1]?.phase, "queued", f.state().workerDispatchJobs?.[1]?.errorCode ?? "");
+  assert.equal(f.state().board.claims?.[0]?.workspaceId, "tree");
+});
 
 test("a capped single seat replaces on main while an earlier worktree task waits for its prerequisite", async t => {
   const f = await fixture(t);

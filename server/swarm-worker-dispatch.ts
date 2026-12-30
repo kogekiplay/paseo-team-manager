@@ -20,7 +20,7 @@ import {
 } from "../shared/swarm-worker-pool.ts";
 import { consistentSwarmMarkers, readSwarmTicket, type SwarmCreateRequest } from "./hooks.ts";
 import type { HostPaseoApi } from "./paseo-types.ts";
-import type { SwarmDispatchContext } from "./swarm-dispatch.ts";
+import type { SwarmDispatchContext, SwarmDispatchGenerations } from "./swarm-dispatch.ts";
 import {
   currentSwarmWorkerDispatch, digest, DispatchFailure, probeSwarmDispatch, probeSwarmWorkspace, stableId, swarmCreationRefusal,
   swarmSendRefused, SWARM_LAUNCH_DIGEST_KEY, withSwarmReceiptProbe,
@@ -88,6 +88,12 @@ export interface SwarmWorkerDispatchState {
 }
 
 type WorkerContext = SwarmDispatchContext & SwarmCrossProviderOptions;
+
+export function matchesSwarmDispatchGeneration(context: SwarmDispatchGenerations, stored: string) {
+  return context.configGeneration === stored || context.legacyDefaultGeneration === stored ||
+    (context.stableGeneration !== undefined && context.stableGeneration === stored);
+}
+
 export interface SwarmWorkerDispatchPort {
   /** Immutable projection of the same reconciled Root, including cold Roots for slot accounting. */
   getState(serverId: string, rootCommanderId: string): SwarmWorkerDispatchState | undefined;
@@ -355,7 +361,7 @@ export async function executeSwarmWorkerDispatch(expected: SwarmWorkerDispatchJo
   async function authorize(batch = false) {
     const { root } = live();
     const context = await boundedRead(() => port.resolveContext(job, root, signal), signal, leases.probe).catch(() => null);
-    if (!context || context.configGeneration !== root.configGeneration || context.member.provider !== job.provider ||
+    if (!context || !matchesSwarmDispatchGeneration(context, root.configGeneration) || context.member.provider !== job.provider ||
         context.member.model !== job.model || context.presetId !== job.presetId) {
       throw new DispatchFailure("MODE_CEILING_UNVERIFIED");
     }

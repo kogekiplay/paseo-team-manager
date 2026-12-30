@@ -279,7 +279,7 @@ test("repeated control timeouts keep the version until controls recover even if 
   });
   const first = cache.ensureFreshDetailed(paseo);
   await new Promise(resolve => setImmediate(resolve));
-  t.mock.timers.tick(2500);
+  t.mock.timers.tick(5000);
   const partial = await first;
   assert.equal(partial.providers[0].error, "Timed out loading provider controls.");
   const short = cache.ensureFreshDetailed(paseo, { timeoutMs: 2000 });
@@ -287,7 +287,7 @@ test("repeated control timeouts keep the version until controls recover even if 
   t.mock.timers.tick(2000);
   const read = await short;
   const retry = cache.refreshDetailed(paseo);
-  t.mock.timers.tick(500);
+  t.mock.timers.tick(3000);
   assert.equal((await retry).version, "0:1");
   assert.equal(read.providers, partial.providers);
   assert.equal(read.fresh, true);

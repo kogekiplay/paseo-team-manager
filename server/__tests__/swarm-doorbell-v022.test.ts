@@ -22,6 +22,7 @@ import {
 import { SwarmPermissionAlerts, type SwarmPermissionRequest } from "../swarm-permission.ts";
 import type { SwarmRootPatch, SwarmRootRuntimeState, SwarmStore } from "../swarm-store.ts";
 import { detectSwarmTurnErrorOutput } from "../swarm-turn-error.ts";
+import { stageSwarmWorkerDispatch } from "../swarm-worker-dispatch.ts";
 
 const scope = { serverId: "local", rootCommanderId: "root", runId: "run", generation: 1 };
 const commander = { ...scope, agentId: "root", roleId: "commander", bound: true };
@@ -145,6 +146,142 @@ function host(t: TestContext, root: SwarmDoorbellRoot) {
   }
   return { bell, deps, queue, withdrawals, restart };
 }
+
+function failedPoolDispatch(withTask: boolean) {
+  const empty = ok(createSwarmBoard({ ...scope, nowMs: 1, poolProtocol: 1 })).board;
+  const board = withTask ? ok(enqueueSwarmTasks(empty, {
+    actor: commander, operationId: "enqueue", nowMs: 2, tasks: [spec],
+  })).board : empty;
+  const { job, state } = stageSwarmWorkerDispatch({
+    board, expectedPoolVersion: 0, workerEpoch: 1, nowMs: 3,
+    state: {
+      workerPool: { ...scope, poolVersion: 0, desiredByRole: { backend: 1 }, workers: [], leases: [] },
+      workerDispatchJobs: [],
+    },
+    provider: "codex", model: "model", presetId: "team", callerWorkspaceId: "ws",
+    lease: { ...scope, leaseId: "lease", workerId: "worker", agentId: null, parentAgentId: "root",
+      roleId: spec.roleId, status: "active", createdAtMs: 3, expiresAtMs: 100 },
+  });
+  const errorCode = "WORKSPACE_CREATE_UNAUTHORIZED";
+  state.workerPool.workers[0].state = "retired";
+  state.workerPool.leases[0].status = "released";
+  const root: SwarmDoorbellRoot = {
+    board: structuredClone(board), members: [parent], reservations: [], swarmActive: true, peerWakeEnabled: false,
+    workerPool: state.workerPool,
+    workerDispatchJobs: [{ ...job, phase: "failed", errorCode, phaseUpdatedAtMs: 4 }],
+  };
+  const task = board.tasks[0];
+  const stage = () => stageSwarmParentAlert(root, root, {
+    ticket: { ...scope, dispatchId: job.workerId, roleId: job.roleId, parentAgentId: job.parentAgentId,
+      taskId: task?.taskId ?? job.workerId, taskAttempt: task?.attempt ?? 1, deliveryOwner: "doorbell" },
+    kind: "dispatch_failed", recipientId: "root", peerWakeRequired: false,
+    progressEpoch: board.revision, lastErrorCode: errorCode,
+  }, 4);
+  return { root, stage };
+}
+
+test("a worker dispatch failure reaches Root without a reservation or claim and retires on board read", async t => {
+  const { root, stage } = failedPoolDispatch(true);
+  const { bell, queue, withdrawals, restart } = host(t, root);
+  const alert = stage();
+  assert.ok(alert);
+  assert.partialDeepStrictEqual(alert, {
+    taskId: spec.taskId, dispatchId: "worker", sourceAgentId: "root", selfSourceAllowed: true,
+  });
+  assert.equal(stage(), undefined);
+  await bell.ring("root", "root", { turnEnded: true });
+  assert.equal(queue.get(alert.messageId)?.recipient, "root");
+  assert.match(queue.get(alert.messageId)!.text, /DISPATCH_FAILED WORKSPACE_CREATE_UNAUTHORIZED/);
+  assert.partialDeepStrictEqual(root.journal!.events.at(-1), { deliveryStatus: "queued", summary: "DISPATCH_FAILED" });
+  const restored = await restart();
+  await restored.withdrawStaleQueuedMessages("root");
+  assert.ok(queue.has(alert.messageId));
+  await restored.markAgentRead("root", "root", readSwarmJournal(root).seq);
+  assert.deepEqual(withdrawals, [alert.messageId]);
+  assert.equal(stage(), undefined);
+  await restored.flush("root", "root");
+  assert.equal(queue.size, 0);
+});
+
+for (const end of ["scale to zero", "run completion"]) {
+  test("a scale-only dispatch failure remains queued until " + end, async t => {
+    const { root, stage } = failedPoolDispatch(false);
+    const { bell, queue, withdrawals } = host(t, root);
+    const alert = stage();
+    assert.ok(alert);
+    assert.equal(alert.taskId, alert.dispatchId);
+    assert.equal(alert.attempt, 1);
+    await bell.ring("root", "root", { turnEnded: true });
+    assert.equal(queue.get(alert.messageId)?.recipient, "root");
+    assert.match(queue.get(alert.messageId)!.text, /WORKSPACE_CREATE_UNAUTHORIZED/);
+    if (end === "scale to zero") root.workerPool!.desiredByRole.backend = 0;
+    else root.board.status = "completed";
+    await bell.withdrawStaleQueuedMessages("root");
+    assert.deepEqual(withdrawals, [alert.messageId]);
+    assert.equal(root.parentAlerts![0].queuedReceiptPending, false);
+    await bell.flush("root", "root");
+    assert.equal(queue.size, 0);
+  });
+}
+
+test("a covered dispatch receipt retires across an unread pool event without advancing the cursor", async t => {
+  const { root, stage } = failedPoolDispatch(false);
+  const key = swarmMemberDeliveryKey(parent);
+  root.deliveryState = { [key]: initialSwarmDeliveryState(0) };
+  root.journal = appendSwarmEvents(readSwarmJournal(root), [{ kind: "pool_changed" }], {
+    atMs: 4, revision: root.board.revision,
+  });
+  const { bell, queue, withdrawals } = host(t, root);
+  const alert = stage();
+  assert.ok(alert);
+  await bell.ring("root", "root");
+  await bell.flush("root", "root");
+  assert.ok(queue.has(alert.messageId));
+  await bell.markAgentRead("root", "root", root.journal.seq, key, event => event.kind === "peer_wake");
+  assert.deepEqual(withdrawals, [alert.messageId]);
+  assert.equal(root.deliveryState[key].lastReadSeq, 0);
+});
+
+test("scaling to zero after freeze revokes a pending worker failure before send", async t => {
+  const { root, stage } = failedPoolDispatch(false);
+  const { bell, deps, queue } = host(t, root);
+  assert.ok(stage());
+  const inspect = deps.inspectAgentState;
+  deps.inspectAgentState = async id => {
+    if (root.parentAlerts![0].status === "frozen") root.workerPool!.desiredByRole.backend = 0;
+    return inspect(id);
+  };
+  await bell.ring("root", "root", { turnEnded: true });
+  assert.equal(root.workerPool!.desiredByRole.backend, 0);
+  assert.equal(root.parentAlerts![0].status, "suppressed");
+  await bell.flush("root", "root");
+  assert.equal(queue.size, 0);
+});
+
+test("worker dispatch alerts recheck the failed job, route, anchor and digest at delivery", async t => {
+  const invalidate: Record<string, (root: SwarmDoorbellRoot) => void> = {
+    run: root => { root.workerDispatchJobs![0].runId = "other"; },
+    generation: root => { root.workerDispatchJobs![0].generation++; },
+    commander: root => { root.workerDispatchJobs![0].rootCommanderId = "other"; },
+    phase: root => { root.workerDispatchJobs![0].phase = "staged"; },
+    source: root => { root.parentAlerts![0].sourceAgentId = "other"; },
+    frozenSource: root => { root.parentAlerts![0].frozenSourceAgentId = "other"; },
+    frozenTarget: root => { root.parentAlerts![0].frozenRecipientId = "other"; },
+    owner: root => { root.parentAlerts![0].deliveryOwner = "native"; },
+    role: root => { root.board.tasks[0].roleId = "other"; },
+    attempt: root => { root.board.tasks[0].attempt++; },
+    digest: root => { root.parentAlerts![0].progressEpoch++; },
+  };
+  for (const [reason, change] of Object.entries(invalidate)) {
+    const { root, stage } = failedPoolDispatch(true);
+    const { bell, queue } = host(t, root);
+    assert.ok(stage());
+    change(root);
+    await bell.ring("root", "root", { turnEnded: true });
+    assert.equal(queue.size, 0, reason);
+    assert.equal(root.parentAlerts![0].lastErrorCode, "STALE_INTENT", reason);
+  }
+});
 
 function archiveAndDrop(root: SwarmDoorbellRoot) {
   root.members = [parent];

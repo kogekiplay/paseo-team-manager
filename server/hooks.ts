@@ -322,7 +322,8 @@ export function resolveSwarmWorkerBinding(
       String(job.workerEpoch) !== agent.metadata?.[PLUGIN_ID + ".swarm-worker-epoch"] ||
       job.configDigest !== agent.metadata?.[PLUGIN_ID + ".swarm-launch-config-digest"] ||
       job.presetId !== agent.metadata?.[METADATA_KEYS.presetId] || worker.provider !== agent.provider ||
-      worker.model !== agent.model || worker.workspaceId !== agent.workspaceId || worker.parentAgentId !== agent.parentAgentId ||
+      worker.model !== agent.model || worker.workspaceId !== agent.workspaceId ||
+      worker.parentAgentId !== (resolveSessionIdentity(agent).parentAgentId ?? agent.parentAgentId) ||
       board.returnedWorktrees?.some(tree => tree.workspaceId === worker.workspaceId)) return;
   const member = resolveSwarmMemberRoot({ agentId, agentsById: agents, localServerId: serverId, maxDepth, knownRunId: board.runId });
   if (!member.ok || member.depth !== markers.depth || member.rootCommanderId !== rootCommanderId ||

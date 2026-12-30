@@ -165,7 +165,8 @@ export function hasUnsettledSwarmDispatch(root: SwarmRuntimePrivateState): boole
 }
 
 export function hasUnsettledPoolWorkers(root: SwarmRuntimePrivateState): boolean {
-  return !!root.workerPool?.workers.some(worker => worker.state !== "idle" && worker.state !== "retired");
+  return !!root.workerDispatchJobs?.some(job => job.phase !== "queued" && job.phase !== "failed") ||
+    !!root.workerPool?.workers.some(worker => worker.state !== "idle" && worker.state !== "retired");
 }
 
 export function hasUnsettledParentAlerts(root: SwarmRuntimePrivateState): boolean {

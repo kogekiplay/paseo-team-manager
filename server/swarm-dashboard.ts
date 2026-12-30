@@ -16,6 +16,7 @@ import {
   type SwarmBoard, type SwarmClaim, type SwarmTask,
 } from "../shared/swarm-board.ts";
 import type { SwarmReservation } from "../shared/swarm-capacity.ts";
+import { visibleSwarmWorkerAgentId } from "../shared/swarm-events.ts";
 import { MAX_SWARM_PENDING_PROPOSALS } from "../shared/swarm-mode.ts";
 import {
   detectSensitiveSwarmUrlUserinfo, hasSwarmBatchConflict, sanitizeSwarmPublicSummary, swarmUtf8ByteLength,
@@ -365,10 +366,11 @@ function poolProjection({ board, workerPool, workerDispatchJobs, deliveryState }
   const workerSummaries: SwarmPoolProjection["workerSummaries"] = [];
   const workers = workerPool.workers.slice().sort((a, b) => Number(a.state === "retired") - Number(b.state === "retired"));
   for (const worker of workers) {
-    const { workerId, agentId, roleId, provider, model, workspaceId, state, updatedAtMs, idleSinceMs } = worker;
+    const { workerId, roleId, provider, model, workspaceId, state, updatedAtMs, idleSinceMs } = worker;
     if (!matchesSwarmRunScope(board, worker)) continue;
     const claim = byWorker.get(workerId);
     const job = jobs.get(workerId);
+    const agentId = visibleSwarmWorkerAgentId(worker.agentId, job);
     const cursor = agentId && job ? deliveryState?.[swarmDeliveryKey({
       runId: board.runId, generation: board.generation, agentId,
       dispatchId: claim?.claimId ?? workerId, attempt: job.workerEpoch,

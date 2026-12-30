@@ -118,24 +118,41 @@ test("desired count includes provisioning and unexpired leases exactly once, eve
   ]) assert.deepEqual(reconcileSwarmWorkerPool(pool, { ...request, targets }), { ok: false, code: "INVALID_REQUEST", pool });
 });
 
-test("scale down drains the oldest eligible idle workers once and waits for busy workers", () => {
+test("periodic idle retirement waits for the deadline and ignores pending releases without a role target", () => {
+  const deadline = 100 + DEFAULT_SWARM_IDLE_RETIRE_MS;
+  const pool = SwarmWorkerPoolSchema.parse({
+    ...scope, poolVersion: 1, desiredByRole: { backend: 0 }, leases: [lease("pending", { expiresAtMs: deadline + 1 })],
+    workers: [worker("a"), worker("pending", { state: "provisioning", agentId: null, idleSinceMs: null })],
+  });
+  const request = { expectedPoolVersion: 1, releasePendingWorkerIds: ["pending"] as const };
+  assert.deepEqual(planIdleWorkerRetirement(pool, { nowMs: deadline - 1 }), []);
+  assert.deepEqual(planIdleWorkerRetirement(pool, { nowMs: deadline }), [pool.workers[0]]);
+  const early = reconcileSwarmWorkerPool(pool, { ...request, nowMs: deadline - 1 });
+  assert.ok(early.ok);
+  assert.equal(early.pool, pool);
+  const ready = reconcileSwarmWorkerPool(pool, { ...request, nowMs: deadline });
+  assert.ok(ready.ok);
+  assert.deepEqual(ready.retiringWorkerIds, ["a"]);
+  assert.deepEqual(ready.releasedPendingWorkerIds, []);
+  assert.equal(ready.pool.workers[1].state, "provisioning");
+  assert.equal(ready.pool.leases[0].status, "active");
+});
+
+test("explicit scale down drains only the targeted role immediately, oldest first with stable ties", () => {
   const busy = move(worker("busy"), "assigned", { assignment });
   const pool = SwarmWorkerPoolSchema.parse({
-    ...scope, poolVersion: 7, desiredByRole: { backend: 6, qa: 1 }, leases: [],
+    ...scope, poolVersion: 7, desiredByRole: { backend: 6, qa: 0 }, leases: [],
     workers: [
-      worker("young", { idleSinceMs: 999, updatedAtMs: 999 }), worker("b"), worker("a"),
+      worker("0-young", { idleSinceMs: 999, updatedAtMs: 999 }), worker("b"), worker("a"),
       move(worker("paused"), "paused"), move(worker("lost"), "unknown"), busy, worker("qa", { roleId: "QA" }),
     ],
   });
-  const plan = { targets: [{ roleId: "backend", count: 4 }], nowMs, idleRetireMs: 900 };
-  const projected = { ...pool, desiredByRole: { backend: 4, qa: 1 } };
-  assert.deepEqual(planIdleWorkerRetirement(projected, { nowMs: 99 + DEFAULT_SWARM_IDLE_RETIRE_MS }), []);
-  const ready = planIdleWorkerRetirement(projected, { nowMs: 100 + DEFAULT_SWARM_IDLE_RETIRE_MS });
-  assert.deepEqual(ready.map(row => row.workerId), ["a", "b"]);
+  const plan = { targets: [{ roleId: "Backend", count: 4 }], nowMs };
   const result = reconcileSwarmWorkerPool(pool, { ...plan, expectedPoolVersion: 7 });
   assert.ok(result.ok);
   assert.equal(result.pool.poolVersion, 8);
   assert.deepEqual(result.retiringWorkerIds, ["a", "b"]);
+  assert.deepEqual(result.releasedPendingWorkerIds, []);
   assert.deepEqual(result.pool.workers.map(row => row.state),
     ["idle", "retiring", "retiring", "paused", "unknown", "assigned", "idle"]);
   assert.deepEqual(result.pool.workers.map(row => row.workerVersion), [1, 2, 2, 2, 2, 2, 1]);
@@ -144,7 +161,86 @@ test("scale down drains the oldest eligible idle workers once and waits for busy
   assert.ok(retry.ok);
   assert.equal(retry.pool, result.pool);
   assert.deepEqual(retry.retiringWorkerIds, []);
-  assert.deepEqual(planIdleWorkerRetirement(result.pool, { nowMs, idleRetireMs: 0 }), []);
+  assert.deepEqual(planIdleWorkerRetirement(result.pool, { nowMs, idleRetireMs: 0 }), [pool.workers[6]]);
+});
+
+test("explicit targets release surplus pending workers before idle workers and free all their active leases", () => {
+  const pending = { state: "provisioning", idleSinceMs: null } as const;
+  const busy = move(worker("busy"), "assigned", { assignment });
+  const pool = SwarmWorkerPoolSchema.parse({
+    ...scope, poolVersion: 2, desiredByRole: { backend: 5, qa: 0 },
+    workers: [
+      worker("idle"), worker("first", pending), worker("second", { ...pending, agentId: null }),
+      worker("creating", pending), busy, worker("qa", { ...pending, roleId: "QA" }),
+    ],
+    leases: [
+      lease("first"), lease("first", { leaseId: "retry" }), lease("first", { leaseId: "old", status: "expired" }),
+      lease("second"), lease("creating"), lease("qa", { roleId: "qa" }),
+    ],
+  });
+  const request = {
+    nowMs, expectedPoolVersion: 2, targets: [{ roleId: "BACKEND", count: 4 }],
+    releasePendingWorkerIds: ["first", "first", "second", "idle", "busy", "qa", "missing"] as const,
+  };
+  const one = reconcileSwarmWorkerPool(pool, request);
+  assert.ok(one.ok);
+  assert.deepEqual(one.releasedPendingWorkerIds, ["first"]);
+  assert.deepEqual(one.retiringWorkerIds, []);
+  assert.deepEqual(one.pool.leases.map(l => l.status), ["released", "released", "expired", "active", "active", "active"]);
+  assert.deepEqual(one.pool.workers[1], { ...pool.workers[1], state: "retired", workerVersion: 3, updatedAtMs: nowMs });
+  assert.equal(one.pool.poolVersion, 3);
+  assert.equal(pool.leases[0].status, "active");
+  assert.equal(pool.workers[1].state, "provisioning");
+  const zero = { ...request, expectedPoolVersion: 3, targets: [{ roleId: "backend", count: 0 }] };
+  const result = reconcileSwarmWorkerPool(one.pool, zero);
+  assert.ok(result.ok);
+  assert.deepEqual(result.releasedPendingWorkerIds, ["second"]);
+  assert.deepEqual(result.retiringWorkerIds, ["idle"]);
+  assert.deepEqual(result.pool.workers.map(w => w.state),
+    ["retiring", "retired", "retired", "provisioning", "assigned", "provisioning"]);
+  assert.deepEqual(result.pool.leases.map(l => l.status), ["released", "released", "expired", "released", "active", "active"]);
+  assert.deepEqual(SwarmWorkerPoolSchema.parse(result.pool), result.pool);
+  const retry = reconcileSwarmWorkerPool(result.pool, { ...zero, expectedPoolVersion: 4 });
+  assert.ok(retry.ok);
+  assert.deepEqual(retry.releasedPendingWorkerIds, []);
+  assert.deepEqual(retry.retiringWorkerIds, []);
+  assert.equal(retry.pool, result.pool);
+});
+
+test("scale down releases only opening workers confirmed to be awaiting authorization before creation", () => {
+  const opening = { state: "opening", idleSinceMs: null, workerVersion: 2 } as const;
+  const pending = worker("pending", opening);
+  const creating = worker("creating", opening);
+  const pool = SwarmWorkerPoolSchema.parse({
+    ...scope, poolVersion: 3, desiredByRole: { backend: 2 }, workers: [pending, creating],
+    leases: [lease("pending"), lease("creating")],
+  });
+  const result = reconcileSwarmWorkerPool(pool, {
+    nowMs, expectedPoolVersion: 3, targets: [{ roleId: "backend", count: 0 }], releasePendingWorkerIds: ["pending"],
+  });
+  assert.ok(result.ok);
+  assert.deepEqual(result.releasedPendingWorkerIds, ["pending"]);
+  assert.deepEqual(result.retiringWorkerIds, []);
+  assert.deepEqual(result.pool.workers, [{ ...pending, state: "retired", workerVersion: 4, updatedAtMs: nowMs }, creating]);
+  assert.deepEqual(result.pool.leases.map(row => row.status), ["released", "active"]);
+  assert.equal(result.pool.poolVersion, 4);
+});
+
+test("repeated explicit targets release late surplus and roll back a failed second transition", () => {
+  const pool = SwarmWorkerPoolSchema.parse({
+    ...scope, poolVersion: 0, desiredByRole: { backend: 0 }, leases: [lease("pending")],
+    workers: [worker("pending", { state: "provisioning", idleSinceMs: null, workerVersion: Number.MAX_SAFE_INTEGER - 1 })],
+  });
+  const request = { nowMs, expectedPoolVersion: 0, targets: [{ roleId: "backend", count: 0 }] };
+  assert.deepEqual(reconcileSwarmWorkerPool(pool, { ...request, releasePendingWorkerIds: ["bad id"] }),
+    { ok: false, code: "INVALID_REQUEST", pool });
+  assert.deepEqual(reconcileSwarmWorkerPool(pool, { ...request, releasePendingWorkerIds: ["pending"] }),
+    { ok: false, code: "INVALID_TRANSITION", pool });
+  assert.equal(pool.workers[0].state, "provisioning");
+  assert.equal(pool.leases[0].status, "active");
+  const late = reconcileSwarmWorkerPool({ ...pool, workers: [worker("idle")], leases: [] }, request);
+  assert.ok(late.ok);
+  assert.deepEqual(late.retiringWorkerIds, ["idle"]);
 });
 
 test("targeted rotation drains only idle seats, counts toward surplus and refills after retirement", () => {

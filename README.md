@@ -1,6 +1,6 @@
 # Paseo Team Manager
 
-Paseo Team Manager v0.22.1 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The plugin pins the development SDK to `0.22.3` and declares zero third-party runtime dependencies. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
+Paseo Team Manager v0.22.2 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The plugin pins the development SDK to `0.22.3` and declares zero third-party runtime dependencies. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
 
 Starting in v0.22.1, collaboration text on the same Paseo host's Swarm board preserves web and API routes and local file paths. Swarm still redacts secrets such as keys, passwords, URLs with embedded credentials and internal tickets. Private fields remain outside shared projections, and board visibility still enforces strict isolation between Roots on the same host.
 
@@ -383,6 +383,15 @@ Use `claimMode: "collaborative"` when two to eight workers should contribute to 
 The default 3A policy, `workerPosting: "scoped"`, lets workers use `post_tasks` for follow-up work within the source claim’s scope. They can use `propose_tasks` for review. Quota usage survives worker rotation and restarts. Swarm checks dependencies and explicit waits together, including when a worker posts work and asks to wait for it, so a task cannot wait on a chain that leads back to itself.
 
 Swarm proactively withdraws stale reminders via the host’s `queue.withdraw`, including after a cold restart, archive, `drop_task` or a board read that settles the reminder. Reopening a dropped task by its original title with no explicit `taskId` allocates a fresh ID, and retries reuse that ID. Snapshot writers publish ownership with one atomic rename and enforce UTF-8 limits of 512 KiB for private state and 2 MiB for the full snapshot.
+
+#### Swarm stability in v0.22.2
+
+- Resident worker dispatch uses `stableGeneration` with `catalogVersion: null` so a catalog refresh leaves the pool configuration generation intact. Provider control reads use `controlTimeoutMs = 5000` (5 seconds). A refresh timeout no longer strands workers in `awaiting_authorization`. Approve or deny genuine authorization requests directly on the dashboard’s **Members** tab.
+- Swarm derives `workspaceManage` from the Paseo host’s `tools` and `disabledTools` at session open. With the required host permissions, automatic dispatch can create an isolated worktree using those fields alone.
+- Deterministic dispatch failures stop retrying for the same `(root, role, revision, poolVersion)` and surface a specific error code. The dashboard shows an `agentId` only for workers with a created session.
+- On restart, Swarm reads and verifies the active snapshot directly so a transient `status: "closed"` no longer triggers a false `SWARM_LAUNCH_MISMATCH` for a resident worker.
+- Explicit scale-down immediately retires idle workers and workers awaiting authorization whose sessions have yet to be created, freeing their slots. Uncreated workers awaiting authorization no longer block closeout or a new round. Swarm rotates idle workers to serve tasks in existing worktrees.
+- If a claim holder has exited, use `cancel_task` to cancel the task or `reassign_task` for a pool task. Both actions clear the corresponding `workerPool` binding.
 
 #### Dispatch settings and legacy runs
 

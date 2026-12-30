@@ -1913,6 +1913,33 @@ test("an end hook before the first scan releases only a matching local ticket", 
   success(await dispatch(plan("b")));
 });
 
+test("a Root scan accepts a catalog returned after five seconds and preserves the non-pool generation", async t => {
+  const f = await fixture(t);
+  const context = success(await f.runtime["discover"](f.paseo, root, {}));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let timeout: number | undefined;
+  f.options.catalogCache = {
+    async ensureFreshDetailed(_paseo, options) {
+      timeout = options?.timeoutMs;
+      await new Promise(resolve => setTimeout(resolve, 5100));
+      return { providers: f.env.providers, fresh: true, version: f.env.version };
+    },
+  };
+  const pending = f.runtime["prepare"](f.paseo, context, {});
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(5100);
+  const prepared = await pending;
+  assert.equal(timeout, 6500);
+  assert.equal(prepared.catalog.version, f.env.version);
+  assert.notEqual(prepared.stableGeneration, prepared.configGeneration);
+  t.mock.timers.reset();
+  f.options.catalogCache = { ensureFreshDetailed: async () => ({
+    providers: f.env.providers, fresh: true, version: f.env.version,
+  }) };
+  success(await f.dispatch(plan("legacy")));
+  assert.equal(f.state().configGeneration, prepared.configGeneration);
+});
+
 test("settings and cancellation are checked again after the asynchronous catalog read", async t => {
   const controller = new AbortController();
   let change = () => controller.abort();

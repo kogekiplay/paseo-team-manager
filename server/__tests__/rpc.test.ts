@@ -622,7 +622,10 @@ test("hung controls only time out in the catalog and preserve other providers an
   const raw = cache.refresh(paseo, { cwd });
   await slow.started;
   const direct = handleProviderControls({ provider: "antigravity", model: "gemini-4-neon", cwd }, paseo, homeDir);
-  t.mock.timers.tick(2500);
+  t.mock.timers.tick(4999);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(cache.getCachedProviders(cwd), []);
+  t.mock.timers.tick(1);
   const read = await pending;
   assert.equal((await raw).incomplete, true);
   assert.equal(Object.hasOwn(JSON.parse(JSON.stringify(await raw)), "incomplete"), false);

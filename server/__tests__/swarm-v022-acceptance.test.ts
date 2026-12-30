@@ -16,7 +16,7 @@ import { swarmDeliveryKey } from "../../shared/swarm-runtime-state.ts";
 import type { SwarmClaim } from "../../shared/swarm-board.ts";
 import type { HostPaseoApi } from "../paseo-types.ts";
 import { SwarmRuntimeService, type SwarmCaller, type SwarmRuntimeServiceOptions } from "../swarm-runtime.ts";
-import { SwarmStore } from "../swarm-store.ts";
+import { SwarmPersistedRootStateSchema, SwarmStore } from "../swarm-store.ts";
 
 type Create = Parameters<ReturnType<HostPaseoApi["workspaces"]["ref"]>["agents"]["create"]>[0];
 const modes = [{ id: "plan", label: "Plan", isUnattended: false }];
@@ -265,6 +265,182 @@ test("A08 verified antigravity to codex ceilings compare actual grants", () => {
 regression("A09 A10 workspaceManage gate and no plaintext ticket fallback during authorization failure", "./swarm-worker-dispatch", [
   "worker authorization refuses WORKSPACE_CREATE_UNAUTHORIZED", "same-draft batch shares in-flight probes",
 ]);
+
+test("scale_pool releases only the surplus uncreated authorization seats and their leases", async t => {
+  const f = await fixture(t);
+  t.mock.method(f.paseo.providers, "listControls", async () => { throw new Error("offline"); });
+  await f.plan({ operationId: "start", pool: pool(2), tasks: [task("review")] });
+  assert.deepEqual(f.state().workerDispatchJobs?.map(job => job.phase), Array(2).fill("awaiting_authorization"));
+  const resize = { ...scope, action: "scale_pool" as const, operationId: "shrink",
+    expectedVersion: f.state().workerPool!.poolVersion, pool: pool(1) };
+  success(await f.runtime.mutateSwarmPool(f.paseo, f.root, resize));
+  const worker = f.worker();
+  assert.equal(worker.state, "retired");
+  assert.equal(f.worker(1).state, "provisioning");
+  assert.deepEqual(f.state().workerPool?.leases.map(lease => lease.status), ["released", "active"]);
+  assert.partialDeepStrictEqual(f.state().workerDispatchJobs?.[0], {
+    phase: "failed", errorCode: "CANCELLED", workerVersion: worker.workerVersion, preallocatedAgentId: worker.agentId,
+  });
+  assert.equal(f.state().workerDispatchJobs?.[1].phase, "awaiting_authorization");
+  assert.equal((await f.runtime.mutateSwarmPool(f.paseo, f.root, resize)).replayed, true);
+  await f.restart();
+  assert.equal(f.worker().state, "retired");
+  await f.plan({ operationId: "release-rest", pool: pool(0), expectedVersion: f.state().workerPool!.poolVersion });
+  assert.ok(f.state().workerPool?.leases.every(lease => lease.status === "released"));
+  assert.ok(f.state().workerDispatchJobs?.every(job => job.errorCode === "CANCELLED"));
+  assert.equal(f.rows.size, 1);
+});
+
+test("scale_pool retires an opening worker after an explicit host refusal before session creation", async t => {
+  const f = await fixture(t);
+  const ref = f.paseo.workspaces.ref.bind(f.paseo.workspaces);
+  const create = t.mock.fn(async () => { throw { code: "MODE_REAPPROVAL_REQUIRED" }; });
+  t.mock.method(f.paseo.workspaces, "ref", (id: string) => ({ ...ref(id), agents: { create } }));
+  await f.plan({ operationId: "start", pool: pool(1) });
+  const worker = f.worker();
+  assert.equal(worker.state, "opening");
+  assert.partialDeepStrictEqual(f.state().workerDispatchJobs?.[0], {
+    phase: "awaiting_authorization", createNonce: null, openedWithSwarmTools: false,
+  });
+  success(await f.runtime.mutateSwarmPool(f.paseo, f.root, {
+    ...scope, action: "scale_pool", operationId: "cancel", expectedVersion: f.state().workerPool!.poolVersion, pool: pool(0),
+  }));
+  assert.equal(f.worker().state, "retired");
+  assert.equal(f.state().workerPool?.leases[0].status, "released");
+  assert.partialDeepStrictEqual(f.state().workerDispatchJobs?.[0], {
+    phase: "failed", errorCode: "CANCELLED", workerVersion: f.worker().workerVersion, preallocatedAgentId: worker.agentId,
+  });
+  assert.equal(create.mock.callCount(), 1);
+  assert.equal(f.rows.size, 1);
+});
+
+for (const action of ["complete_run", "newRun"]) {
+  test(action + " settles uncreated authorization placeholders through the store lifecycle", async t => {
+    const f = await fixture(t);
+    t.mock.method(f.paseo.providers, "listControls", async () => { throw new Error("offline"); });
+    await f.plan({ operationId: "start", pool: pool(1) });
+    const state = f.state();
+    assert.equal(state.workerDispatchJobs?.[0].phase, "awaiting_authorization");
+    if (action === "complete_run") {
+      success(await f.board({ action, operationId: "finish", expectedVersion: state.board.revision }));
+      assert.equal(f.state().board.status, "completed");
+      assert.equal(f.worker().state, "retired");
+      assert.equal(f.state().workerPool?.leases[0].status, "released");
+    } else {
+      await f.plan({ operationId: "replace", pool: [], tasks: [task("new")], newRun: true });
+      assert.notEqual(f.state().board.runId, state.board.runId);
+      assert.equal(f.state().workerPool?.workers.length, 0);
+    }
+    assert.equal(f.rows.size, 1);
+  });
+}
+
+test("one deterministic worktree refusal stops rescaling and alerts the Root until an explicit retry", async t => {
+  const f = await fixture(t);
+  const key = JSON.stringify([scope.serverId, scope.rootCommanderId]);
+  const scheduler = f.runtime["scheduler"](f.paseo, scope.serverId);
+  const dispatch = t.mock.method(f.runtime["dispatcher"](f.paseo, scope.serverId), "dispatchWorkers");
+  const code = "WORKSPACE_CREATE_UNAUTHORIZED";
+  const events = () => f.state().journal?.events.filter(event => event.kind === "watchdog_flagged" && event.summary?.includes(code));
+  await f.plan({ operationId: "start", pool: pool(1), tasks: [{ ...task("review"), isolation: "worktree" }] });
+  assert.equal(f.state().workerDispatchJobs?.[0].errorCode, code);
+  for (let i = 0; i < 3; i++) await scheduler.schedule(key);
+  assert.equal(dispatch.mock.callCount(), 1);
+  assert.equal(f.state().workerPool?.workers.length, 1);
+  assert.equal(events()?.length, 1);
+  assert.match(events()![0].summary!, /backend/);
+  assert.equal(f.state().parentAlerts?.length, 1);
+  assert.partialDeepStrictEqual(f.state().parentAlerts![0], {
+    kind: "dispatch_failed", lastErrorCode: code, recipientId: f.root.id, taskId: "review",
+  });
+  await f.runtime["bells"].get(scope.serverId)!.flush(f.root.id, f.root.id);
+  assert.equal(f.sent.filter(text => text.includes(code)).length, 1);
+  success(await f.runtime.mutateSwarmPool(f.paseo, f.root, { ...scope, action: "scale_pool", operationId: "retry",
+    expectedVersion: f.state().workerPool!.poolVersion, pool: pool(1) }));
+  await scheduler.schedule(key);
+  assert.equal(dispatch.mock.callCount(), 2);
+  assert.equal(events()?.length, 2);
+});
+
+test("concurrent scale-only refusals share one role alert and a settings change permits recovery", async t => {
+  const f = await fixture(t);
+  const key = JSON.stringify([scope.serverId, scope.rootCommanderId]);
+  const scheduler = f.runtime["scheduler"](f.paseo, scope.serverId);
+  Object.assign(f.root, { disabledTools: ["create_agent"] });
+  await f.plan({ operationId: "start", pool: pool(2) });
+  await scheduler.schedule(key);
+  const state = f.state();
+  assert.deepEqual(state.workerDispatchJobs?.map(job => job.errorCode), ["TOOL_DISABLED", "TOOL_DISABLED"]);
+  assert.equal(state.parentAlerts?.length, 1);
+  assert.equal(state.parentAlerts?.[0].taskId, state.parentAlerts?.[0].dispatchId);
+  assert.equal(state.journal?.events.filter(event => event.summary?.includes("TOOL_DISABLED")).length, 1);
+  await f.runtime["bells"].get(scope.serverId)!.flush(f.root.id, f.root.id);
+  assert.equal(f.sent.filter(text => text.includes("TOOL_DISABLED")).length, 1);
+  Object.assign(f.root, { disabledTools: [] });
+  await f.runtime.onSettingsChanged(f.settings, f.settings);
+  await scheduler.flush(key);
+  assert.equal(f.state().workerPool?.workers.filter(worker => worker.state === "idle").length, 2);
+});
+
+for (const resolution of ["cancel_task", "reassign_task", "drop_task"] as const) {
+  test(resolution + " atomically revokes an exited worker's claim and clears its assignment", async t => {
+    const f = await fixture(t);
+    await f.plan({ operationId: "start", pool: pool(1), tasks: [task("review")] });
+    const claim = await f.pull();
+    const command = (operationId: string) => ({ action: "resolve", resolution, operationId, taskId: claim.taskId,
+      expectedVersion: f.state().board.tasks[0].version });
+    const live = await f.board(command("live"));
+    if (resolution === "cancel_task") {
+      success(live);
+      assert.ok(f.state().board.tasks[0].cancelRequested);
+    } else {
+      assert.ok(!live.ok && live.code === "INVALID_TRANSITION");
+    }
+    assert.equal(f.worker().assignment?.taskId, claim.taskId);
+    assert.equal(f.state().board.claims?.length, 1);
+    const before = f.worker().workerVersion;
+    if (resolution === "drop_task") f.agent().status = "closed";
+    else if (resolution === "cancel_task") f.agent().archivedAt = new Date().toISOString();
+    else f.rows.delete(claim.agentId);
+    const input = command("revoke");
+    const result = success(await f.board(input));
+    assert.ok("revokedClaimIds" in result);
+    assert.deepEqual(result.revokedClaimIds, [claim.claimId]);
+    assert.equal(f.state().board.claims?.length, 0);
+    assert.equal(f.worker().assignment, null);
+    assert.equal(f.worker().state, resolution === "drop_task" ? "idle" : "retired");
+    assert.ok(f.worker().workerVersion > before);
+    assert.equal(f.state().workerPool?.leases[0].status, "released");
+    assert.equal(f.state().board.tasks[0].status, resolution === "reassign_task" ? "pending" : "failed");
+    const { reconciled, corrupted, ...persisted } = f.state();
+    SwarmPersistedRootStateSchema.parse(persisted);
+    if (resolution === "reassign_task") {
+      await f.runtime["scheduler"](f.paseo, scope.serverId).flush();
+      assert.equal((await f.pull(1)).taskAttempt, 2);
+    }
+    const replay = success(await f.board(input));
+    assert.ok("replayed" in replay && replay.replayed);
+  });
+}
+
+test("cancel_task waits for all collaborative claims before revoking the remaining assignments", async t => {
+  const f = await fixture(t);
+  await f.plan({ operationId: "start", pool: pool(2), tasks: [
+    { ...task("review"), claimMode: "collaborative", maxParticipants: 2, settlement: "all" },
+  ] });
+  await f.pull();
+  await f.pull(1);
+  f.agent().archivedAt = new Date().toISOString();
+  const cancel = (operationId: string) => f.board({ action: "resolve", resolution: "cancel_task", operationId,
+    taskId: "review", expectedVersion: f.state().board.tasks[0].version });
+  success(await cancel("one"));
+  assert.equal(f.state().board.claims?.length, 2);
+  assert.ok(f.worker().assignment && f.worker(1).assignment);
+  f.rows.delete(f.agent(1).id);
+  success(await cancel("both"));
+  assert.equal(f.state().board.claims?.length, 0);
+  assert.ok(f.state().workerPool?.workers.every(worker => !worker.assignment && worker.state === "retired"));
+});
 
 test("A12 reject same-workspace writers even with disjoint slots before launching any worker", async t => {
   const f = await fixture(t);

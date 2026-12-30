@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { claimSwarmPoolTask } from "../../shared/swarm-assignment.ts";
-import { MAX_SWARM_SNAPSHOT_BYTES } from "../../shared/swarm-board.ts";
+import { MAX_SWARM_SNAPSHOT_BYTES, SWARM_SNAPSHOT_RETENTION_MS } from "../../shared/swarm-board.ts";
 import { computeSwarmPoolPolicyGeneration } from "../../shared/swarm-mode.ts";
 import {
   MAX_SWARM_RUNTIME_PRIVATE_BYTES, SWARM_RUNTIME_PRIVATE_SOFT_LIMIT_BYTES, type AssignmentOutboxRecord,
@@ -17,8 +17,11 @@ import { enqueueSwarmTasks } from "../../shared/swarm-task-pool.ts";
 import type { PoolWorker, SwarmWorkerPool } from "../../shared/swarm-worker-pool.ts";
 import { swarmPrivateFields } from "../swarm-snapshot-compat.ts";
 import {
-  fileName, hasPendingSwarmRuntimeWork, SwarmPersistedRootStateSchema, SwarmStore, type SwarmStoreResult,
+  fileName, hasPendingSwarmRuntimeWork, SwarmPersistedRootStateSchema, SwarmStore, type SwarmRootPatch, type SwarmStoreResult,
 } from "../swarm-store.ts";
+import {
+  stageSwarmWorkerDispatch, type SwarmWorkerDispatchJob, type SwarmWorkerDispatchState,
+} from "../swarm-worker-dispatch.ts";
 
 function success(result: SwarmStoreResult) {
   if (!result.ok) assert.fail(result.code);
@@ -60,6 +63,175 @@ const outbox: AssignmentOutboxRecord = {
 };
 const postingBudgets = { runPosts: 1, byWorker: { worker: 1 }, byOriginTask: { t: 1 }, retriesBySlot: { exclusive: 2 } };
 const poolPolicyGeneration = computeSwarmPoolPolicyGeneration();
+
+function pendingWorkers({ initial, pool }: Awaited<ReturnType<typeof fixture>>, count = 1) {
+  const board = { ...initial.board, poolProtocol: 1 as const };
+  let state: SwarmWorkerDispatchState = {
+    workerPool: { ...pool, desiredByRole: { backend: count }, workers: [], leases: [] }, workerDispatchJobs: [],
+  };
+  for (let i = 0; i < count; i++) {
+    state = stageSwarmWorkerDispatch({
+      board, state, expectedPoolVersion: state.workerPool.poolVersion, workerEpoch: 1,
+      provider: "codex", model: "model", presetId: "preset", callerWorkspaceId: "main", nowMs: 10,
+      lease: { ...pool.leases[0], workerId: "worker-" + i, agentId: null, leaseId: "lease-" + i, expiresAtMs: 600_010 },
+    }).state;
+  }
+  return {
+    board, workerPool: state.workerPool,
+    workerDispatchJobs: state.workerDispatchJobs.map((job, i): SwarmWorkerDispatchJob => ({
+      ...job, phase: "awaiting_authorization", phaseUpdatedAtMs: 10 + i * 2, errorCode: "MODE_CEILING_UNVERIFIED",
+    })),
+  };
+}
+
+for (const status of ["active", "draining"] as const) {
+  test("completion from " + status + " settles uncreated authorization requests and leases in one commit", async t => {
+    const f = await fixture(t);
+    const pending = pendingWorkers(f, 2);
+    const saved = success(await f.store.saveState(f.initial, { ...pending, board: { ...pending.board, updatedAtMs: 11 } }));
+    const before = status === "draining" ? success(await f.store.markDraining("local", "root")) : saved;
+    assert.equal(before.board.status, status);
+    assert.ok(hasPendingSwarmRuntimeWork(before));
+    assert.equal(success(await f.store.getOrCreateRun("local", "root", "other")), before);
+    assert.equal(await f.store.pruneExpiredSnapshots(before.updatedAtMs + SWARM_SNAPSHOT_RETENTION_MS + 1), 0);
+    assert.equal((await f.store.readClaimRoots("local")).roots.length, 1);
+    const done = success(await f.store.completeRun("local", "root"));
+    assert.equal(done.board.status, "completed");
+    assert.equal(hasPendingSwarmRuntimeWork(done), false);
+    assert.equal(done.workerPool?.poolVersion, pending.workerPool.poolVersion + 1);
+    assert.deepEqual(done.workerPool?.leases.map(lease => lease.status), ["released", "released"]);
+    for (const [i, job] of pending.workerDispatchJobs.entries()) {
+      const worker = pending.workerPool.workers[i];
+      assert.deepEqual(done.workerPool?.workers[i], {
+        ...worker, state: "retired", workerVersion: worker.workerVersion + 2, updatedAtMs: 11,
+      });
+      assert.deepEqual(done.workerDispatchJobs?.[i], {
+        ...job, phase: "failed", phaseUpdatedAtMs: i === 0 ? 11 : 12, workerVersion: worker.workerVersion + 2, errorCode: "CANCELLED",
+      });
+      assert.equal(done.workerPool?.workers[i].agentId, job.preallocatedAgentId);
+      const events = done.journal!.events.filter(event => event.kind === "worker_changed" && event.workerId === job.workerId);
+      assert.deepEqual(events.map(event => event.summary), ["provisioning", "retired"]);
+      assert.ok(events.every(event => !Object.hasOwn(event, "ownerAgentId")));
+    }
+    assert.equal(before.workerDispatchJobs?.[0].phase, "awaiting_authorization");
+    assert.equal(before.workerPool?.leases[0].status, "active");
+    const disk = SwarmPersistedRootStateSchema.parse(JSON.parse(await readFile(f.path, "utf8")));
+    assert.deepEqual(disk.workerPool, done.workerPool);
+    assert.deepEqual(disk.workerDispatchJobs, done.workerDispatchJobs);
+    assert.equal(success(await f.store.completeRun("local", "root")), done);
+  });
+}
+
+test("explicit newRun can replace a pending authorization, with no intermediate write on a rejected commit", async t => {
+  const f = await fixture(t);
+  const before = success(await f.store.saveState(f.initial, pendingWorkers(f)));
+  const bytes = await readFile(f.path);
+  assert.deepEqual(await f.store.getOrCreateRun("local", "root", "next", {
+    newRun: true, shouldCommit: phase => phase !== "beforeRename",
+  }), { ok: false, code: "VERSION_CONFLICT" });
+  assert.equal(f.store.getState("local", "root"), before);
+  assert.deepEqual(await readFile(f.path), bytes);
+  const next = success(await f.store.getOrCreateRun("local", "root", "next", { newRun: true }));
+  assert.equal(next.runGeneration, before.runGeneration + 1);
+  assert.notEqual(next.board.runId, before.board.runId);
+  assert.equal(next.workerPool, undefined);
+  assert.equal(next.workerDispatchJobs, undefined);
+  assert.equal(hasPendingSwarmRuntimeWork(next), false);
+});
+
+const creation = {
+  createNonce: "00000000-0000-4000-8000-000000000001", configDigest: "a".repeat(64), checkoutDigest: "b".repeat(64),
+};
+
+test("completion and newRun release an opening worker awaiting authorization only after creation is ruled out", async t => {
+  for (const action of ["complete", "newRun"]) {
+    const f = await fixture(t);
+    const pending = pendingWorkers(f);
+    const worker = { ...pending.workerPool.workers[0], state: "opening" as const, workerVersion: 2 };
+    const job = { ...pending.workerDispatchJobs[0], workerVersion: 2 };
+    const creating = success(await f.store.saveState(f.initial, {
+      board: pending.board, workerPool: { ...pending.workerPool, workers: [worker] },
+      workerDispatchJobs: [{ ...job, ...creation }],
+    }));
+    const finish = () => action === "complete" ? f.store.completeRun("local", "root")
+      : f.store.getOrCreateRun("local", "root", "next", { newRun: true });
+    assert.deepEqual(await finish(), { ok: false, code: "INVALID_TRANSITION" });
+    const before = success(await f.store.saveState(creating, { workerDispatchJobs: [job] }));
+    assert.ok(hasPendingSwarmRuntimeWork(before));
+    const after = success(await finish());
+    assert.equal(hasPendingSwarmRuntimeWork(after), false);
+    if (action === "complete") {
+      assert.equal(after.board.status, "completed");
+      assert.deepEqual(after.workerPool?.workers[0], { ...worker, state: "retired", workerVersion: 4 });
+      assert.equal(after.workerPool?.leases[0].status, "released");
+      assert.deepEqual(after.workerDispatchJobs?.[0], { ...job, phase: "failed", errorCode: "CANCELLED", workerVersion: 4 });
+    } else {
+      assert.equal(after.runGeneration, before.runGeneration + 1);
+      assert.equal(after.workerPool, undefined);
+      assert.equal(after.workerDispatchJobs, undefined);
+    }
+  }
+});
+
+test("pending authorization cannot mask host effects, busy workers or outstanding alerts at a run boundary", async t => {
+  const f = await fixture(t);
+  const pending = pendingWorkers(f, 2);
+  const [first, second] = pending.workerDispatchJobs;
+  let current = f.initial;
+  const blocked = { ok: false, code: "INVALID_TRANSITION" };
+  const receipt = { operationId: "close", fingerprint: "0:2:0" };
+  const jobs: SwarmWorkerDispatchJob[] = [
+    { ...second, ...creation, phase: "creating" },
+    { ...second, ...creation, phase: "outcome_unknown" },
+    { ...second, phase: "outcome_unknown", targetWorkspaceId: null, branchName: "tree", configDigest: "a".repeat(64) },
+    { ...second, ...creation },
+    { ...second, ...creation, openedWithSwarmTools: true },
+  ];
+  const blockers: SwarmRootPatch[] = [
+    ...jobs.map(job => ({ workerDispatchJobs: [first, job] })),
+    { workerPool: { ...pending.workerPool, poolVersion: Number.MAX_SAFE_INTEGER } },
+    { workerPool: { ...pending.workerPool, workers: [pending.workerPool.workers[0], {
+      ...pending.workerPool.workers[1], workerVersion: Number.MAX_SAFE_INTEGER - 1,
+    }] } },
+    { workerPool: { ...pending.workerPool, workers: [pending.workerPool.workers[0], {
+      ...pending.workerPool.workers[1], state: "assigned", assignment: { taskId: "busy", attempt: 1 },
+    }] } },
+    { parentAlertOverflows: [{ recipientId: "root", count: 1, updatedAtMs: 10 }] },
+  ];
+  for (const patch of blockers) {
+    current = success(await f.store.saveState(current, { ...pending, ...patch }));
+    const bytes = await readFile(f.path);
+    assert.deepEqual(await f.store.completeRun("local", "root", receipt), blocked);
+    assert.deepEqual(await f.store.getOrCreateRun("local", "root", "next", { newRun: true }), blocked);
+    assert.equal(f.store.getState("local", "root"), current);
+    assert.deepEqual(await readFile(f.path), bytes);
+  }
+});
+
+test("the journal hides a staged ID through pre-creation failure but retains a created worker's ID", async t => {
+  const f = await fixture(t);
+  const pending = pendingWorkers(f, 2);
+  const [first, second] = pending.workerDispatchJobs;
+  const staged = success(await f.store.saveState(f.initial, {
+    ...pending, workerDispatchJobs: [{ ...first, phase: "staged", errorCode: null }, { ...second, ...creation, phase: "creating" }],
+  }));
+  const failed = success(await f.store.saveState(staged, {
+    workerPool: {
+      ...pending.workerPool, poolVersion: pending.workerPool.poolVersion + 1,
+      workers: pending.workerPool.workers.map(worker => ({ ...worker, state: "retired", workerVersion: 3 })),
+      leases: pending.workerPool.leases.map(lease => ({ ...lease, status: "released" })),
+    },
+    workerDispatchJobs: [
+      { ...first, phase: "failed", errorCode: "WORKSPACE_CREATE_UNAUTHORIZED", workerVersion: 3 },
+      { ...second, ...creation, openedWithSwarmTools: true, phase: "failed", workerVersion: 3 },
+    ],
+  }));
+  const events = failed.journal!.events.filter(event => event.kind === "worker_changed");
+  assert.deepEqual(events.map(event => [event.workerId, event.summary, event.ownerAgentId]), [
+    [first.workerId, "provisioning", undefined], [second.workerId, "provisioning", second.preallocatedAgentId],
+    [first.workerId, "retired", undefined], [second.workerId, "retired", second.preallocatedAgentId],
+  ]);
+});
 
 test("one Root commit persists a claim, its private authority and retry state across restart", async t => {
   const { directory, path, store, initial, scope, worker, pool } = await fixture(t);

@@ -272,12 +272,22 @@ const POOL_QUEUE_REASONS = [
 type PoolActionNotice = NonNullable<SwarmMembersViewProps["poolActionNotice"]>;
 type PoolTaskSpecs = NonNullable<SwarmPoolMutateInput["tasks"]>;
 type PoolTaskDecision = "approve_task" | "reject_task";
+type PoolAuthorization = NonNullable<
+  SwarmMembersViewProps["pendingAuthorization"]
+>;
 
 interface PoolWrite {
-  readonly kind: "scale" | "enqueue" | "decide";
+  readonly kind: "scale" | "enqueue" | "decide" | "authorize";
   /** The proposal, when `kind` is `decide`. */
   readonly taskId?: string;
+  /** The worker and the decision on it, when `kind` is `authorize`. */
+  readonly authorization?: PoolAuthorization;
   readonly appliedText: string;
+}
+
+/** Whether a write comes from Members, so that its notice shows there and not on Overview. */
+function isMembersPoolWrite(kind: PoolWrite["kind"]): boolean {
+  return kind === "scale" || kind === "authorize";
 }
 
 interface UnconfirmedPoolWrite {
@@ -2121,7 +2131,9 @@ export function SwarmDashboardPanel({
     }
     if (tabState.activeTab !== "members") {
       membersContainerYRef.current = null;
-      setPoolNotice((prev) => (prev?.source === "scale" ? null : prev));
+      setPoolNotice((prev) =>
+        prev && isMembersPoolWrite(prev.source) ? null : prev,
+      );
     }
   }, [tabState.activeTab]);
 
@@ -2941,6 +2953,36 @@ export function SwarmDashboardPanel({
       );
     },
     [board, controller, runPoolWrite, t],
+  );
+
+  const handleDecideAuthorization = useCallback(
+    async (workerId: string, decision: PoolAuthorization["decision"]) => {
+      if (!controller || !board || !pool) return;
+      await runPoolWrite(
+        {
+          kind: "authorize",
+          authorization: { workerId, decision },
+          appliedText:
+            decision === "approve_authorization"
+              ? t("pool.approval.authorizationApprovedToast")
+              : t("pool.approval.authorizationRejectedToast"),
+        },
+        () =>
+          sendRetryablePoolWrite({
+            unconfirmed: unconfirmedPoolWritesRef.current,
+            target: `authorize:${workerId}`,
+            content: {
+              decision,
+              authorizationId: workerId,
+              runId: board.runId,
+              generation: board.generation,
+            },
+            expectedVersion: pool.poolVersion,
+            send: (request) => controller.decidePool(request),
+          }),
+      );
+    },
+    [board, controller, pool, runPoolWrite, t],
   );
 
   const handleTogglePoolPanel = useCallback(
@@ -4487,7 +4529,7 @@ export function SwarmDashboardPanel({
           />
         ) : null}
 
-        {poolNotice && poolNotice.source !== "scale" ? (
+        {poolNotice && !isMembersPoolWrite(poolNotice.source) ? (
           <View
             testID="swarm-overview-pool-notice"
             accessibilityRole="alert"
@@ -5035,9 +5077,17 @@ export function SwarmDashboardPanel({
               runId={board?.runId ?? null}
               generation={board?.generation ?? null}
               onScalePool={handleScalePool}
+              onDecideAuthorization={
+                pool && board?.status === "active"
+                  ? handleDecideAuthorization
+                  : undefined
+              }
               poolActionPending={poolWrite !== null}
+              pendingAuthorization={poolWrite?.authorization ?? null}
               poolActionNotice={
-                poolNotice?.source === "scale" ? poolNotice.notice : null
+                poolNotice && isMembersPoolWrite(poolNotice.source)
+                  ? poolNotice.notice
+                  : null
               }
               theme={theme}
               onOpenAgent={(agentId, targetWorkspaceId) =>

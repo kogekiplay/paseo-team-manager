@@ -7,18 +7,20 @@ import { test, type TestContext } from "node:test";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { createSwarmBoard } from "../../shared/swarm-board.ts";
 import { collectWorkerSlots } from "../../shared/swarm-capacity.ts";
+import { buildSwarmModeTogglePatch, computeSwarmGeneration, resolveSwarmModeState } from "../../shared/swarm-mode.ts";
 import { parseSwarmWorkerMarkers, SWARM_LABEL_KEYS, SWARM_METADATA_KEYS } from "../../shared/swarm-scope.ts";
 import { SwarmWorkerPoolSchema, type WorkerLease } from "../../shared/swarm-worker-pool.ts";
 import type { HostPaseoApi } from "../paseo-types.ts";
 import {
-  consumeSwarmCreate, swarmOpenReceipt, SwarmDispatchCoordinator, SWARM_LAUNCH_DIGEST_KEY, type SwarmDispatchContext,
+  consumeSwarmCreate, swarmDispatchGenerations, swarmOpenReceipt, SwarmDispatchCoordinator, SWARM_LAUNCH_DIGEST_KEY,
+  type SwarmDispatchContext,
 } from "../swarm-dispatch.ts";
 import { SWARM_WORKSPACE_RECEIPT_KEY, workspaceRequestDigest } from "../swarm-dispatch-recovery.ts";
 import { modeCapabilityProfile, type SwarmCrossProviderOptions } from "../swarm-mode-ceiling.ts";
 import type { SwarmRootRuntimeState, SwarmStore } from "../swarm-store.ts";
 import {
   stageSwarmWorkerDispatch, swarmWorkerDispatchIdentity, SwarmWorkerDispatchJobSchema,
-  type SwarmWorkerDispatchPort, type SwarmWorkerDispatchState,
+  type SwarmWorkerDispatchPort, type SwarmWorkerDispatchStage, type SwarmWorkerDispatchState,
 } from "../swarm-worker-dispatch.ts";
 import { WorkspaceClaimCoordinator } from "../workspace-claim-coordinator.ts";
 
@@ -73,7 +75,7 @@ function fixture(t: TestContext, directory = process.cwd()) {
   ]);
   const workspaces = new Map([["main", {
     id: "main", workspaceKind: "directory", workspaceDirectory: directory, projectId: "project", parentWorkspaceId: "", branch: "main",
-    metadata: {} as Record<string, unknown>,
+    baseBranch: "", metadata: {} as Record<string, unknown>,
   }]]);
   const requests: Create[] = [];
   const sends: string[] = [];
@@ -186,19 +188,20 @@ function fixture(t: TestContext, directory = process.cwd()) {
     t.after(() => service.dispose());
     return service;
   }
-  function stage(workerId = "worker", parentAgentId = "root", branchName?: string, workerEpoch = 1) {
+  function stage(workerId = "worker", parentAgentId = "root",
+    workspace: Pick<SwarmWorkerDispatchStage, "branchName" | "baseBranch" | "targetWorkspaceId"> = {}, workerEpoch = 1) {
     const lease: WorkerLease = {
       ...scope, workerId, parentAgentId, roleId, agentId: null, leaseId: "lease-" + workerId + "-" + workerEpoch,
       status: "active", createdAtMs: 1000, expiresAtMs: 91_000,
     };
     const result = stageSwarmWorkerDispatch({
       board: root.board, state, expectedPoolVersion: state.workerPool.poolVersion, lease, nowMs: clock.now,
-      workerEpoch, presetId, provider: member.provider, model, callerWorkspaceId: "main", branchName,
+      workerEpoch, presetId, provider: member.provider, model, callerWorkspaceId: "main", ...workspace,
     });
     state = result.state;
     return result.job;
   }
-  return { stage, state: () => state, current, coordinator, agents, workspaces, tools, context, faults, root, clock,
+  return { stage, state: () => state, current, coordinator, agents, workspaces, tools, context, port, faults, root, clock,
     requests, sends, queues, confirmed, probes, hooks, controls, workspaceRequests };
 }
 
@@ -240,6 +243,44 @@ test("resident identity covers all six fields and survives replay without task l
   assert.throws(() => f.stage("worker", "root", undefined, 2), /VERSION_CONFLICT/);
 });
 
+const swarmMode = buildSwarmModeTogglePatch(undefined, true, {
+  nowMs: 1000, durationHours: null, autoDispatch: true, peerWake: true,
+});
+const generationInput = {
+  ...resolveSwarmModeState(swarmMode, 1000), presetId, teamSyncFingerprint: "team-v1", catalogVersion: null,
+};
+
+test("worker authorization accepts a stable Root across a catalog refresh between create and send", async t => {
+  const f = fixture(t);
+  const initial = swarmDispatchGenerations(generationInput, swarmMode);
+  assert.equal(initial.stableGeneration, initial.configGeneration);
+  f.root.configGeneration = initial.configGeneration;
+  const before = swarmDispatchGenerations({ ...generationInput, catalogVersion: "0:1" }, swarmMode);
+  const after = swarmDispatchGenerations({ ...generationInput, catalogVersion: "0:2" }, swarmMode);
+  assert.notEqual(before.configGeneration, after.configGeneration);
+  assert.equal(before.stableGeneration, f.root.configGeneration);
+  assert.equal(after.stableGeneration, f.root.configGeneration);
+  f.port.resolveContext = async () => ({ ...f.context, ...(f.requests.length ? after : before) });
+  const job = f.stage();
+  const result = await f.coordinator().dispatchWorker(job);
+  assert.equal(result.state, "queued", JSON.stringify(result));
+  assert.deepEqual(f.sends, [job.initialMessageId]);
+});
+
+for (const change of [{ peerWake: false }, { presetId: "other" }, { teamSyncFingerprint: "team-v2" }]) {
+  test("a stable Root still rejects worker authorization after changing " + Object.keys(change)[0], async t => {
+    const f = fixture(t);
+    f.root.configGeneration = computeSwarmGeneration(generationInput);
+    const input = { ...generationInput, catalogVersion: "0:2", ...change };
+    Object.assign(f.context, swarmDispatchGenerations(input, input), { presetId: input.presetId });
+    const result = await f.coordinator().dispatchWorker(f.stage());
+    assert.equal(result.state, "awaiting_authorization");
+    assert.equal(result.errorCode, "MODE_CEILING_UNVERIFIED");
+    assert.equal(f.state().workerPool.leases[0].status, "active");
+    assert.equal(f.workspaceRequests.length + f.requests.length + f.sends.length, 0);
+  });
+}
+
 test("same-draft batch shares in-flight probes and preserves scale intent across an authorization outage", async t => {
   const f = fixture(t);
   f.faults.onControls = async () => {
@@ -275,7 +316,8 @@ for (const reason of ["MODE_CEILING_EXCEEDED", "LEAD_CEILING_EXCEEDED", "TOOL_DI
     }
     if (reason === "TOOL_DISABLED") f.tools.disabledTools.push("send_agent_prompt");
     f.tools.workspaceManage = false;
-    const job = f.stage("worker", lead ? "lead" : "root", reason === "WORKSPACE_CREATE_UNAUTHORIZED" ? "topic" : undefined);
+    const workspace = reason === "WORKSPACE_CREATE_UNAUTHORIZED" ? { branchName: "topic" } : {};
+    const job = f.stage("worker", lead ? "lead" : "root", workspace);
     const result = await f.coordinator().dispatchWorker(job);
     assert.equal(result.state, "failed");
     assert.equal(result.errorCode, reason);
@@ -398,7 +440,7 @@ test("only an affirmative send refusal clears the intent for a retry using the o
   assert.equal(f.requests.length, 1);
 });
 
-test("an interrupted worktree is reconciled by keyed host metadata before agent creation", async t => {
+async function worktreeFixture(t: TestContext) {
   const path = await mkdtemp(join(tmpdir(), "worker-checkout-"));
   t.after(() => rm(path, { recursive: true, force: true }));
   const main = join(path, "main");
@@ -407,9 +449,30 @@ test("an interrupted worktree is reconciled by keyed host metadata before agent 
   execFileSync("git", ["worktree", "add", "--orphan", "-b", "topic", tree], { cwd: main, stdio: "pipe" });
   const f = fixture(t, main);
   f.workspaces.set("tree", { id: "tree", workspaceKind: "worktree", workspaceDirectory: tree, projectId: "project",
-    parentWorkspaceId: "main", branch: "topic", metadata: {} });
+    parentWorkspaceId: "main", branch: "topic", baseBranch: "main", metadata: {} });
+  return f;
+}
+
+test("an existing worktree needs no create permission and rechecks its declared base on reuse", async t => {
+  const f = await worktreeFixture(t);
+  f.tools.workspaceManage = false;
+  const job = f.stage("resident", "root", { targetWorkspaceId: "tree", branchName: "topic", baseBranch: "main" });
+  const service = f.coordinator();
+  const first = await service.dispatchWorker(job);
+  assert.equal(first.state, "queued", JSON.stringify(first));
+  assert.equal(f.state().workerPool.workers[0].workspaceId, "tree");
+  assert.equal(f.state().workerPool.workers[0].agentId, job.preallocatedAgentId);
+  f.workspaces.get("tree")!.baseBranch = "other";
+  assert.equal((await service.dispatchWorker(f.current())).errorCode, "BRANCH_MISMATCH");
+  assert.deepEqual(f.workspaceRequests, []);
+  assert.equal(f.requests.length, 1);
+  assert.deepEqual(f.sends, [job.initialMessageId]);
+});
+
+test("an interrupted worktree is reconciled by keyed host metadata before agent creation", async t => {
+  const f = await worktreeFixture(t);
   f.faults.loseWorkspaceReceipt = true;
-  const job = f.stage("resident", "root", "topic");
+  const job = f.stage("resident", "root", { branchName: "topic", baseBranch: "HEAD" });
   const first = await f.coordinator().dispatchWorker(job);
   assert.equal(first.state, "outcome_unknown", JSON.stringify(first));
   assert.equal(f.workspaces.get("tree")!.metadata[SWARM_WORKSPACE_RECEIPT_KEY], workspaceRequestDigest(job));

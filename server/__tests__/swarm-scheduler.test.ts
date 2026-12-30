@@ -738,6 +738,58 @@ test("a capped worker with an empty queue retires at the idle deadline, even at 
   scheduler.dispose();
 });
 
+test("a missed pull asks the scheduler to rotate an idle worker onto the ready checkout", async () => {
+  const h = new Harness();
+  h.identities.set("tree", "other-checkout");
+  h.enqueue(task("review", { isolation: "worktree", existingWorkspaceId: "tree", branchName: "topic" }));
+  const retired: string[] = [];
+  const scheduler = h.scheduler({ onRetireIdle(_key, workers) { retired.push(...workers.map(w => w.workerId)); } });
+  const request = h.request(0, "pull");
+  const waiting = success(await scheduler.claimNextForWorker("root", request));
+  assert.equal(waiting.status, "WAITING_RESOURCE");
+  assert.deepEqual(retired, []);
+  await scheduler.flush("root");
+  assert.deepEqual(retired, ["worker-0"]);
+  assert.deepEqual(h.errors, []);
+  scheduler.dispose();
+});
+
+test("a file conflict on pull schedules a fresh pass after the resource is released", async () => {
+  const h = new Harness();
+  h.enqueue(task("write", { writePaths: ["src"] }));
+  h.failCommit = true;
+  const scheduler = h.scheduler();
+  assert.deepEqual(await scheduler.claimNextForWorker("root", h.request(0, "pull")),
+    { ok: false, code: "FILE_CLAIM_CONFLICT", conflicts: [] });
+  await scheduler.flush("root");
+  assert.equal(h.sent[0]?.taskId, "write");
+  assert.deepEqual(h.errors, []);
+  scheduler.dispose();
+});
+
+test("scale refusal is per role and survives worker retirement until the request or authorization changes", async () => {
+  const h = new Harness(0);
+  h.pool.desiredByRole = { backend: 1, qa: 1 };
+  const requested: string[][] = [];
+  const scheduler = h.scheduler({ onScaleUp(_key, targets) { requested.push(targets.map(row => row.roleId)); } });
+  const block = () => scheduler.recordScaleFailure("root", h.root(), "backend", "WORKSPACE_CREATE_UNAUTHORIZED");
+  block();
+  h.pool.poolVersion++;
+  await scheduler.schedule("root");
+  await scheduler.schedule("other");
+  h.authorizationVersion = "v2";
+  await scheduler.schedule("root");
+  block();
+  h.pool.desiredByRole.backend++;
+  await scheduler.schedule("root");
+  block();
+  h.enqueue(task("changed"));
+  await scheduler.schedule("root");
+  assert.deepEqual(requested, [["qa"], ...Array(4).fill(["backend", "qa"])]);
+  assert.deepEqual(h.errors, []);
+  scheduler.dispose();
+});
+
 test("worker rotation skips a busy seat, a transient file conflict and an unverified task", async () => {
   const h = new Harness(2);
   h.enqueue(task("busy", { writePaths: ["src"] }), task("wait", { writePaths: ["src/file"] }),

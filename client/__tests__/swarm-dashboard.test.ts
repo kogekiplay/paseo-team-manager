@@ -3344,6 +3344,16 @@ function makePoolWorker(
   };
 }
 
+/** A worker that can't start until the user approves its permissions. */
+function makeWaitingPoolWorker(
+  id: string,
+): SwarmPoolProjection["workerSummaries"][number] {
+  return {
+    ...makePoolWorker(id, "provisioning"),
+    pauseReason: "MODE_CEILING_UNVERIFIED",
+  };
+}
+
 function makeParticipant(
   id: string,
   overrides: Partial<SwarmTaskParticipantSummary> = {},
@@ -4518,6 +4528,163 @@ describe("v0.22.0 W4C: worker pool on the four pages", () => {
       kind: "failed",
       text: "pool.notice.unavailable",
     });
+  });
+
+  it("decides authorizations from Members by the pool version, and repeats a lost decision as the same operation", async () => {
+    const ui = await openPoolDashboard({
+      tab: "members",
+      board: makePool({
+        workerSummaries: [makeWaitingPoolWorker("7"), makeWaitingPoolWorker("8")],
+      }),
+    });
+    const approve = "swarm-pool-worker-approve-worker-7";
+    const reject = "swarm-pool-worker-reject-worker-8";
+    assert.equal(ui.text(approve), "pool.action.approve_authorization");
+    assert.equal(ui.text(reject), "pool.action.reject_authorization");
+
+    // The pool moves on for another reason while the first decision gets lost.
+    ui.server.decide = async () => {
+      throw new Error("connection lost");
+    };
+    ui.server.changes = makePool({
+      poolVersion: 8,
+      workerSummaries: [makeWaitingPoolWorker("7"), makeWaitingPoolWorker("8")],
+    });
+    await ui.press(approve);
+    assert.equal(
+      ui.text("swarm-pool-notice"),
+      'pool.requestFailed:{"error":"connection lost"}',
+    );
+    assert.deepEqual(dashHarness.toastCalls, []);
+
+    ui.server.decide = async () => ({ ok: true, mode: "applied" });
+    ui.server.changes = makePool({
+      poolVersion: 9,
+      workerSummaries: [makePoolWorker("7", "opening"), makeWaitingPoolWorker("8")],
+    });
+    await ui.press(approve);
+    assert.ok(!ui.has("swarm-pool-notice"));
+    assert.ok(!ui.has(approve), "the sync shows that the worker is starting");
+    assert.equal(
+      ui.text("swarm-pool-worker-status-worker-7"),
+      "pool.workerState.opening",
+    );
+
+    // A rejected worker retires, and its role keeps one worker fewer.
+    ui.server.changes = makePool({
+      poolVersion: 10,
+      desiredByRole: { backend: 1 },
+      workerSummaries: [
+        makePoolWorker("7", "opening"),
+        { ...makePoolWorker("8", "retired"), retireRequested: true },
+      ],
+    });
+    await ui.press(reject);
+    assert.ok(!ui.has("swarm-pool-worker-row-worker-8"));
+    assert.equal(
+      ui.text("swarm-pool-headcount"),
+      'members.workerPool.headcount:{"actual":1,"target":1}',
+    );
+
+    const scope = {
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      runId: "run-1",
+      generation: 1,
+    };
+    const [lost, retry, rejection] = ui.sent.decide;
+    assert.equal(ui.sent.decide.length, 3);
+    assert.ok(lost.operationId);
+    assert.deepEqual(lost, {
+      ...scope,
+      decision: "approve_authorization",
+      authorizationId: "worker-7",
+      expectedVersion: 7,
+      operationId: lost.operationId,
+    });
+    assert.deepEqual(retry, lost);
+    assert.notEqual(rejection.operationId, lost.operationId);
+    assert.deepEqual(rejection, {
+      ...scope,
+      decision: "reject_authorization",
+      authorizationId: "worker-8",
+      expectedVersion: 9,
+      operationId: rejection.operationId,
+    });
+    assert.deepEqual(dashHarness.toastCalls, [
+      {
+        message: "pool.approval.authorizationApprovedToast",
+        variant: "success",
+      },
+      {
+        message: "pool.approval.authorizationRejectedToast",
+        variant: "success",
+      },
+    ]);
+  });
+
+  it("sends one decision for a double press, and says on Members alone why it was refused", async () => {
+    const ui = await openPoolDashboard({
+      tab: "members",
+      board: makePool({ workerSummaries: [makeWaitingPoolWorker("7")] }),
+    });
+    let reply!: (receipt: SwarmPoolDecideOutput) => void;
+    ui.server.decide = () =>
+      new Promise((resolve) => {
+        reply = resolve;
+      });
+    const approve = "swarm-pool-worker-approve-worker-7";
+    const reject = "swarm-pool-worker-reject-worker-7";
+    const buttons = [approve, reject].map((testID) => ui.get(testID));
+    for (const { props } of [...buttons, ...buttons]) {
+      (props.onPress as () => void)();
+    }
+    await ui.render();
+    assert.deepEqual(
+      ui.sent.decide.map(({ decision }) => decision),
+      ["approve_authorization"],
+    );
+    assert.equal(ui.text(approve), "pool.submittingAction");
+    for (const testID of [approve, reject, "swarm-pool-increase-backend"]) {
+      assert.equal(ui.get(testID).props.disabled, true, testID);
+    }
+
+    reply({ ok: false, mode: "rejected", code: "VERSION_CONFLICT" });
+    await ui.render();
+    assert.equal(
+      ui.text("swarm-pool-notice"),
+      'pool.rejectedReason:{"reason":"pool.error.VERSION_CONFLICT"}',
+    );
+    assert.deepEqual(dashHarness.toastCalls, []);
+    assert.equal(ui.text(approve), "pool.action.approve_authorization");
+    assert.ok(!ui.get(approve).props.disabled);
+
+    await ui.pressText("dashboard.tabOverview");
+    assert.ok(!ui.has("swarm-overview-pool-notice"));
+    await ui.pressText("dashboard.tabMembers");
+    assert.ok(
+      !ui.has("swarm-pool-notice"),
+      "an old outcome does not come back",
+    );
+  });
+
+  it("offers decisions on Members only with a pool that can still change", async () => {
+    const workers = makePool({ workerSummaries: [makeWaitingPoolWorker("7")] });
+    for (const [options, isOffered] of [
+      [{ board: workers }, true],
+      [{ board: { ...workers, status: "draining" } }, false],
+      [{ board: { ...workers, status: "completed" } }, false],
+      [{ workspaceState: {} }, false],
+    ] as const) {
+      const ui = await openPoolDashboard({ ...options, tab: "members" });
+      assert.equal(
+        ui.components.get("SwarmMembersView")?.onDecideAuthorization !==
+          undefined,
+        isOffered,
+      );
+      assert.equal(ui.has("swarm-pool-worker-approve-worker-7"), isOffered);
+      assert.equal(ui.has("swarm-pool-worker-reject-worker-7"), isOffered);
+    }
   });
 
   it("locks the pool while the run winds down", async () => {

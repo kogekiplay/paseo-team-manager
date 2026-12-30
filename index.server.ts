@@ -40,7 +40,10 @@ const MAX_OPEN_DISPATCH_CHECKS = 3;
 const MAX_RECENT_ENDED_LABELS = 4096;
 const PARENT_SERVER_ID_LABEL = "paseo.parent-server-id";
 const IDENTITY_LABEL_KEYS = [PARENT_AGENT_ID_LABEL, PARENT_SERVER_ID_LABEL, LABEL_KEYS.role, LABEL_KEYS.kind];
-type OpenedSession = NonNullable<ReturnType<SessionRuntime["opened"]["get"]>> & { openLabels: Record<string, string> };
+type OpenedSession = NonNullable<ReturnType<SessionRuntime["opened"]["get"]>> & {
+  openLabels: Record<string, string>;
+  workspaceManage: boolean;
+};
 type PendingEndLookup = { labels?: Readonly<Record<string, string>> };
 
 function extractIdentityLabels(labels: Readonly<Record<string, string>>) {
@@ -98,7 +101,11 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
   const swarmRuntime = new SwarmRuntimeService({
     homeDir, getSettings: effectiveSettings, isReady, catalogCache, store: swarmStore,
     getOpenSeq: id => runtime.opened.get(id)?.openSeq,
-    getDesktopProtectedAgentIds, getAgentCapabilities: id => runtime.opened.get(id)?.capabilities,
+    getDesktopProtectedAgentIds,
+    getAgentCapabilities(id) {
+      const opened = runtime.opened.get(id);
+      return opened && { ...opened.capabilities, workspaceManage: opened.workspaceManage };
+    },
     getPendingWakeupAgentIds: (serverId, rootCommanderId) => new Set(
       [...pendingWakeups].filter(([, scope]) => scope.confirmed && scope.serverId === serverId && scope.rootCommanderId === rootCommanderId)
         .map(([id]) => id),
@@ -322,9 +329,14 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
     const notifyOpen = () => rpcServices.invalidate("directory",
       { id: request.agentId, parentAgentId: identity.parentAgentId }, context.paseo);
     if (!guarded) notifyOpen();
+    const capabilities = summarizeCapabilities(request.capabilities);
+    // Keep the Swarm permission on the same open snapshot as the public session summary.
+    const workspaceManage = "workspaceManage" in request.capabilities && typeof request.capabilities.workspaceManage === "boolean"
+      ? request.capabilities.workspaceManage
+      : capabilities.tools === true && !capabilities.disabledTools.includes("create_workspace");
     const opened = {
       identity, openLabels: extractIdentityLabels(request.labels),
-      capabilities: summarizeCapabilities(request.capabilities), swarmMarked: marked,
+      capabilities, workspaceManage, swarmMarked: marked,
       openSeq: ++openSeq, swarmNonce: markers.createNonce,
     };
     previous = runtime.opened.get(request.agentId);

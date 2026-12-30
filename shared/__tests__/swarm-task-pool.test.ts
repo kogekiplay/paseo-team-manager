@@ -123,15 +123,99 @@ test("cancel retains active authority until revocation and fails only explicit d
   const pending = success(cancelSwarmTask(board, cancel)).board;
   assert.deepEqual(pending.tasks.map(t => t.status), ["failed", "failed", "failed", "pending"]);
   const running = take(board, a);
-  const requested = restart(success(cancelSwarmTask(running.board, { ...cancel, taskVersion: 2 })).board);
-  assert.equal(requested.tasks[0].cancelRequested, true);
+  const active = success(updateSwarmClaim(running.board, {
+    ...command("start", a.actor), claimId: running.claim.claimId, claimVersion: 1, status: "in_progress",
+  }, a)).board;
+  const input = { ...cancel, taskVersion: 3 };
+  const result = success(cancelSwarmTask(active, input));
+  const requested = restart(result.board);
+  assert.deepEqual(result.revokedClaimIds, []);
+  assert.deepEqual(result.receipt.revokedClaimIds, []);
+  assert.deepEqual(success(cancelSwarmTask(active, { ...input, ownerExited: false })).board, requested);
+  assert.partialDeepStrictEqual(requested.tasks[0], { status: "in_progress", cancelRequested: true, ownerAgentId: a.actor.agentId });
   assert.equal(requested.tasks[1].blocker, "DEPENDENCY_FAILED");
-  assert.equal(requested.claims?.length, 1);
-  const revoke = { ...command("revoke"), claimId: running.claim.claimId, claimVersion: 1, reason: "stopped" };
+  assert.deepEqual(requested.claims, active.claims);
+  const revoke = { ...command("revoke"), claimId: running.claim.claimId, claimVersion: 2, reason: "stopped" };
   const final = success(revokeSwarmClaim(requested, revoke)).board;
   assert.equal(final.tasks[0].status, "failed");
   assert.equal(final.claims?.length, 0);
   assert.equal(final.tasks[3].status, "pending");
+});
+
+test("cancel after exit revokes the blocked claim and its locks atomically, retaining unrelated work", () => {
+  const initial = queue([
+    { ...task("x"), claimScopes: ["src"] }, { ...task("y"), dependsOn: ["x"] },
+    { ...task("other"), claimScopes: ["test"] },
+  ]);
+  const first = take(initial, a);
+  const other = take(first.board, b);
+  const locked = success(claimSwarmFiles(other.board, {
+    ...command("lock", a.actor), taskId: "x", attempt: 1, expectedVersion: 2, paths: ["src/file"],
+  }, a.worker)).board;
+  const both = success(claimSwarmFiles(locked, {
+    ...command("lock", b.actor), taskId: "other", attempt: 1, expectedVersion: 2, paths: ["test/file"],
+  }, b.worker)).board;
+  const before = success(updateSwarmClaim(both, {
+    ...command("wait", a.actor), claimId: first.claim.claimId, claimVersion: 1, status: "blocked", waitingOn: ["other"],
+  }, a)).board;
+  const input = { ...command("cancel", commander, 10), taskId: "x", taskVersion: 4, ownerExited: true, reason: "worker exited" };
+  assert.deepEqual(cancelSwarmTask(before, { ...input, actor: b.actor }), { ok: false, code: "UNAUTHORIZED" });
+  assert.deepEqual(cancelSwarmTask(before, { ...input, taskVersion: 3 }), { ok: false, code: "VERSION_CONFLICT" });
+  const result = success(cancelSwarmTask(before, input));
+  const board = restart(result.board);
+  assert.equal(board.revision, before.revision + 1);
+  assert.deepEqual(result.revokedClaimIds, [first.claim.claimId]);
+  assert.deepEqual(result.receipt.revokedClaimIds, result.revokedClaimIds);
+  assert.partialDeepStrictEqual(board.tasks[0], {
+    status: "failed", version: 5, dropped: true, cancelRequested: true, blocker: input.reason,
+    ownerAgentId: null, claimedAtMs: null, updatedAtMs: 10,
+  });
+  assert.deepEqual(board.tasks[0].waitingOn, []);
+  assert.deepEqual(board.tasks[0].participations, [{
+    claimId: first.claim.claimId, taskAttempt: 1, slotId: "exclusive", slotAttempt: 1, workerId: "a", workerEpoch: 1,
+    agentId: a.actor.agentId, roleId: "backend", workspaceId: "main", version: 3, status: "revoked", summary: "CANCELLED", updatedAtMs: 10,
+  }]);
+  assert.equal(board.tasks[1].blocker, "DEPENDENCY_FAILED");
+  assert.deepEqual(board.claims, [other.claim]);
+  assert.deepEqual(board.fileClaims, [before.fileClaims![1]]);
+  assert.equal(before.fileClaims?.length, 2);
+  const replay = success(cancelSwarmTask(board, { ...input, nowMs: 20, ownerExited: false }));
+  assert.ok(replay.replayed);
+  assert.equal(replay.board, board);
+  assert.deepEqual(replay.revokedClaimIds, result.revokedClaimIds);
+  assert.deepEqual(cancelSwarmTask(board, { ...input, operationId: "again", taskVersion: 5 }),
+    { ok: false, code: "INVALID_TRANSITION" });
+});
+
+test("confirmed exit completes a prior cancellation for every live seat and preserves submitted history", () => {
+  const first = take(queue([{ ...task("joint"), claimMode: "collaborative", maxParticipants: 3 }]), a);
+  const second = take(first.board, b);
+  const third = take(second.board, worker("c"));
+  const before = submit(third.board, a);
+  const cancel = { ...command("cancel"), taskId: "joint", taskVersion: before.tasks[0].version };
+  const waiting = restart(success(cancelSwarmTask(before, cancel)).board);
+  assert.deepEqual(waiting.claims, before.claims);
+  const finish = { ...cancel, operationId: "finish", taskVersion: waiting.tasks[0].version };
+  assert.deepEqual(cancelSwarmTask(waiting, finish), { ok: false, code: "INVALID_TRANSITION" });
+  const result = success(cancelSwarmTask(waiting, { ...finish, ownerExited: true }));
+  const board = restart(result.board);
+  assert.deepEqual(result.revokedClaimIds, [second.claim.claimId, third.claim.claimId]);
+  assert.deepEqual(board.claims, []);
+  assert.deepEqual(board.tasks[0].slots?.map(s => s.claimId), [first.claim.claimId, null, null]);
+  assert.deepEqual(board.tasks[0].participations?.map(p => [p.status, p.summary]),
+    [["submitted", "verified"], ["revoked", "CANCELLED"], ["revoked", "CANCELLED"]]);
+  assert.partialDeepStrictEqual(board.tasks[0], { status: "failed", dropped: true, cancelRequested: true });
+});
+
+test("exit evidence cannot cancel a completed task or a lead with unsettled helpers", () => {
+  const { board } = take(queue([{ ...task("lead"), allowLeadSpawn: true }]), a);
+  const input = { ...command("cancel"), taskId: "lead", taskVersion: 2, ownerExited: true };
+  const done = submit(board, a);
+  assert.deepEqual(cancelSwarmTask(done, { ...input, taskVersion: 3 }), { ok: false, code: "INVALID_TRANSITION" });
+  const family = success(enqueueSwarmTasks(board, {
+    ...command("helper"), tasks: [{ ...task("helper"), parentTaskId: "lead" }],
+  })).board;
+  assert.deepEqual(cancelSwarmTask(family, input), { ok: false, code: "ACTIVE_HELPERS" });
 });
 
 function posting(claimId: string, operationId: string, tasks: SwarmPlanTaskSpec[], who = a) {

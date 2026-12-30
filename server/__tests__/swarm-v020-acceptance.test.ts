@@ -143,10 +143,11 @@ async function fixture(t: TestContext, {
     else process.env.PASEO_HOME = previous;
   }
   const hook = async (name: string, payload: object) => hooks.get(name)!(payload, context);
-  async function open(row: typeof root, reason: Open["reason"] = "create") {
+  async function open(row: typeof root, reason: Open["reason"] = "create",
+    caps: Open["capabilities"] & { workspaceManage?: boolean } = capabilities) {
     const { id, workspaceId, provider, title, background, labels, metadata } = row;
     const request: Open = { agentId: id, workspaceId, provider, cwd, reason, purpose: "interactive",
-      title, background, labels, metadata, tools: [], env: {}, mcpServers: {}, capabilities };
+      title, background, labels, metadata, tools: [], env: {}, mcpServers: {}, capabilities: caps };
     return await hook("agent.open.before", { request }) as Open | undefined;
   }
   const commander = await open(root);
@@ -1084,6 +1085,8 @@ test("a late SDK downgrade issues a full five-minute manual ticket with the pers
 for (const failure of ["cancel", "cancel-during-write", "revoke", "lower-mode", "lower-mode-during-write"] as const) {
   test("a mixed plan releases an unpublished SDK fallback on " + failure + " and replays the settled ledger", async t => {
     const f = await fixture(t);
+    // A disabled tool would force both tasks to fall back during preflight.
+    await f.open(f.root, "resume", { ...capabilities, workspaceManage: false });
     if (failure.startsWith("lower-mode")) f.root.options.auto_accept = true;
     const reads = t.mock.method(SwarmRuntimeService.prototype, "getWorkspaceBoardSnapshot");
     await f.detail();
@@ -1098,7 +1101,9 @@ for (const failure of ["cancel", "cancel-during-write", "revoke", "lower-mode", 
     ] };
     let initialDigest: string | null | undefined;
     t.mock.method(coordinator, "dispatchAll", async (...args: Parameters<typeof dispatchAll>) => {
-      initialDigest = snapshot().reservations.find(ticket => ticket.taskId === "known")?.ticketDigest;
+      const { reservations } = snapshot();
+      assert.equal(reservations.find(ticket => ticket.taskId === "dynamic")?.autoDispatch, true);
+      initialDigest = reservations.find(ticket => ticket.taskId === "known")?.ticketDigest;
       const controls = t.mock.method(paseo.providers, "listControls", async () => { throw new Error("unverified"); });
       const outcomes = await dispatchAll(...args);
       controls.mock.restore();

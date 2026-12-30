@@ -532,7 +532,7 @@ export interface SwarmBoardError {
 }
 export type SwarmBoardResult = { ok: true; board: SwarmBoard } | SwarmBoardError;
 export type SwarmBoardWriteResult =
-  | { ok: true; board: SwarmBoard; receipt: SwarmOperationReceipt; replayed: boolean }
+  | { ok: true; board: SwarmBoard; receipt: SwarmOperationReceipt; replayed: boolean; revokedClaimIds?: string[] }
   | SwarmBoardError;
 
 function failure(code: SwarmBoardErrorCode, task?: SwarmTask): SwarmBoardError {
@@ -908,6 +908,29 @@ function replaceTask(board: SwarmBoard, task: SwarmTask, proposal = false): Chan
     },
     result: { taskId: task.taskId, taskVersion: task.version, attempt: task.attempt, ...(proposal && { lateProposal: true }) },
   };
+}
+
+// The replacement ends the whole attempt. Keep every binding for late evidence
+// and use replaceTask to release the attempt's file locks in the same write.
+export function revokeSwarmTaskClaims(board: SwarmBoard, task: SwarmTask, summary: "DROPPED" | "CANCELLED" | "REASSIGNED") {
+  const revoked = (board.claims ?? []).filter(claim => claim.taskId === task.taskId);
+  const revokedClaimIds = revoked.map(claim => claim.claimId);
+  const participations = [...task.participations ?? [], ...revoked.map(claim => ({
+    claimId: claim.claimId, taskAttempt: claim.taskAttempt, slotId: claim.slotId, slotAttempt: claim.slotAttempt,
+    workerId: claim.workerId, workerEpoch: claim.workerEpoch, agentId: claim.agentId, roleId: claim.roleId,
+    workspaceId: claim.workspaceId, version: claim.version + 1, updatedAtMs: task.updatedAtMs,
+    status: "revoked" as const, summary,
+  }))];
+  const next = { ...task, participations };
+  if (summary === "CANCELLED" && task.slots) {
+    next.slots = task.slots.map(slot => slot.claimId && revokedClaimIds.includes(slot.claimId)
+      ? { ...slot, claimId: null } : slot);
+  }
+  const change = replaceTask(board, next);
+  change.patch.claims = (board.claims ?? []).filter(claim => claim.taskId !== task.taskId);
+  change.patch.poolProtocol = board.poolProtocol;
+  change.result = { ...change.result, revokedClaimIds };
+  return change;
 }
 
 const taskTarget = { taskId: id, expectedVersion: positive };
@@ -1369,7 +1392,7 @@ const nextIntegration: Partial<Record<SwarmIntegrationStatus, SwarmIntegrationSt
   none: "pending_review", pending_review: "accepted", accepted: "merged",
 };
 export function resolveSwarmItem(board: SwarmBoard, input: z.input<typeof resolveInput>): SwarmBoardWriteResult {
-  return write(board, "resolve", resolveInput, input, ({ actor, resolution, nowMs }, revision) => {
+  const result = write(board, "resolve", resolveInput, input, ({ actor, resolution, nowMs }, revision) => {
     if (resolution.kind === "transition_run") {
       if (actor.agentId !== board.rootCommanderId) return failure("UNAUTHORIZED");
       if (!checkSwarmBriefPlan(board.brief, board).ok) return failure("BRIEF_CONFIRMATION_REQUIRED");
@@ -1386,8 +1409,7 @@ export function resolveSwarmItem(board: SwarmBoard, input: z.input<typeof resolv
     const task = board.tasks.find(item => item.taskId === resolution.taskId);
     if (!task) return failure("TASK_NOT_FOUND");
     if (!mayManage(board, actor, task)) return failure("UNAUTHORIZED");
-    if (task.claimMode && resolution.kind !== "drop_task" &&
-        resolution.kind !== "set_integration_status" && resolution.kind !== "unblock_task") {
+    if (task.claimMode && resolution.kind === "reassign_task" && !resolution.ownerExited) {
       return failure("INVALID_TRANSITION");
     }
     if (resolution.expectedVersion !== task.version) return failure("VERSION_CONFLICT", task);
@@ -1398,36 +1420,31 @@ export function resolveSwarmItem(board: SwarmBoard, input: z.input<typeof resolv
       if (task.status !== "pending" && (!live(task) || !resolution.ownerExited)) return failure("INVALID_TRANSITION");
       if (hasUnsettledHelpers(board, task)) return failure("ACTIVE_HELPERS");
       const { awaitingRedispatch, ...current } = next;
-      const change = replaceTask(board, {
+      const dropped: SwarmTask = {
         ...current, status: "failed", dropped: true, waitingOn: [], needsContractReview: false,
         blocker: sanitizeSwarmHint(resolution.blocker ?? "任务已由指挥结算。") ?? "[REDACTED]",
-      });
-      if (task.claimMode) {
-        const revoked = board.claims?.filter(claim => claim.taskId === task.taskId) ?? [];
-        const dropped = change.patch.tasks!.find(item => item.taskId === task.taskId)!;
-        dropped.cancelRequested = true;
-        dropped.participations = [...task.participations ?? [], ...revoked.map(claim => ({
-          claimId: claim.claimId, taskAttempt: claim.taskAttempt, slotId: claim.slotId, slotAttempt: claim.slotAttempt,
-          workerId: claim.workerId, workerEpoch: claim.workerEpoch, agentId: claim.agentId, roleId: claim.roleId,
-          workspaceId: claim.workspaceId, version: claim.version + 1, updatedAtMs: nowMs,
-          status: "revoked" as const, summary: "DROPPED",
-        }))];
-        change.patch.claims = board.claims?.filter(claim => claim.taskId !== task.taskId);
-        change.patch.poolProtocol = board.poolProtocol;
-        change.result = { ...change.result, revokedClaimIds: revoked.map(claim => claim.claimId) };
-      }
+      };
+      const change = task.claimMode
+        ? revokeSwarmTaskClaims(board, { ...dropped, cancelRequested: true }, "DROPPED")
+        : replaceTask(board, dropped);
       return { ...change, result: { ...change.result, dropped: true } };
     }
     if (resolution.kind === "reassign_task") {
       if (task.status === "done" || task.dropped || task.awaitingRedispatch || (task.ownerAgentId !== null && !resolution.ownerExited)) {
         return failure("INVALID_TRANSITION");
       }
-      const { claimedAtMs, awaitingRedispatch, dropped, ...current } = next;
-      return replaceTask(board, {
+      if (task.claimMode && hasUnsettledHelpers(board, task)) return failure("ACTIVE_HELPERS");
+      const { claimedAtMs, awaitingRedispatch, dropped, settledClaimIds, settlementSummary, ...current } = next;
+      const reassigned: SwarmTask = {
         ...current, status: "pending", ownerAgentId: null, attempt: task.attempt + 1,
         previousOwnerAgentIds: [...task.previousOwnerAgentIds, task.ownerAgentId], progressNote: null,
         lastProgressAtMs: null, waitingOn: [], blocker: null, evidence: null,
-      });
+      };
+      if (!task.claimMode) return replaceTask(board, reassigned);
+      reassigned.cancelRequested = false;
+      // Submitted slots also refer to the previous attempt. Their history stays in participations.
+      if (task.slots) reassigned.slots = task.slots.map(slot => ({ ...slot, claimId: null, slotAttempt: 1, retries: 0 }));
+      return revokeSwarmTaskClaims(board, reassigned, "REASSIGNED");
     }
     if (resolution.kind === "set_integration_status") {
       if (task.status !== "done" || task.needsContractReview
@@ -1462,6 +1479,10 @@ export function resolveSwarmItem(board: SwarmBoard, input: z.input<typeof resolv
       needsContractReview: false, contractRefs: refs, waitingOn: [], blocker: null,
     });
   });
+  if (result.ok && input.resolution.kind === "reassign_task" && result.receipt.revokedClaimIds) {
+    return { ...result, revokedClaimIds: result.receipt.revokedClaimIds };
+  }
+  return result;
 }
 
 export function settleSwarmItem(

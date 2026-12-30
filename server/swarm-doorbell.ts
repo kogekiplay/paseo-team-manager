@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { SWARM_SNAPSHOT_RETENTION_MS, type SwarmBoard, type SwarmClaim, type SwarmTask } from "../shared/swarm-board.ts";
 import type { SwarmReservation } from "../shared/swarm-capacity.ts";
 import { isSafeSwarmPublicText, swarmUtf8ByteLength } from "../shared/swarm-plan.ts";
+import { matchesSwarmRunScope } from "../shared/swarm-scope.ts";
 import {
   readSwarmJournal, SwarmEventIdSchema, type SwarmDeliveryStatus, type SwarmEvent, type SwarmEventDraft,
   type SwarmJournal, type SwarmWakeReason,
@@ -241,7 +242,8 @@ function* persistedQueuedMessages(root: SwarmDoorbellRoot): Generator<QueuedMess
     if (!key) continue;
     const { taskId, attempt, sourceAgentId, slotAttempt, workerEpoch } = alert;
     const task = root.board.tasks.find(item => item.taskId === taskId);
-    const claimId = alert.claimId ?? (task?.claimMode ? alert.dispatchId : undefined);
+    const claimId = alert.claimId ?? (task?.claimMode && !isPoolDispatchFailure(root.board, alert.kind)
+      ? alert.dispatchId : undefined);
     yield {
       rootId, recipientId, deliveryKey: key, messageId: alert.messageId, retries: 0,
       stale: alert.status === "suppressed",
@@ -262,7 +264,7 @@ function* persistedQueuedMessages(root: SwarmDoorbellRoot): Generator<QueuedMess
   }
 }
 
-function staleQueuedMessage(root: SwarmDoorbellRoot, message: QueuedMessage) {
+function staleQueuedMessage(root: SwarmDoorbellRoot, message: QueuedMessage, alert?: SwarmParentAlertRecord) {
   const { board } = root;
   const parts = JSON.parse(message.deliveryKey);
   const offset = parts.length === 4 ? 1 : 0;
@@ -276,6 +278,10 @@ function staleQueuedMessage(root: SwarmDoorbellRoot, message: QueuedMessage) {
     const recipient = memberFor(root, message.recipientId);
     if (!recipient || swarmMemberDeliveryKey(recipient) !== message.deliveryKey) return true;
   }
+  // A worker failure has no claim and its scale-only anchor need not be a task.
+  // Recheck the job and demand even after the host has accepted the message.
+  if (alert && isPoolDispatchFailure(board, alert.kind)) return !currentParentAlert(root, alert);
+  if (alert && pendingParentAlert(alert) && staleParentReceipt(root, alert)) return true;
   return message.tasks.some(scope => {
     const task = board.tasks.find(item => item.taskId === scope.taskId);
     if (!task || task.attempt !== scope.attempt || task.dropped || task.cancelRequested || task.awaitingRedispatch) return true;
@@ -379,11 +385,31 @@ function seatMatches(seat: SeatContext, claim?: SwarmClaim) {
     (seat.workerEpoch === undefined || claim?.workerEpoch === seat.workerEpoch);
 }
 
-function parentDigest(board: SwarmBoard, ticket: ParentTicket, kind: SwarmParentAlertRecord["kind"],
-  progressEpoch: number, claim?: SwarmClaim) {
+function parentDigest(board: SwarmBoard, ticket: Pick<ParentTicket, "taskId" | "taskAttempt" | "dispatchId">,
+  kind: SwarmParentAlertRecord["kind"], progressEpoch: number, claim?: SwarmClaim) {
   const seat = claim ? [claim.claimId, claim.slotAttempt, claim.workerEpoch] : [];
   return hash(JSON.stringify([board.serverId, board.rootCommanderId, board.runId, board.generation,
     ticket.taskId, ticket.taskAttempt ?? 1, ticket.dispatchId, kind, progressEpoch, ...seat]));
+}
+
+function isPoolDispatchFailure(board: SwarmBoard, kind: SwarmParentAlertRecord["kind"]) {
+  return board.poolProtocol === 1 && kind === "dispatch_failed";
+}
+
+function validWorkerFailure(
+  root: Pick<SwarmDoorbellRoot, "board" | "workerPool" | "workerDispatchJobs">, task: SwarmTask | undefined,
+  alert: Pick<SwarmParentAlertRecord,
+    "taskId" | "attempt" | "dispatchId" | "roleId" | "sourceAgentId" | "recipientId" | "deliveryOwner">,
+) {
+  const { board } = root;
+  const job = root.workerDispatchJobs?.find(item => item.workerId === alert.dispatchId && item.phase === "failed");
+  if (!job || !matchesSwarmRunScope(board, job) || board.status !== "active" || job.roleId !== alert.roleId ||
+      alert.deliveryOwner !== "doorbell" || alert.sourceAgentId !== board.rootCommanderId ||
+      (alert.recipientId !== board.rootCommanderId && alert.recipientId !== job.parentAgentId)) return false;
+  const desired = root.workerPool?.desiredByRole[job.roleId];
+  if (!task) return alert.taskId === job.workerId && alert.attempt === 1 && (desired ?? 0) > 0;
+  return desired !== 0 && task.roleId === job.roleId && task.attempt === alert.attempt && !task.dropped &&
+    !task.cancelRequested && !task.awaitingRedispatch && task.status !== "done" && task.status !== "failed";
 }
 
 function rememberParentAlerts(root: SwarmRuntimePrivateState, patch: ParentAlertPatch, digests: string[]) {
@@ -463,19 +489,29 @@ export function stageSwarmParentAlert(
   const { taskId, dispatchId, deliveryOwner, roleId, parentAgentId } = ticket;
   const attempt = ticket.taskAttempt ?? 1;
   const task = board.tasks.find(item => item.taskId === taskId);
-  const claim = board.claims?.find(item => item.taskId === taskId && item.agentId === ticket.boundAgentId &&
-    item.taskAttempt === attempt);
   if (board.status !== "active" || board.runId !== ticket.runId || board.generation !== ticket.generation ||
-      board.rootCommanderId !== ticket.rootCommanderId || !task || task.attempt !== attempt ||
-      (claim?.roleId ?? task.roleId) !== roleId || task.dropped || task.awaitingRedispatch || task.cancelRequested ||
-      !seatMatches(input, claim) || !seatMatches(ticket, claim) ||
+      board.rootCommanderId !== ticket.rootCommanderId ||
       (deliveryOwner !== "doorbell" && deliveryOwner !== "native")) return;
-  if (task.slots && kind === "agent_exited_unsubmitted" &&
-      (!claim || !requiresSwarmParentAlert(board, task, claim))) return;
   const recipientId = input.recipientId ?? parentAgentId;
   const { peerWakeRequired } = input;
   const sourceAgentId = ticket.boundAgentId ?? board.rootCommanderId;
-  const progressEpoch = input.progressEpoch ?? claim?.lastProgressAtMs ?? claim?.claimedAtMs ?? task.lastProgressAtMs ?? task.updatedAtMs;
+  const route = { taskId, attempt, dispatchId, roleId, sourceAgentId, recipientId, deliveryOwner };
+  const workerFailure = isPoolDispatchFailure(board, kind);
+  let claim: SwarmClaim | undefined;
+  let progressEpoch: number;
+  if (workerFailure) {
+    if (!validWorkerFailure(root, task, route)) return;
+    progressEpoch = input.progressEpoch ?? board.revision;
+  } else {
+    claim = board.claims?.find(item => item.taskId === taskId && item.agentId === ticket.boundAgentId &&
+      item.taskAttempt === attempt);
+    if (!task || task.attempt !== attempt || (claim?.roleId ?? task.roleId) !== roleId ||
+        task.dropped || task.awaitingRedispatch || task.cancelRequested ||
+        !seatMatches(input, claim) || !seatMatches(ticket, claim)) return;
+    if (task.slots && kind === "agent_exited_unsubmitted" &&
+        (!claim || !requiresSwarmParentAlert(board, task, claim))) return;
+    progressEpoch = input.progressEpoch ?? claim?.lastProgressAtMs ?? claim?.claimedAtMs ?? task.lastProgressAtMs ?? task.updatedAtMs;
+  }
   const digest = parentDigest(board, ticket, kind, progressEpoch, claim);
   const records = patch.parentAlerts ?? root.parentAlerts ?? [];
   const keys = patch.parentAlertDedupKeys ?? root.parentAlertDedupKeys ?? [];
@@ -522,12 +558,14 @@ export function stageSwarmParentAlert(
   if (lastErrorCode && lastErrorCode !== details[0]) details.push(lastErrorCode);
   if (input.settledSiblings) details.push("SIBLINGS_SETTLED");
   if (input.childCount) details.push("ACTIVE_CHILDREN=" + input.childCount);
-  const pointer = '请使用 team_swarm_board(action:"read") 核对任务并处理。';
-  const text = singleLine([taskId, "#" + attempt, ...details, pointer].join(" "));
+  const pointer = workerFailure ? '请使用 team_swarm_board(action:"read") 核对工人池和派发权限。'
+    : '请使用 team_swarm_board(action:"read") 核对任务并处理。';
+  const anchor = workerFailure ? roleId + " 工人派发失败，" + (task ? "关联任务 " : "工人 ") + taskId : taskId;
+  const text = singleLine([anchor, "#" + attempt, ...details, pointer].join(" "));
   const frozenText = isSafeSwarmPublicText(text) && swarmUtf8ByteLength(text) <= limits.maxInlineBytes
     ? text : singleLine([...details, pointer].join(" "));
   const record: SwarmParentAlertRecord = {
-    digest, kind, taskId, attempt, dispatchId, roleId, sourceAgentId, recipientId, deliveryOwner, progressEpoch,
+    digest, kind, ...route, progressEpoch,
     ...(claim && { claimId: claim.claimId, workerEpoch: claim.workerEpoch, slotAttempt: claim.slotAttempt }),
     ...(peerWakeRequired !== undefined && { peerWakeRequired }),
     ...(sourceAgentId === recipientId && { selfSourceAllowed: true }),
@@ -573,7 +611,16 @@ function currentParentAlert(root: SwarmDoorbellRoot, alert: SwarmParentAlertReco
     return alert.sourceAgentId === board.rootCommanderId &&
       (alert.recipientId === board.rootCommanderId || memberFor(root, alert.recipientId)?.roleKind === "lead");
   }
+  if ((alert.sourceAgentId === alert.recipientId &&
+        (alert.selfSourceAllowed !== true || alert.sourceAgentId !== board.rootCommanderId)) ||
+      (alert.frozenRecipientId && alert.frozenRecipientId !== alert.recipientId) ||
+      (alert.frozenSourceAgentId && alert.frozenSourceAgentId !== alert.sourceAgentId)) return false;
   const task = board.tasks.find(item => item.taskId === alert.taskId);
+  if (isPoolDispatchFailure(board, alert.kind)) {
+    if (!alert.dispatchId || !validWorkerFailure(root, task, alert)) return false;
+    const ticket = { taskId: alert.taskId, taskAttempt: alert.attempt, dispatchId: alert.dispatchId };
+    return parentDigest(board, ticket, alert.kind, alert.progressEpoch) === alert.digest;
+  }
   const job = root.dispatchJobs?.find(item => item.dispatchId === alert.dispatchId);
   const claim = board.claims?.find(item => item.taskId === alert.taskId && item.agentId === alert.sourceAgentId &&
     item.taskAttempt === alert.attempt);
@@ -586,10 +633,7 @@ function currentParentAlert(root: SwarmDoorbellRoot, alert: SwarmParentAlertReco
       ticket.taskId !== task.taskId || (ticket.taskAttempt ?? 1) !== task.attempt || ticket.roleId !== (claim?.roleId ?? task.roleId) ||
       ticket.deliveryOwner !== alert.deliveryOwner ||
       (ticket.boundAgentId ?? board.rootCommanderId) !== alert.sourceAgentId ||
-      (alert.recipientId !== board.rootCommanderId && alert.recipientId !== ticket.parentAgentId) ||
-      (alert.sourceAgentId === alert.recipientId && (!alert.selfSourceAllowed || alert.sourceAgentId !== board.rootCommanderId)) ||
-      (alert.frozenRecipientId && alert.frozenRecipientId !== alert.recipientId) ||
-      (alert.frozenSourceAgentId && alert.frozenSourceAgentId !== alert.sourceAgentId)) return false;
+      (alert.recipientId !== board.rootCommanderId && alert.recipientId !== ticket.parentAgentId)) return false;
   const superseded = reservations.some((other: SwarmReservation & SeatContext) => {
     if (other.dispatchId === ticket.dispatchId || other.taskId !== ticket.taskId ||
         other.runId !== board.runId || other.generation !== board.generation || other.rootCommanderId !== board.rootCommanderId ||
@@ -1298,17 +1342,17 @@ export class SwarmDoorbell {
       }
       const stale: QueuedMessage[] = [];
       for (const message of entries.values()) {
-        const alert = root?.parentAlerts?.find(item => item.messageId === message.messageId && pendingParentAlert(item));
+        const alert = root?.parentAlerts?.find(item => item.messageId === message.messageId);
+        const pending = alert && pendingParentAlert(alert);
         // cancelRoot stops the live lanes on drain. A frozen parent ID still belongs
         // to the receipt probe unless a close, read or task/claim change invalidates it.
-        const probing = root?.board.status === "draining" && alert && hasPendingParentReceipt(alert);
+        const probing = root?.board.status === "draining" && pending && hasPendingParentReceipt(alert);
         const retired = !probing && (this.disposed || message.stale || (root && root.board.status !== "active") ||
           this.now() - message.enqueuedAtMs >= SWARM_SNAPSHOT_RETENTION_MS);
-        if (!retired && !matches?.(message) && !(root && alert && staleParentReceipt(root, alert)) &&
-            (!root || !staleQueuedMessage(root, message))) continue;
+        if (!retired && !matches?.(message) && (!root || !staleQueuedMessage(root, message, alert))) continue;
         message.stale = true;
         this.queued.set(message.messageId, message);
-        if (root && alert) {
+        if (root && pending) {
           await this.saveParentAlert(root, alert, parentWithdrawal(root, alert, message.deliveryKey));
           root = await this.deps.readRootState(rootId, true);
         }
@@ -1649,6 +1693,7 @@ export class SwarmDoorbell {
   async markAgentRead(rootId: string, agentId: string, upToSeq: number, deliveryKey?: string,
     covered?: (event: SwarmEvent) => boolean, taskId?: string): Promise<void> {
     if (this.disposed || !Number.isSafeInteger(upToSeq) || upToSeq < 0) return;
+    const readDispatchAlerts = new Set<string>();
     await this.deps.withRootLock(rootId, async () => {
       const target = targetFor(await this.deps.readRootState(rootId), agentId, deliveryKey);
       if (!target || this.disposed) return;
@@ -1675,6 +1720,11 @@ export class SwarmDoorbell {
         const gap = visible.find(event =>
           event.seq > cursor.lastReadSeq && event.seq <= lastReadSeq && !readSeqs.has(event.seq));
         if (gap) lastReadSeq = gap.seq - 1;
+        // A board read can cover the queued alert while omitting earlier pool changes.
+        for (const alert of root.parentAlerts ?? []) {
+          if (isPoolDispatchFailure(root.board, alert.kind) && alert.queuedDeliveryKey === key &&
+              alert.throughSeq !== undefined && readSeqs.has(alert.throughSeq)) readDispatchAlerts.add(alert.messageId);
+        }
       }
       lastReadSeq = Math.max(lastReadSeq, cursor.lastReadSeq);
       const unread = unreadRequests(cursor, lastReadSeq, [], readSeqs);
@@ -1689,7 +1739,7 @@ export class SwarmDoorbell {
         ...remaining,
       });
     });
-    await this.withdrawStaleQueuedMessages(rootId);
+    await this.withdrawStaleQueuedMessages(rootId, message => readDispatchAlerts.has(message.messageId));
   }
 
   private async receiptIds(agentId: string) {

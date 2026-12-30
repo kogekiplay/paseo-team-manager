@@ -30,11 +30,12 @@ import { provisionSwarmWorktree, verifyExistingSwarmWorkspace, type VerifiedSwar
 import { workspaceClaimIds, type WorkspaceClaimCoordinator, type WorkspaceClaimLease } from "./workspace-claim-coordinator.ts";
 import { stageSwarmParentAlert, type SwarmDoorbellPatch } from "./swarm-doorbell.ts";
 import {
-  executeSwarmWorkerDispatch, swarmWorkerDispatchResult, SwarmWorkerDispatchJobSchema, validWorkerCreate, validWorkerOpen,
+  executeSwarmWorkerDispatch, matchesSwarmDispatchGeneration, swarmWorkerDispatchResult, SwarmWorkerDispatchJobSchema,
+  validWorkerCreate, validWorkerOpen,
   type SwarmWorkerDispatchJob, type SwarmWorkerDispatchPort, type SwarmWorkerDispatchResult, type SwarmWorkerOpenRequest,
 } from "./swarm-worker-dispatch.ts";
 
-export { SWARM_LAUNCH_DIGEST_KEY };
+export { matchesSwarmDispatchGeneration, SWARM_LAUNCH_DIGEST_KEY };
 export const SWARM_DISPATCH_LIMITS = Object.freeze({ perRoot: 8, perHost: 16 });
 export const SWARM_WORKTREE_LIMITS = Object.freeze({ perRoot: 4, perHost: 8 });
 export const MAX_DISPATCH_WORKSPACE_SET_RETRIES = 3;
@@ -42,26 +43,26 @@ export const MAX_DISPATCH_WORKSPACE_SET_RETRIES = 3;
 export interface SwarmDispatchGenerations {
   configGeneration: string;
   legacyDefaultGeneration?: string;
+  /** Stable across catalog refreshes for a run pinned to the same settings. */
+  stableGeneration?: string;
 }
 
 export function swarmDispatchGenerations(
   input: SwarmGenerationInput, configured: Pick<SwarmModeSettings, "autoDispatch" | "peerWake">,
 ): SwarmDispatchGenerations {
   const configGeneration = computeSwarmGeneration(input);
-  if (configured.autoDispatch !== undefined && configured.peerWake !== undefined) return { configGeneration };
+  const stableGeneration = input.catalogVersion === null
+    ? configGeneration : computeSwarmGeneration({ ...input, catalogVersion: null });
+  if (configured.autoDispatch !== undefined && configured.peerWake !== undefined) return { configGeneration, stableGeneration };
   // v0.19.0 hashed each omitted switch as false. Keep every explicit choice and the rest of this scan pinned.
   return {
-    configGeneration,
+    configGeneration, stableGeneration,
     legacyDefaultGeneration: computeSwarmGeneration({
       ...input,
       autoDispatch: configured.autoDispatch ?? false,
       peerWake: configured.peerWake ?? false,
     }),
   };
-}
-
-export function matchesSwarmDispatchGeneration(context: SwarmDispatchGenerations, stored: string) {
-  return context.configGeneration === stored || context.legacyDefaultGeneration === stored;
 }
 
 export interface SwarmDispatchContext extends SwarmDispatchGenerations,
@@ -1015,9 +1016,11 @@ export class SwarmDispatchCoordinator {
     if (!id) throw new DispatchFailure("WORKSPACE_UNAVAILABLE");
     if (current ? current.task.isolation === "worktree" : !!job.branchName) {
       const scope = await this.workspaceScope(job, context, signal);
+      let baseBranch = current?.task.workspaceId ? current.task.baseRef ?? undefined : undefined;
+      // Only a pre-existing worktree pins a base. Provisioning can branch off a ref such as HEAD.
+      if ("workerEpoch" in job && !job.provisioningDigest) baseBranch = job.baseBranch;
       const result = await verifyExistingSwarmWorkspace(paseo, {
-        ...scope, existingWorkspaceId: id, expectedBranchName: job.branchName ?? undefined,
-        baseBranch: current?.task.workspaceId ? current.task.baseRef ?? undefined : undefined, agentCwd,
+        ...scope, existingWorkspaceId: id, expectedBranchName: job.branchName ?? undefined, baseBranch, agentCwd,
       });
       if (!result.ok) throw new DispatchFailure(result.code);
       return { workspace: result, identity: result.deviceInode };

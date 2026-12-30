@@ -1,7 +1,7 @@
 import { z } from "zod";
 import {
   buildPendingSwarmTask, hasUnsettledHelpers, MAX_SWARM_TASKS, mayManage,
-  readySwarmPoolTask, SwarmDispatchIdentifierSchema, SwarmFeedbackSchema, swarmPoolWriteFields,
+  readySwarmPoolTask, revokeSwarmTaskClaims, SwarmDispatchIdentifierSchema, SwarmFeedbackSchema, swarmPoolWriteFields,
   SwarmTaskInputSchema, writeSwarmPool, type SwarmActor, type SwarmBoard, type SwarmBoardError,
   type SwarmClaim, type SwarmSlot, type SwarmTask,
 } from "./swarm-board.ts";
@@ -35,6 +35,9 @@ const priorityInput = z.strictObject({
   priority: z.int().min(MIN_SWARM_TASK_PRIORITY).max(MAX_SWARM_TASK_PRIORITY),
 });
 const decisionInput = z.strictObject({ ...swarmPoolWriteFields, ...taskTarget, reason: SwarmFeedbackSchema.optional() });
+// Host exit evidence can change on replay and is excluded from the command fingerprint.
+const cancelInput = decisionInput.extend({ ownerExited: z.boolean().optional() })
+  .transform(({ ownerExited, ...data }) => ({ ...data, confirmedOwnerExited: ownerExited }));
 type PoolTaskInput = SwarmPlanTaskSpec & { parentTaskId?: string | null; workspaceId?: string | null; baseBranch?: string };
 type WithTasks<T> = Omit<T, "tasks"> & { tasks: readonly PoolTaskInput[] };
 type Batch = z.output<typeof enqueueInput>;
@@ -218,13 +221,14 @@ export function proposeSwarmTasks(board: SwarmBoard, input: WithTasks<z.input<ty
 
 export function managedPoolTask(
   board: SwarmBoard, data: { actor: SwarmActor; taskId: string; taskVersion: number },
+  finishingCancellation = false,
 ): { ok: true; task: SwarmTask } | SwarmBoardError {
   if (board.status !== "active") return { ok: false, code: "RUN_DRAINING" };
   const task = board.tasks.find(t => t.taskId === data.taskId);
   if (!task?.claimMode) return { ok: false, code: "TASK_NOT_FOUND" };
   if (!mayManage(board, data.actor, task)) return { ok: false, code: "UNAUTHORIZED" };
   if (task.version !== data.taskVersion) return { ok: false, code: "VERSION_CONFLICT" };
-  if (task.cancelRequested || task.dropped) return { ok: false, code: "INVALID_TRANSITION" };
+  if (task.dropped || (task.cancelRequested && !finishingCancellation)) return { ok: false, code: "INVALID_TRANSITION" };
   return { ok: true, task };
 }
 
@@ -289,8 +293,10 @@ export function propagateSwarmFailure(tasks: SwarmTask[], nowMs: number) {
 type TaskDecision = z.input<typeof decisionInput>;
 
 function decide(board: SwarmBoard, input: TaskDecision, action: "approve_task" | "reject_task" | "cancel_task") {
-  return writeSwarmPool(board, action, decisionInput, input, data => {
-    const managed = managedPoolTask(board, data);
+  const schema = action === "cancel_task" ? cancelInput : decisionInput;
+  return writeSwarmPool(board, action, schema, input, data => {
+    const ownerExited = "confirmedOwnerExited" in data && data.confirmedOwnerExited === true;
+    const managed = managedPoolTask(board, data, ownerExited);
     if (!managed.ok) return managed;
     const { task } = managed;
     if (task.status === "done" || task.status === "failed") return { ok: false, code: "INVALID_TRANSITION" };
@@ -306,19 +312,25 @@ function decide(board: SwarmBoard, input: TaskDecision, action: "approve_task" |
       next.cancelRequested = true;
     }
     next.blocker = data.reason ?? (next.cancelRequested ? "CANCELLED" : "REJECTED");
-    if (!board.claims?.some(c => c.taskId === task.taskId)) {
+    const claimed = board.claims?.some(c => c.taskId === task.taskId);
+    if (!claimed || ownerExited) {
       next.status = "failed";
       next.dropped = true;
       next.waitingOn = [];
     }
-    const change = edited(board, next, data.nowMs);
-    propagateSwarmFailure(change.patch.tasks, data.nowMs);
-    return change;
+    const change = claimed && ownerExited
+      ? revokeSwarmTaskClaims(board, {
+        ...next, ownerAgentId: null, claimedAtMs: null, version: task.version + 1, updatedAtMs: data.nowMs,
+      }, "CANCELLED")
+      : edited(board, next, data.nowMs);
+    propagateSwarmFailure(change.patch.tasks!, data.nowMs);
+    return action === "cancel_task" ? { ...change, result: { revokedClaimIds: [], ...change.result } } : change;
   });
 }
 
-export function cancelSwarmTask(board: SwarmBoard, input: TaskDecision) {
-  return decide(board, input, "cancel_task");
+export function cancelSwarmTask(board: SwarmBoard, input: z.input<typeof cancelInput>) {
+  const result = decide(board, input, "cancel_task");
+  return result.ok ? { ...result, revokedClaimIds: result.receipt.revokedClaimIds ?? [] } : result;
 }
 
 export function approveSwarmTask(board: SwarmBoard, input: TaskDecision) {

@@ -113,10 +113,18 @@ export interface SwarmCommitContext {
   atMs: number;
   explicitEvents?: readonly SwarmEventDraft[];
 }
+interface WorkerEventJob {
+  workerId: string;
+  phase: string;
+  createNonce?: string | null;
+  openedWithSwarmTools?: boolean;
+  errorCode?: string | null;
+}
 export interface SwarmEventRoot {
   board: SwarmBoard;
   reservations: SwarmReservationLedger;
   workerPool?: SwarmWorkerPool;
+  workerDispatchJobs?: readonly WorkerEventJob[];
   journal?: SwarmJournal;
 }
 
@@ -182,16 +190,29 @@ function participantEvents(before: SwarmBoard | undefined, board: SwarmBoard): S
   return [...closed, ...drafts];
 }
 
-function poolEvents(before: SwarmWorkerPool | undefined, pool: SwarmWorkerPool): SwarmEventDraft[] {
+// Staging persists the reserved ID before the first host call. The journal and
+// dashboard must agree on when that ID can identify a host agent.
+export function visibleSwarmWorkerAgentId(agentId: string | null, job?: WorkerEventJob) {
+  if (job && !job.createNonce && !job.openedWithSwarmTools &&
+      ["staged", "provisioning", "awaiting_authorization", "failed"].includes(job.phase)) return null;
+  return agentId;
+}
+
+function poolEvents(before: SwarmEventRoot | undefined, current: SwarmEventRoot): SwarmEventDraft[] {
+  const pool = current.workerPool;
+  if (!pool) return [];
   const drafts: SwarmEventDraft[] = [];
-  if (before?.poolVersion !== pool.poolVersion) drafts.push({ kind: "pool_changed" });
-  const prior = new Map(before?.workers.map(worker => [worker.workerId, worker]));
+  if (before?.workerPool?.poolVersion !== pool.poolVersion) drafts.push({ kind: "pool_changed" });
+  const prior = new Map(before?.workerPool?.workers.map(worker => [worker.workerId, worker]));
+  const priorJobs = new Map(before?.workerDispatchJobs?.map(job => [job.workerId, job]));
+  const jobs = new Map(current.workerDispatchJobs?.map(job => [job.workerId, job]));
   for (const worker of pool.workers) {
-    const { workerId, state, agentId, assignment } = worker;
+    const { workerId, state, assignment } = worker;
+    const agentId = visibleSwarmWorkerAgentId(worker.agentId, jobs.get(workerId));
     const old = prior.get(workerId);
     prior.delete(workerId);
-    if (old?.state === state && old.agentId === agentId && old.assignment?.taskId === assignment?.taskId
-      && old.assignment?.attempt === assignment?.attempt) continue;
+    if (old?.state === state && visibleSwarmWorkerAgentId(old.agentId, priorJobs.get(workerId)) === agentId &&
+        old.assignment?.taskId === assignment?.taskId && old.assignment?.attempt === assignment?.attempt) continue;
     drafts.push({
       kind: "worker_changed", workerId, summary: state,
       ...(agentId && { ownerAgentId: agentId }), ...assignment,
@@ -236,7 +257,7 @@ export function deriveSwarmEvents(
     if (event && (event.kind !== "task_updated" || !fileTasks.has(task.taskId))) drafts.push(event);
   }
   if (board.claims?.length || before?.claims?.length) drafts.push(...participantEvents(before, board));
-  if (candidate.workerPool) drafts.push(...poolEvents(sameRun ? previous.workerPool : undefined, candidate.workerPool));
+  drafts.push(...poolEvents(sameRun ? previous : undefined, candidate));
   const tickets = new Map((sameRun ? previous.reservations : []).map(ticket => [ticket.dispatchId, ticket]));
   for (const ticket of reservations) {
     if (ticket.runId !== board.runId || ticket.generation !== board.generation || ticket.rootCommanderId !== board.rootCommanderId) continue;
