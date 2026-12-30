@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import path from "node:path";
 import { describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
+import { sampleWorkspace } from "./helpers/samples.ts";
+import { collectNodesByPredicate, press, settle, textContent } from "./helpers/renderer.ts";
 import type { ToolCallTimelineItem } from "@getpaseo/protocol/agent-types";
 import {
   ROSTER_TIMELINE_KIND,
@@ -38,6 +37,24 @@ import {
   toSafeIsoTimestamp,
   transformRosterToolCall,
 } from "../roster-timeline-model.ts";
+
+const cleanProgress: RosterSwarmProgress = {
+  runId: "run-17",
+  revision: 8,
+  status: "active",
+  leadCount: 2,
+  helperCount: 3,
+  totalTasks: 8,
+  pendingTasks: 1,
+  activeTasks: 3,
+  blockedTasks: 0,
+  doneTasks: 4,
+  failedTasks: 0,
+  reservedCount: 2,
+  warningCount: 0,
+  errorCount: 0,
+  bottleneckReason: "none",
+};
 
 function makeMember(
   overrides: Partial<RosterSnapshotMember> = {},
@@ -1207,24 +1224,6 @@ describe("status tones, config formatting, timestamps, and auto-fetch guard", ()
   });
 
   it("handles v0.17.0 swarmProgress with/without alerts and preserves compatibility with legacy snapshots", () => {
-    const cleanProgress: RosterSwarmProgress = {
-      runId: "run-17",
-      revision: 8,
-      status: "active",
-      leadCount: 2,
-      helperCount: 3,
-      totalTasks: 8,
-      pendingTasks: 1,
-      activeTasks: 3,
-      blockedTasks: 0,
-      doneTasks: 4,
-      failedTasks: 0,
-      reservedCount: 2,
-      warningCount: 0,
-      errorCount: 0,
-      bottleneckReason: "none",
-    };
-
     const cleanItem: ToolCallTimelineItem = {
       type: "tool_call",
       callId: "call-v017-swarm-clean",
@@ -1407,25 +1406,83 @@ describe("status tones, config formatting, timestamps, and auto-fetch guard", ()
     });
     assert.equal(retry0.action, "schedule");
     assert.equal(retryExhausted.action, "exhausted");
-
-    // Verify roster-timeline.tsx wires deriveSwarmRosterProgressPill, expiry hiding, bounded retry, and zero setInterval
-    const currentDir = path.dirname(fileURLToPath(import.meta.url));
-    const rosterTimelineSrc = fs.readFileSync(
-      path.resolve(currentDir, "..", "roster-timeline.tsx"),
-      "utf8",
-    );
-    assert.match(rosterTimelineSrc, /deriveSwarmRosterProgressPill/);
-    assert.match(rosterTimelineSrc, /resolveLiveFallbackSwarmExpiresAtMs/);
-    assert.match(rosterTimelineSrc, /effectiveSwarmProgress/);
-    assert.match(rosterTimelineSrc, /planSwarmExpiryRefreshRetry/);
-    assert.match(rosterTimelineSrc, /rosterTimeline\.swarmProgressBadge/);
-    assert.match(rosterTimelineSrc, /rosterTimeline\.swarmProgressWithAlertsBadge/);
-    assert.match(rosterTimelineSrc, /rosterTimeline\.swarmProgressDrainingSuffix/);
-    // Wave 9C (P2-4): live-fallback snapshot publication advances render clock in the exact same state update batch
-    assert.match(
-      rosterTimelineSrc,
-      /const commitNowMs = Date\.now\(\);[\s\S]*?setClockNowMs\(\(prev\) => Math\.max\(prev, commitNowMs\)\);[\s\S]*?setFetched\(/,
-    );
-    assert.equal(rosterTimelineSrc.includes("setInterval"), false);
   });
+});
+
+function mountRoster(snapshot: RosterSnapshot | null) {
+  const { renderer, clock, samples } = sampleWorkspace();
+  const renders: string[] = [];
+  const translate = (key: string) => {
+    renders.push(key);
+    return key;
+  };
+  Object.assign(renderer.sdk, { useTranslation: () => ({ t: translate, locale: "en" }) });
+  const { TeamRosterTimelineCard } = renderer.load<typeof import("../roster-timeline.tsx")>("roster-timeline.tsx");
+  const data = { callId: "roster", status: "completed", embeddedSnapshot: snapshot, embeddedText: null, errorText: null };
+  const view = renderer.mount<object>(TeamRosterTimelineCard as (props: object) => unknown, {
+    ...samples.TeamWorkspacePanel[1], timestamp: 1000, agentId: "root", item: { data },
+  });
+  return {
+    renderer, clock, view, renders,
+    expand() {
+      press(collectNodesByPredicate(view.tree, node => !!node.props.onPress)[0]!);
+    },
+  };
+}
+
+it("renders alert and draining progress alongside an unknown capacity warning", () => {
+  const { view, expand } = mountRoster(makeSnapshot({
+    swarmProgress: { ...cleanProgress, warningCount: 1, status: "draining" },
+    agentListError: "Roster unavailable",
+  }));
+  expand();
+  const text = textContent(view.tree);
+  assert.match(text, /swarmProgressWithAlertsBadge/);
+  assert.match(text, /swarmProgressDrainingSuffix/);
+  assert.match(text, /slotSummaryUnknownBadge/);
+  assert.match(text, /Roster unavailable/);
+});
+
+it("expires live progress and bounds retries separately for each returned deadline", async () => {
+  const { view, expand, renderer, clock } = mountRoster(null);
+  let calls = 0;
+  let expires = clock.globals.Date.now() + 1000;
+  renderer.state.rpcHandler = async () => {
+    calls++;
+    return { source: "live-fallback", snapshot: makeSnapshot({
+      swarmProgress: cleanProgress, swarmExpiresAt: new Date(expires).toISOString(),
+    }) };
+  };
+  await settle(expand);
+  assert.match(textContent(view.tree), /swarmProgressBadge/);
+  clock.advance(1000);
+  await settle();
+  assert.doesNotMatch(textContent(view.tree), /swarmProgressBadge/);
+  assert.equal(calls, 2);
+  expires += 500;
+  clock.advance(2000);
+  await settle();
+  assert.equal(calls, 4);
+  for (const delay of [2000, 5000, 10000]) {
+    assert.deepEqual(clock.delays, [delay]);
+    clock.advance(delay);
+    await settle();
+  }
+  assert.equal(calls, 7);
+  assert.equal(clock.size, 0);
+});
+
+it("never paints progress when the first live response arrives past expiry", async () => {
+  const { expand, renderer, clock, renders } = mountRoster(null);
+  let respond!: (value: unknown) => void;
+  const pending = new Promise(resolve => { respond = resolve; });
+  const swarmExpiresAt = new Date(clock.globals.Date.now() + 500).toISOString();
+  renderer.state.rpcHandler = () => pending;
+  expand();
+  clock.advance(1000);
+  await settle(() => respond({
+    source: "live-fallback", snapshot: makeSnapshot({ swarmExpiresAt, swarmProgress: cleanProgress }),
+  }));
+  assert.ok(!renders.includes("rosterTimeline.swarmProgressBadge"));
+  assert.deepEqual(clock.delays, [2000]);
 });

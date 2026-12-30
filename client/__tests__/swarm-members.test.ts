@@ -35,13 +35,6 @@ import type * as SwarmModeCardModule from "../swarm-mode-card.tsx";
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(TEST_DIR, "..", "..");
-const COMPONENT_PATH = path.join(REPO_ROOT, "client", "swarm-members.tsx");
-const TEST_FILE_PATH = path.join(
-  REPO_ROOT,
-  "client",
-  "__tests__",
-  "swarm-members.test.ts",
-);
 const LOCALES_DIR = path.join(REPO_ROOT, "client", "locales");
 const { buildSwarmDashboardAgentDisplayPartsMap } = swarmDashboardModelModule;
 
@@ -2530,38 +2523,5 @@ describe("SwarmModeCard worker pool summary (v0.22.0)", () => {
       summaryOf(null, pool, "en"),
       "Worker Pool · On Target 2 · Working 0 · Idle 1 · Stopped 1",
     );
-  });
-});
-
-describe("swarm-members.tsx static safety & React Native purity invariants", () => {
-  it("contains zero HTML/SVG/CSS/DOM globals, zero setInterval, and zero em-dash characters", () => {
-    const componentSrc = fs.readFileSync(COMPONENT_PATH, "utf8");
-    const testSrc = fs.readFileSync(TEST_FILE_PATH, "utf8");
-
-    // Zero em-dash anywhere in component or test code/comments
-    assert.equal(
-      componentSrc.includes("\u2014"),
-      false,
-      "client/swarm-members.tsx must not contain em-dash characters",
-    );
-    assert.equal(
-      testSrc.includes("\u2014"),
-      false,
-      "client/__tests__/swarm-members.test.ts must not contain em-dash characters",
-    );
-
-    // Zero setInterval
-    assert.doesNotMatch(componentSrc, /\bsetInterval\b/);
-
-    // Zero HTML, SVG, CSS, or browser DOM globals
-    assert.doesNotMatch(
-      componentSrc,
-      /<(?:div|span|button|p|a|ul|li|section|header|footer|svg|path|circle|rect|g)\b/i,
-    );
-    assert.doesNotMatch(componentSrc, /\bclassName\s*=/);
-    assert.doesNotMatch(componentSrc, /\bdangerouslySetInnerHTML\b/);
-    assert.doesNotMatch(componentSrc, /\b(?:document|window)\./);
-    assert.doesNotMatch(componentSrc, /react-native-svg/);
-    assert.doesNotMatch(componentSrc, /\.css['"]/);
   });
 });

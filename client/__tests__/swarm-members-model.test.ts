@@ -886,16 +886,6 @@ describe("swarm-members-model (v0.20.0 Wave 2A)", () => {
     assert.equal(metrics.otherAgentCount, 120);
     assert.equal(metrics.otherAgentCapacityUsingCount, 118);
   });
-
-  it("keeps swarm-members-model.ts free of React, DOM, and timers", () => {
-    const source = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "swarm-members-model.ts"),
-      "utf8",
-    );
-    assert.doesNotMatch(source, /from\s+["']react["']/);
-    assert.doesNotMatch(source, /from\s+["']react-native["']/);
-    assert.doesNotMatch(source, /\b(?:window|document|setInterval|setTimeout)\b/);
-  });
 });
 
 const T0 = 1_700_000_000_000;

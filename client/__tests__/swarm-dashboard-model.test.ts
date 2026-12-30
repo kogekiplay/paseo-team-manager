@@ -1,8 +1,5 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import path from "node:path";
 import { describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
 import {
   swarmBriefDecisionInputSchema,
   swarmPoolDecideInputSchema,
@@ -69,9 +66,6 @@ import {
   SWARM_DASHBOARD_STATE_VERSION,
   SWARM_DASHBOARD_TABS,
 } from "../swarm-dashboard-model.ts";
-
-const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(TEST_DIR, "..", "..");
 
 describe("swarm-dashboard-model & layout jump helpers (v0.18.0 Fix Wave 5B regressions)", () => {
   it("R2-P2-5: createSwarmBriefOperationId outputs a strictly constant fixed length across versions (9 vs 10 vs 99999), runId lengths, timestamps, and counters", () => {
@@ -229,23 +223,6 @@ describe("swarm-dashboard-model & layout jump helpers (v0.18.0 Fix Wave 5B regre
     assert.equal(next.activeTab, "overview");
     assert.equal(next.sideRailTab, "collaboration");
     assert.equal(next.taskFilter, "all");
-
-    // Verify swarm-dashboard.tsx wires applyContractJumpToTabState in handleJumpToContract
-    // and routes param retargeting through handleJumpToContract so both paths share tab switch + pending scroll.
-    const dashboardSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "swarm-dashboard.tsx"),
-      "utf8",
-    );
-    assert.match(
-      dashboardSrc,
-      /const handleJumpToContract = useCallback\([\s\S]*?applyContractJumpToTabState\(/,
-      "handleJumpToContract must use applyContractJumpToTabState",
-    );
-    assert.match(
-      dashboardSrc,
-      /if \(resolved\.focusContract\)\s*\{\s*handleJumpToContract\(/,
-      "retarget effect must delegate focusContract to handleJumpToContract",
-    );
   });
 
   it("R2-P1-4: classifySwarmUpdateEvent handles Wave 5A reason='sync' against local consumedSeq and runId=null", () => {
@@ -407,21 +384,6 @@ describe("swarm-dashboard-model & layout jump helpers (v0.18.0 Fix Wave 5B regre
     assert.equal(reconciler.hasPending(), false);
     assert.equal(scheduled.size, 0);
     assert.equal(reconciler.onOuterLayout(800), null);
-
-    // Verify source wiring in SwarmPanelSection (measureLayout first) and TeamPanel (reconciler + onScrollBeginDrag)
-    const panelSectionSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "swarm-panel-section.tsx"),
-      "utf8",
-    );
-    const teamPanelSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "team-panel.tsx"),
-      "utf8",
-    );
-    assert.match(panelSectionSrc, /rowNode\.measureLayout\(/);
-    assert.match(panelSectionSrc, /onScrollToAbsoluteOffset/);
-    assert.match(teamPanelSrc, /createSwarmScrollReconciler\(/);
-    assert.match(teamPanelSrc, /onScrollBeginDrag/);
-    assert.match(teamPanelSrc, /scrollContentContainerRef/);
   });
 
   it("v0.19.0 Wave 2C: formats peer_wake events, blocker + toTaskId messages, and classifies same-revision peer_wake updates", () => {
@@ -630,33 +592,6 @@ describe("swarm-dashboard-model & layout jump helpers (v0.18.0 Fix Wave 5B regre
     assert.equal(blockerRoute.isBroadcast, false);
     assert.equal(blockerRoute.directedTaskId, "task-fe-2");
     assert.equal(blockerRoute.sourceTaskId, "task-be-1");
-
-    // 4. Compliance across event drawer, collaboration view, and dashboard
-    const drawerSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "swarm-event-drawer.tsx"),
-      "utf8",
-    );
-    const collabSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "swarm-collaboration.tsx"),
-      "utf8",
-    );
-    const dashSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "swarm-dashboard.tsx"),
-      "utf8",
-    );
-    assert.match(drawerSrc, /"peer_wake"/);
-    assert.match(drawerSrc, /buildPeerWakeDisplayModel/);
-    assert.match(collabSrc, /SWARM_COLLAB_MESSAGE_KIND_LABEL_KEYS/);
-    assert.match(collabSrc, /formatSwarmCollaborationMessageRoute/);
-    const htmlSvgRe = /<(?:div|span|button|input|svg|path|section|header|footer|ul|li|p|h[1-6])\b/i;
-    for (const [file, src] of [
-      ["client/swarm-event-drawer.tsx", drawerSrc],
-      ["client/swarm-collaboration.tsx", collabSrc],
-      ["client/swarm-dashboard.tsx", dashSrc],
-    ] as const) {
-      assert.equal(src.includes("setInterval"), false, `${file} must not use setInterval`);
-      assert.equal(htmlSvgRe.test(src), false, `${file} must use RN primitives only`);
-    }
   });
 
   it("R1-3-P2-2: distinguishes same-role peer_wake and message instances via agentLabelById/agentId and formats unified single-arrow routes", () => {

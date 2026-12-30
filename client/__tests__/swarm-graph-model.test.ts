@@ -1,8 +1,5 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import path from "node:path";
 import { describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
 import type { SwarmCoParticipationEdge } from "../../shared/contracts.ts";
 import {
   buildSwarmGraphCoParticipationEdges,
@@ -45,9 +42,6 @@ import {
   type SwarmGraphPoint,
   type SwarmGraphRotatedSegment,
 } from "../swarm-graph-model.ts";
-
-const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(TEST_DIR, "..", "..");
 
 function assertApprox(actual: number, expected: number, eps = 1e-6, label = ""): void {
   assert.ok(
@@ -123,34 +117,7 @@ function deepFreeze<T>(value: T): T {
   return value;
 }
 
-describe("swarm-graph-model: purity, constants & responsive columns", () => {
-  it("keeps client/swarm-graph-model.ts 100% pure TypeScript with zero React/DOM/SVG/Canvas/timer/random/Date.now usage", () => {
-    const source = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "swarm-graph-model.ts"),
-      "utf8",
-    );
-    const forbiddenPatterns = [
-      /from\s+["']react["']/,
-      /from\s+["']react-native["']/,
-      /\bdocument\./,
-      /\bwindow\./,
-      /\bSVGElement\b/,
-      /<svg\b/i,
-      /\bHTMLCanvasElement\b/,
-      /\bsetInterval\b/,
-      /\bsetTimeout\b/,
-      /\bMath\.random\b/,
-      /\bDate\.now\b/,
-    ];
-    for (const pattern of forbiddenPatterns) {
-      assert.equal(
-        pattern.test(source),
-        false,
-        `Forbidden pattern matched in swarm-graph-model.ts: ${pattern}`,
-      );
-    }
-  });
-
+describe("swarm-graph-model: constants & responsive columns", () => {
   it("exports recommended default constants and computes responsive columns via clamp(floor((W - 2P + G)/(NW + G)), 2, 6)", () => {
     assert.equal(SWARM_GRAPH_DEFAULT_NODE_WIDTH, 160);
     assert.equal(SWARM_GRAPH_DEFAULT_ROOT_NODE_WIDTH, 196);

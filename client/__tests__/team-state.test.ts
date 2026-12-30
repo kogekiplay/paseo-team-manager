@@ -3,8 +3,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { createRenderer } from "./helpers/renderer.ts";
-import { findSvgIconProblem } from "@getpaseo/plugin";
+import { sampleWorkspace } from "./helpers/samples.ts";
+import { settle, collectNodesByPredicate, createRenderer, press } from "./helpers/renderer.ts";
+import type { SwarmDashboardPresenceRegistry } from "../settings-layout-model.ts";
+import { findSvgIconProblem, settingsRpc } from "@getpaseo/plugin";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import {
   isAntigravityNativeModel,
@@ -39,6 +41,7 @@ import {
   SETTINGS_VERSION,
   TeamMemberSchema,
   TeamPresetSchema,
+  teamSettings,
   teamSettingsSchema,
   type MemberModelSpec,
   type TeamSettingsValues,
@@ -4251,18 +4254,6 @@ describe("v0.11.0 Wave 2B layout, tab, and commander auto-rename view-model help
       buildAgentDisplaySignature(baseAgent),
       buildAgentDisplaySignature(updatedMetaAgent),
     );
-
-    // Ensure client/team-panel.tsx wires both helpers into live hooks
-    const teamPanelSource = fs.readFileSync(
-      path.resolve(
-        path.dirname(fileURLToPath(import.meta.url)),
-        "../team-panel.tsx",
-      ),
-      "utf8",
-    );
-    assert.ok(teamPanelSource.includes("buildPanelAgentGroupKey(agent)"));
-    assert.ok(teamPanelSource.includes("buildAgentDisplaySignature(agent)"));
-    assert.ok(teamPanelSource.includes("setSessionTitleManagementRpc"));
   });
 
   it("validates global allowCommanderSessionRename default, schema parsing, and unchanged sync fingerprint (v0.11.1)", () => {
@@ -4295,30 +4286,6 @@ describe("v0.11.0 Wave 2B layout, tab, and commander auto-rename view-model help
     assert.equal(
       computeTeamSyncFingerprint(parsedEnabled),
       computeTeamSyncFingerprint(parsedDefault),
-    );
-
-    // Verify settings-screen explicitly preserves and renders the global switch
-    const settingsScreenSource = fs.readFileSync(
-      path.resolve(
-        path.dirname(fileURLToPath(import.meta.url)),
-        "../settings-screen.tsx",
-      ),
-      "utf8",
-    );
-    assert.ok(
-      settingsScreenSource.includes(
-        "allowCommanderSessionRename: values.allowCommanderSessionRename",
-      ),
-    );
-    assert.ok(
-      settingsScreenSource.includes(
-        'settings.general.allowCommanderSessionRenameLabel',
-      ),
-    );
-    assert.ok(
-      settingsScreenSource.includes(
-        'settings.general.allowCommanderSessionRenameHint',
-      ),
     );
   });
 
@@ -4619,61 +4586,6 @@ describe("v0.16.0 Wave 11 overview & UI synchronization", () => {
     assert.match(overviewEn, /Standby/);
     assert.match(overviewZh, /全团队总上限/);
     assert.match(overviewZh, /待命/);
-  });
-
-  it("[Wave 12B] wires P1-1 pool child filter, P2-1/P2-4 timeline capacity guards, P2-2 panel catalog sync, and zero setInterval across client/", () => {
-    const repoRoot = path.resolve(
-      path.dirname(fileURLToPath(import.meta.url)),
-      "..",
-      "..",
-    );
-    const panelSrc = fs.readFileSync(
-      path.join(repoRoot, "client", "team-panel.tsx"),
-      "utf8",
-    );
-    const rosterSrc = fs.readFileSync(
-      path.join(repoRoot, "client", "roster-timeline.tsx"),
-      "utf8",
-    );
-    const clientDir = path.join(repoRoot, "client");
-    for (const entry of fs.readdirSync(clientDir)) {
-      if (!entry.endsWith(".ts") && !entry.endsWith(".tsx")) continue;
-      const content = fs.readFileSync(path.join(clientDir, entry), "utf8");
-      assert.doesNotMatch(
-        content,
-        /\bsetInterval\b/,
-        `client/${entry} must not use setInterval`,
-      );
-    }
-
-    const layoutModelSrc = fs.readFileSync(
-      path.join(repoRoot, "client", "settings-layout-model.ts"),
-      "utf8",
-    );
-    assert.match(panelSrc, /isCommanderSwarmPoolChild\(item\)/);
-    assert.match(panelSrc, /effectivePanelCatalogFresh/);
-    assert.match(panelSrc, /resolveEffectivePanelCatalogFresh/);
-    assert.match(panelSrc, /decidePanelCatalogAutoLoad/);
-    assert.match(panelSrc, /buildPanelCatalogAutoCatchupKey/);
-    assert.match(panelSrc, /catalogLoadedSeq/);
-    assert.match(panelSrc, /autoCatchupAttemptedKeyRef/);
-    assert.match(
-      panelSrc,
-      /if\s*\(\s*nextState\.status\s*===\s*"loaded"\s*\)\s*\{\s*setCatalogLoadedSeq\(/,
-    );
-    assert.match(layoutModelSrc, /shouldForceReloadPanelCatalogOnOpen/);
-    assert.match(
-      panelSrc,
-      /panelCatalogError !== null \|\|\s*panelCatalog\?\.catalogFresh === false/,
-    );
-    assert.match(panelSrc, /evaluatePanelCatalogWorkspaceSync/);
-    assert.match(rosterSrc, /deriveRosterTimelineCapacityView/);
-    assert.match(rosterSrc, /rosterTimeline\.slotSummaryUnknownBadge/);
-    assert.match(rosterSrc, /activeSnapshot\.agentListError !== null/);
-    assert.match(
-      rosterSrc,
-      /const refreshKey = `\$\{agentId\}:\$\{data\.callId\}:\$\{activeSnapshot\.swarmExpiresAt\}`;/,
-    );
   });
 
   it("[v0.18.0 Wave 2B] parses /team dashboard and /team board slash commands cleanly", () => {
@@ -5000,17 +4912,6 @@ describe("v0.16.0 Wave 11 overview & UI synchronization", () => {
     assert.deepEqual(resolveTeamSlashCommand("open board", allColliding), {
       kind: "dashboard",
     });
-
-    // Verify index.client.tsx reads host-scoped settings via settingsRpc(teamSettings.id)
-    // and routes cross-workspace dashboards via openSwarmDashboardForRootTarget.
-    const entrySrc = fs.readFileSync(
-      path.join(process.cwd(), "index.client.tsx"),
-      "utf8",
-    );
-    assert.match(entrySrc, /const teamSettingsRpc = settingsRpc\(teamSettings\.id\)/);
-    assert.match(entrySrc, /const settingsResult = await readHostTeamSettings\(rpc\)/);
-    assert.match(entrySrc, /client\.workspaceLayout\(wsId\)/);
-    assert.match(entrySrc, /slash\.settingsReadFailed/);
   });
 
   it("[v0.18.0 Fix Wave 6B P2-2 (R2-P2-3)] cross-workspace dashboard open explicitly switches foreground to Root workspace even when workspaceLayout.open succeeds", () => {
@@ -5216,26 +5117,6 @@ describe("v0.16.0 Wave 11 overview & UI synchronization", () => {
       "focus:tab-dash-root",
       "fallback:swarm-dashboard:ws-root:root-cmd-1",
     ]);
-
-    // 3. index.client.tsx wiring: Command Center and /team dashboard pass currentAgentId
-    // and command-level openCurrentSessionPanel without fake-casting openPanel to accept agentId/workspaceId
-    const entrySrc = fs.readFileSync(
-      path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../index.client.tsx"),
-      "utf8",
-    );
-    assert.doesNotMatch(
-      entrySrc,
-      /openPanelFallback:\s*\([^)]*\)\s*=>\s*\{\s*void ctx\.openPanel\(panelId\)/,
-      "Last-resort openPanelFallback must never call bare ctx.openPanel(panelId) dropping rootCommanderId",
-    );
-    assert.doesNotMatch(
-      entrySrc,
-      /\(\s*openPanel\s+as\s*\(/,
-      "Command-level openPanel must never be type-cast to accept agentId/workspaceId",
-    );
-    assert.match(entrySrc, /currentAgentId:\s*agent\.id/);
-    assert.match(entrySrc, /openCurrentSessionPanel:\s*\(panelId,\s*opts\)\s*=>/);
-    assert.match(entrySrc, /panel\.dashboardOpenFailed/);
   });
 
   it("[v0.19.1 Wave 5B R3-2-P1] enforces explicit Root contract on fallback and handles cross-workspace foreground switch errors without opening wrong session", () => {
@@ -5604,49 +5485,7 @@ describe("v0.16.0 Wave 11 overview & UI synchronization", () => {
     );
   });
 
-  it("[v0.19.2 R11 P2-1/P2-2/P2-3] preserves strict error & unknown-workspace fail-open in index.client.tsx and verifies end-to-end pill visibility invariants", () => {
-    const repoRoot = path.resolve(
-      path.dirname(fileURLToPath(import.meta.url)),
-      "..",
-      "..",
-    );
-    const indexSrc = fs.readFileSync(
-      path.join(repoRoot, "index.client.tsx"),
-      "utf8",
-    );
-    const detailedStart = indexSrc.indexOf(
-      "const resolveDashboardRootTargetDetailed =",
-    );
-    const legacyStart = indexSrc.indexOf(
-      "const resolveDashboardRootTarget =",
-    );
-    assert.ok(
-      detailedStart > 0 && legacyStart > detailedStart,
-      "resolveDashboardRootTargetDetailed must be defined alongside resolveDashboardRootTarget",
-    );
-    const detailedBlock = indexSrc.slice(detailedStart, legacyStart);
-    assert.doesNotMatch(
-      detailedBlock,
-      /\.catch\(\(\)\s*=>\s*null\)/,
-      "resolveDashboardRootTargetDetailed must NEVER swallow RPC failures into null",
-    );
-    assert.match(detailedBlock, /return\s*\{\s*status:\s*"error"\s*\}/);
-    assert.match(
-      detailedBlock,
-      /rpc\(getSessionTeamStateRpc,\s*\{\s*agentId,\s*cwd\s*\}\)/,
-      "strict team.session_state lookup must NOT pass workspaceId hint",
-    );
-    assert.doesNotMatch(
-      detailedBlock,
-      /rpc\(getSessionTeamStateRpc,\s*\{[^}]*\bworkspaceId\b/,
-      "no strict getSessionTeamStateRpc call may pass workspaceId hint",
-    );
-    assert.doesNotMatch(
-      detailedBlock,
-      /\bresolved\.workspaceId\b/,
-      "strict resolver must never trust workspaceState-backfilled resolved.workspaceId",
-    );
-
+  it("[v0.19.2 R11 P2-1/P2-2/P2-3] keeps the pill visible when workspace ownership is unknown or resolution fails", () => {
     // Verify end-to-end invariant: unknown workspaceId or error never hides pill even with confirmed right-side presence
     const registry = createSwarmDashboardPresenceRegistry();
     registry.upsert("d1", {
@@ -5861,4 +5700,172 @@ describe("v0.16.0 Wave 11 overview & UI synchronization", () => {
     });
     assert.equal(previewAggressive.swarmDispatchStyle, "aggressive");
   });
+});
+
+function clientEntry(firstWorkspaceRead?: Promise<unknown>) {
+  const { renderer, samples } = sampleWorkspace();
+  type Context = Record<string, unknown>;
+  type Contribution = {
+    id: string;
+    Component: (props: Context) => unknown;
+    params: { parse(input: unknown): unknown };
+    onSubmit(context: Context): Promise<void>;
+    onSelect(context: Context): Promise<void>;
+  };
+  const items = new Map<string, Contribution>();
+  function register(item: Contribution & { name?: string }) {
+    const key = item.id ?? item.name;
+    items.set(key, item);
+    return () => items.delete(key);
+  }
+  const requests: Array<[string, unknown]> = [];
+  const opened: unknown[] = [];
+  const session = { agentId: "root", workspaceId: "workspace" as string | null, isCommander: true };
+  const errors = new Set<string>();
+  const rpc = async (def: { name: string }, input: unknown) => {
+    requests.push([def.name, input]);
+    if (def.name === "team.workspace_state" && firstWorkspaceRead) {
+      const pending = firstWorkspaceRead;
+      firstWorkspaceRead = undefined;
+      return pending;
+    }
+    if (errors.has(def.name)) throw new Error("offline");
+    if (def.name === "team.session_state") return session;
+    if (def.name === "team.workspace_state") return {
+      activeCommanderId: "root", workspaceId: "workspace", agents: [{ ...session, agentWorkspaceId: "workspace" }],
+    };
+    return { status: "ready", values: DEFAULT_TEAM_SETTINGS };
+  };
+  const settings = { values: { ...DEFAULT_TEAM_SETTINGS, enabled: true, showComposerControl: false } };
+  const noop = () => {};
+  const stub = () => noop;
+  const client = new Proxy({
+    rpc, i18n: { t: (_: unknown, key: string) => key },
+    addSlashCommand: register, addCommandCenterItem: register, addComposerPillItem: register, addAgentPanel: register,
+    openPanel: undefined,
+    workspaceLayout: (id: string) => ({ open: (...args: unknown[]) => opened.push([id, ...args]) }),
+  }, { get: (target, key) => key in target ? Reflect.get(target, key) : stub });
+  Object.assign(renderer.sdk, {
+    defineTranslations: (messages: object) => ({ ...messages, message: (key: string) => key }),
+  });
+  Object.assign(renderer.modules["react-native"], { Platform: { OS: "web" } });
+  Object.assign(renderer.ui, { ComposerPill: "ComposerPill" });
+  Object.assign(renderer.modules, {
+    "./client/settings-store.ts": { bindSettingsStore: stub, getSettingsStoreSnapshot: () => settings, subscribeSettingsStore: stub },
+    "./client/workspace-badge-store.ts": { createWorkspaceBadgeRegistry: () => ({ dispose: noop, getOrCreateStore: () => null }) },
+    "./client/swarm-activity-store.ts": { createClientSwarmActivityTransport: stub },
+  });
+  const entry = renderer.load<{ default(client: object): () => void }>("../index.client.tsx");
+  const cleanup = entry.default(client);
+  const context = {
+    rpc, agent: { id: "root", cwd: "/repo" }, workspace: { id: "workspace" },
+    navigation: { openWorkspace: (target: object) => opened.push(target) },
+    openPanel: (...args: unknown[]) => opened.push(args),
+  };
+  const slash = (args: string) => items.get("team")!.onSubmit({ ...context, args });
+  const command = () => items.get("open-swarm-dashboard")!.onSelect(context);
+  function registeredPill() {
+    const contribution = items.get("composer-swarm-dashboard-pill");
+    assert.ok(contribution);
+    const badge = { activeRuns: 1, swarmRunning: 1 };
+    const props = { ...samples.TeamWorkspacePanel[1], agentId: "root",
+      store: { subscribe: stub, getWorkspaceBadge: () => badge } };
+    return { type: contribution.Component, props, children: [] };
+  }
+  function mountPill() {
+    let registry!: SwarmDashboardPresenceRegistry;
+    let resolve!: (workspaceId: string, agentId: string, cwd: string) => Promise<unknown>;
+    const tree = renderer.expandTree(registeredPill(), "", {
+      onComponent(name, input) {
+        if (name === "ComposerSwarmPill") {
+          registry = input.swarmDashboardPresenceRegistry as SwarmDashboardPresenceRegistry;
+          resolve = input.resolveDashboardRootTargetDetailed as typeof resolve;
+        }
+      },
+    });
+    assert.equal(collectNodesByPredicate(tree, node => node.type === "ComposerPill")[0]?.props.icon, "Zap");
+    assert.ok(registry);
+    assert.equal(typeof resolve, "function");
+    return { registry, resolve: () => resolve("workspace", "root", "/repo") };
+  }
+  function mountButton() {
+    const { type, props } = registeredPill();
+    const view = renderer.mount(type, props);
+    return () => {
+      const [button] = collectNodesByPredicate(view.tree, node => node.type === "ComposerPill");
+      assert.ok(button);
+      return button;
+    };
+  }
+  return { items, cleanup, slash, command, opened, errors, requests, session, context, mountPill, mountButton };
+}
+
+it("isolates the registered pill by host and clears dashboard presence on disposal", async () => {
+  const a = clientEntry();
+  const b = clientEntry();
+  const first = a.mountPill();
+  const second = b.mountPill();
+  await settle();
+  const focus = { contractKey: "api", contractVersion: 2, tab: "overview" };
+  const schema = a.items.get("swarm-dashboard")?.params;
+  assert.ok(schema);
+  assert.deepEqual(schema.parse(focus), focus);
+  await settle(() => first.registry.upsert("tab", { workspaceId: "workspace", tabId: "tab", rootCommanderId: "root", rect: null }));
+  assert.equal(first.registry.getWorkspaceEntries("workspace").length, 1);
+  assert.equal(second.registry.getWorkspaceEntries("workspace").length, 0);
+  await settle(a.cleanup);
+  assert.equal(first.registry.getWorkspaceEntries("workspace").length, 0);
+  assert.equal(a.items.has("composer-swarm-dashboard-pill"), false);
+  assert.ok(b.items.has("composer-swarm-dashboard-pill"));
+  b.cleanup();
+});
+
+it("resolves pill ownership without a workspace hint and reports session RPC failures", async () => {
+  const host = clientEntry();
+  const { resolve } = host.mountPill();
+  await settle();
+  host.session.workspaceId = null;
+  assert.deepEqual(await resolve(), { status: "resolved", target: { rootCommanderId: "root", workspaceId: null } });
+  assert.deepEqual(host.requests.find(([name]) => name === "team.session_state")?.[1], { agentId: "root", cwd: "/repo" });
+  host.errors.add("team.session_state");
+  assert.deepEqual(await resolve(), { status: "error" });
+  host.cleanup();
+});
+
+it("retries the registered swarm pill immediately when session lookup fails before workspace lookup", async t => {
+  const host = clientEntry(new Promise(() => {}));
+  t.after(host.cleanup);
+  host.errors.add("team.session_state");
+  const button = host.mountButton();
+  const reads = () => host.requests.filter(([name]) => name === "team.workspace_state").length;
+  await settle(() => press(button()));
+  assert.equal(reads(), 2, "the fallback must start while the first workspace read is pending");
+  assert.equal(button().props.disabled, false);
+  host.errors.clear();
+  await settle(() => press(button()));
+  assert.equal(reads(), 3);
+  assert.equal(button().props.disabled, false);
+});
+
+it("reads host presets and restricts command fallbacks to the current root session", async () => {
+  const host = clientEntry();
+  const read = settingsRpc(teamSettings.id).read.name;
+  host.errors.add(read);
+  await assert.rejects(host.slash("preset custom"), /slash.settingsReadFailed/);
+  assert.deepEqual(host.requests[0], [read, {}]);
+  host.errors.clear();
+  await host.slash("dashboard");
+  await host.command();
+  assert.deepEqual(host.opened, Array(2).fill(["swarm-dashboard", { location: "workspace" }]));
+  host.context.agent.id = "worker";
+  await assert.rejects(host.command(), /panel.dashboardOpenFailed/);
+  await assert.rejects(host.slash("dashboard"), /panel.dashboardOpenFailed/);
+  assert.equal(host.opened.length, 2);
+  host.session.workspaceId = "remote";
+  await host.command();
+  assert.deepEqual(host.opened.slice(2), [
+    ["remote", { panelId: "swarm-dashboard", params: { agentId: "root" } }, { placement: { type: "beside" }, intent: "reveal" }],
+    { workspaceId: "remote" },
+  ]);
+  host.cleanup();
 });

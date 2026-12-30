@@ -1,11 +1,9 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
-
-import path from "node:path";
+import { sampleWorkspace } from "./helpers/samples.ts";
 import { afterEach, describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
 import {
   settle as flushDashMicrotasks, createRenderer, createTestTheme, createVNode as createDashVNode, findNodeByTestId, collectNodesByPredicate,
+  act, press, textContent,
   type VNode as DashVNode, type VChild as DashVChild,
 } from "./helpers/renderer.ts";
 import {
@@ -37,6 +35,7 @@ import {
 import type { SwarmEvent } from "../../shared/swarm-events.ts";
 import { createSwarmDashboardPresenceRegistry } from "../settings-layout-model.ts";
 import {
+  buildSwarmActivityScopeKey,
   filterSwarmEvents,
   SwarmActivityController,
   type SwarmActivityTransport,
@@ -52,12 +51,6 @@ import {
   isSwarmBriefPendingConfirmation,
   matchesFocusedContract,
 } from "../swarm-dashboard-model.ts";
-
-const REPO_ROOT = path.resolve(
-  path.dirname(fileURLToPath(import.meta.url)),
-  "..",
-  "..",
-);
 
 function makeTask(
   overrides: Partial<WorkspaceSwarmTaskSummary> & { taskId: string },
@@ -1156,236 +1149,6 @@ describe("SwarmActivityController (v0.18.0 Wave 2B + Fix Wave 4B)", () => {
 
     ctrl.dispose();
   });
-
-  it("P1-1: removes global mutable client singletons from stores and binds per-contribution instances in index.client.tsx", () => {
-    const activityStoreSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "swarm-activity-store.ts"),
-      "utf8",
-    );
-    const badgeStoreSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "workspace-badge-store.ts"),
-      "utf8",
-    );
-    const entrySrc = fs.readFileSync(
-      path.join(REPO_ROOT, "index.client.tsx"),
-      "utf8",
-    );
-
-    assert.doesNotMatch(activityStoreSrc, /bindSwarmActivityClient/);
-    assert.doesNotMatch(activityStoreSrc, /boundActivityClient/);
-    assert.doesNotMatch(badgeStoreSrc, /bindWorkspaceBadgeClient/);
-    assert.doesNotMatch(badgeStoreSrc, /disposeAllWorkspaceBadgeStores/);
-    assert.match(entrySrc, /createWorkspaceBadgeRegistry/);
-    assert.match(entrySrc, /createSwarmDashboardPanel/);
-    assert.match(entrySrc, /createWorkspaceTeamBadgeItem/);
-  });
-
-  it("v0.20.0 Wave 3B: wires four-tab shell, v1 capability negotiation, empty-run/revoked guards, cross-tab linkages, and strict UI hygiene", () => {
-    const dashboardSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "swarm-dashboard.tsx"),
-      "utf8",
-    );
-    const dashboardModelSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "swarm-dashboard-model.ts"),
-      "utf8",
-    );
-
-    // 1. Four-tab params & legacy Zod union schema compatibility
-    assert.match(dashboardSrc, /SWARM_DASHBOARD_ACCEPTED_PARAM_TABS/);
-    assert.match(dashboardSrc, /DashboardTabStateLegacyV1Schema/);
-    assert.match(dashboardSrc, /normalizeSwarmDashboardTabState/);
-    assert.match(dashboardSrc, /resolveSwarmDashboardRetarget/);
-
-    // 2. Capability negotiation (dashboardVersion === 1 ? 1 : null) & host isolation
-    assert.match(
-      dashboardSrc,
-      /workspaceState\.dashboardVersion === 1 \? 1 : null/,
-    );
-    assert.match(dashboardSrc, /hostId:\s*host\.id/);
-    assert.match(dashboardSrc, /dashboardVersion:\s*effectiveDashboardVersion/);
-    assert.match(dashboardSrc, /isLegacyServer = effectiveDashboardVersion !== 1/);
-
-    // 3. Authoritative empty run & directoryRevoked & scopeKey reset
-    assert.match(dashboardSrc, /resolveSwarmDashboardRenderBranch\(/);
-    assert.match(dashboardSrc, /if \(renderBranch === "loading"\)/);
-    assert.match(dashboardSrc, /if \(renderBranch === "error"\)/);
-    assert.match(dashboardSrc, /snapshot\.directoryRevoked/);
-    assert.match(dashboardSrc, /snapshot\.scopeKey/);
-    assert.match(dashboardSrc, /setBoardFilter\(DEFAULT_BOARD_MESSAGE_FILTER\)/);
-
-    // 4. Strict official vs otherAgents metrics isolation + 4-tab view mounting
-    assert.match(dashboardSrc, /buildOfficialMembersModel/);
-    assert.match(dashboardSrc, /buildOtherAgentsModel/);
-    assert.match(dashboardSrc, /buildSwarmHeaderMetricsSummary/);
-    assert.match(dashboardSrc, /<SwarmOtherAgentsSummaryCard/);
-    assert.match(dashboardSrc, /<SwarmMessageBoard/);
-    assert.match(dashboardSrc, /<SwarmMembersView/);
-    assert.match(dashboardSrc, /<SwarmGraph/);
-
-    // 5. Cross-tab linkages
-    assert.match(dashboardSrc, /handleFilterBoardByMember/);
-    assert.match(dashboardSrc, /handleFilterBoardAnnouncements/);
-    assert.match(dashboardSrc, /handleFocusMemberInGraph/);
-    assert.match(dashboardSrc, /handleJumpToActivityEvent/);
-    assert.match(dashboardSrc, /handleOpenMembersTab/);
-    assert.match(dashboardSrc, /controller\?\.setFocusedMemberId/);
-
-    // 6. Strict hygiene: zero setInterval, zero HTML/SVG tags, zero em-dash, zero controller.dispose
-    for (const [name, src] of [
-      ["swarm-dashboard.tsx", dashboardSrc],
-      ["swarm-dashboard-model.ts", dashboardModelSrc],
-    ] as const) {
-      assert.doesNotMatch(
-        src,
-        /\bsetInterval\s*\(/,
-        `${name} must never use setInterval`,
-      );
-      assert.doesNotMatch(
-        src,
-        /<(?:div|span|button|input|svg|path|circle|rect|table|tr|td|ul|li|h[1-6]|p|a)\b/i,
-        `${name} must use RN primitives only (zero HTML/SVG)`,
-      );
-      assert.ok(
-        !src.includes("\u2014"),
-        `${name} must contain zero em-dash characters`,
-      );
-    }
-    assert.doesNotMatch(dashboardSrc, /controller\.dispose\(\)/);
-  });
-
-  it("v0.20.0 Wave 5B: enforces P1-4/P1-5/P1-6 and P2-2/P2-3/P2-4/P2-5 invariants in swarm-dashboard.tsx", () => {
-    const dashboardSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "swarm-dashboard.tsx"),
-      "utf8",
-    );
-
-    // P1-4: unified live-directory navigation guard for task owners, board participants, and open-agent handler
-    assert.match(dashboardSrc, /resolveSwarmAgentNavigation\(/);
-    assert.match(dashboardSrc, /canNavigateAgent=\{canNavigateAgent\}/);
-    assert.match(dashboardSrc, /task=\{resolvedOwnerTask\}/);
-
-    // P1-5: Overview task card -> Board task messages jump + external scroll contract
-    assert.match(dashboardSrc, /overview\.viewTaskMessages/);
-    assert.match(dashboardSrc, /handleViewTaskMessages/);
-    assert.match(dashboardSrc, /boardContainerYRef/);
-    assert.match(
-      dashboardSrc,
-      /onRequestExternalScroll=\{handleRequestBoardExternalScroll\}/,
-    );
-
-    // P1-6: deep-link consumption gated on root resolution + settled scope
-    assert.match(dashboardSrc, /canConsumeSwarmDashboardRetarget\(/);
-
-    // P2-2: Graph -> Members cross-tab jump & external member card scroll contract
-    assert.match(
-      dashboardSrc,
-      /onViewMemberInMembers=\{handleViewMemberInMembers\}/,
-    );
-    assert.match(dashboardSrc, /membersContainerYRef/);
-    assert.match(
-      dashboardSrc,
-      /scrollTargetMemberId=\{membersScrollRequest\?\.memberId \?\? null\}/,
-    );
-    assert.match(
-      dashboardSrc,
-      /scrollRequestSeq=\{membersScrollRequest\?\.seq \?\? 0\}/,
-    );
-    assert.match(
-      dashboardSrc,
-      /onScrollMemberHandled=\{handleMembersScrollHandled\}/,
-    );
-    assert.match(
-      dashboardSrc,
-      /onRequestExternalScroll=\{handleRequestMembersExternalScroll\}/,
-    );
-
-    // P2-3: unified 4-tab directoryRevoked banner & liveBadge precedence
-    assert.match(dashboardSrc, /testID="swarm-dashboard-revoked-banner"/);
-    assert.match(dashboardSrc, /resolveSwarmDashboardLiveBadge\(/);
-
-    // P2-4: monotonic scope token + synchronous render-phase authoritative refs
-    assert.match(dashboardSrc, /scopeTokenRef/);
-    assert.match(dashboardSrc, /activeBriefTokenRef/);
-    assert.match(dashboardSrc, /authoritativeScopeKeyRef/);
-    assert.match(dashboardSrc, /activeControllerRef/);
-    assert.match(dashboardSrc, /opToken === scopeTokenRef\.current/);
-    assert.match(dashboardSrc, /jumpScopeToken === scopeTokenRef\.current/);
-
-    // P2-5: Strict-Mode safe instance ID via useId() + measureSeqRef/presenceScopeKeyRef guard
-    assert.doesNotMatch(dashboardSrc, /nextSwarmDashboardInstanceSeq/);
-    assert.match(dashboardSrc, /useId\(\)/);
-    assert.match(dashboardSrc, /measureSeqRef/);
-    assert.match(dashboardSrc, /presenceScopeKeyRef/);
-  });
-
-  it("v0.20.0 Wave 6B: verifies Round 2 #2/#3 UI contracts in swarm-dashboard.tsx and swarm-task-links.tsx", () => {
-    const dashboardSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "swarm-dashboard.tsx"),
-      "utf8",
-    );
-    const taskLinksSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "swarm-task-links.tsx"),
-      "utf8",
-    );
-
-    // R2-2-P1-4: non-navigable task owner renders static View/Text (not Pressable)
-    assert.match(taskLinksSrc, /isSwarmTaskOwnerInteractive\(/);
-    assert.match(taskLinksSrc, /if \(!navigable\)/);
-    assert.match(taskLinksSrc, /swarm-task-owner-static-/);
-
-    // R2-2-P1-5 & P2-2: Board & Members externalScrollLayoutVersion + ref reset + top tab Members scroll
-    assert.match(dashboardSrc, /boardExternalLayoutVersion/);
-    assert.match(
-      dashboardSrc,
-      /externalScrollLayoutVersion=\{boardExternalLayoutVersion\}/,
-    );
-    assert.match(dashboardSrc, /membersExternalLayoutVersion/);
-    assert.match(
-      dashboardSrc,
-      /externalScrollLayoutVersion=\{membersExternalLayoutVersion\}/,
-    );
-    assert.match(dashboardSrc, /handleSelectTab\(item\.id\)/);
-    assert.match(dashboardSrc, /if \(nextTab === "members"\)/);
-    assert.match(dashboardSrc, /boardContainerYRef\.current = null/);
-    assert.match(dashboardSrc, /membersContainerYRef\.current = null/);
-
-    // R2-2-P2-1 & P2-3: dedicated revoked/degraded/reconnecting keys & no unresolvedRootTitle reuse
-    assert.match(dashboardSrc, /dashboard\.revokedTitle/);
-    assert.match(dashboardSrc, /dashboard\.revokedBody/);
-    assert.match(dashboardSrc, /dashboard\.directoryDegradedNotice/);
-    assert.match(dashboardSrc, /resolveSwarmDashboardDegradationNotices\(/);
-    assert.doesNotMatch(
-      dashboardSrc,
-      /swarm-dashboard-revoked-banner[\s\S]{0,400}dashboard\.unresolvedRootTitle/,
-    );
-
-    // R2-2-P2-5: never republishes cached rect from previous scope
-    assert.match(dashboardSrc, /lastMeasuredRectRef\.current = null/);
-    assert.doesNotMatch(
-      dashboardSrc,
-      /publishPresence\(latestPresenceRectRef\.current\)/,
-    );
-
-    // R2-3-P2-2: Overview task message links pass messageRoutes to skip private messages
-    assert.match(
-      dashboardSrc,
-      /buildSwarmTaskMessageLinkMap\(\s*board\?\.recentMessages,\s*effectiveDashboard\?\.messageRoutes \?\? null/,
-    );
-
-    // Compliance: zero `as any`, zero `setInterval`, zero HTML/SVG tags
-    for (const [name, src] of [
-      ["swarm-dashboard.tsx", dashboardSrc],
-      ["swarm-task-links.tsx", taskLinksSrc],
-    ] as const) {
-      assert.doesNotMatch(src, /\bas\s+any\b/, `${name} must have zero 'as any'`);
-      assert.doesNotMatch(src, /\bsetInterval\s*\(/, `${name} must have zero setInterval`);
-      assert.doesNotMatch(
-        src,
-        /<(?:div|span|button|input|svg|path|circle|rect|table|tr|td|ul|li|h[1-6]|p|a)\b/i,
-        `${name} must use RN primitives only`,
-      );
-    }
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1693,6 +1456,12 @@ describe("v0.20.0 Fix Wave 7B: Round 3 #2 real-component regressions", () => {
       workspaceId: "ws-B",
       params: { agentId: "cmd-B", rootCommanderId: "cmd-B" },
     };
+    const publishedBeforeMeasurement: number[] = [];
+    const unsubscribe = presenceRegistry.subscribe(() => {
+      for (const { rect } of presenceRegistry.getWorkspaceEntries("ws-B")) {
+        if (rect) publishedBeforeMeasurement.push(rect.x);
+      }
+    });
     let checkedSwitch = false;
     onNextLayout(() => {
       // CRITICAL ASSERTION (R3-2-P2-1): BEFORE passive useEffect runs, scope A's
@@ -1714,6 +1483,8 @@ describe("v0.20.0 Fix Wave 7B: Round 3 #2 real-component regressions", () => {
 
     // Complete B's measurement after passive effects -> B registers at x=120
     await flushDashMicrotasks();
+    unsubscribe();
+    assert.deepEqual(publishedBeforeMeasurement, []);
     assert.ok(pendingMeasurements.length >= 1);
     pendingMeasurements[pendingMeasurements.length - 1]!(120, 40, 520, 760);
     assert.equal(presenceRegistry.getWorkspaceEntries("ws-B").length, 1);
@@ -3073,7 +2844,12 @@ describe("v0.22.0 W4C: worker pool on the four pages", () => {
 
   it("gives every view the pool of the store, never the older copy on the dashboard", async () => {
     const ui = await openPoolDashboard({
-      dashboard: makePool({ poolVersion: 3, desiredByRole: { backend: 9 } }),
+      dashboard: {
+        ...makePool({ poolVersion: 3, desiredByRole: { backend: 9 } }),
+        otherAgentsTotal: 1,
+        otherAgents: [{ agentId: "guest", roleId: "qa", status: "idle", pendingWakeup: false,
+          agentWorkspaceId: "ws-1", navigable: true }],
+      },
       events: [makeEvent(3), makeEvent(4, { taskId: "t-2" })],
     });
     const pools = new Set<unknown>();
@@ -3104,7 +2880,12 @@ describe("v0.22.0 W4C: worker pool on the four pages", () => {
     }
 
     await ui.pressText("dashboard.tabMessagesBoard");
-    checkPool("SwarmMessageBoard");
+    const messageBoard = checkPool("SwarmMessageBoard");
+    assert.equal(messageBoard.scopeKey, buildSwarmActivityScopeKey({
+      hostId: "host-1", workspaceId: "ws-1", rootCommanderId: "cmd-1", runId: "run-1", generation: 1,
+    }));
+    assert.equal((messageBoard.navigableByAgentId as Map<string, boolean>).get("guest"), true);
+    assert.equal((messageBoard.roleKindByAgentId as Map<string, string>).get("cmd-1"), "commander");
 
     await ui.pressText("dashboard.tabMembers");
     const members = checkPool("SwarmMembersView");
@@ -3120,15 +2901,6 @@ describe("v0.22.0 W4C: worker pool on the four pages", () => {
     assert.ok(ui.has("swarm-graph-relation-kinds"));
 
     assert.equal(pools.size, 1, "every view gets the same object");
-    // Nothing on the page depends on this one yet, so look at the source.
-    const source = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "swarm-dashboard.tsx"),
-      "utf8",
-    );
-    assert.match(
-      source,
-      /buildOfficialMembersModel\(\{[^}]*\bpool: snapshot\.pool,/,
-    );
   });
 
   it("sums up tasks, workers, and the queue on Overview, wide and narrow", async () => {
@@ -4317,5 +4089,510 @@ describe("v0.22.0 W4C: worker pool on the four pages", () => {
         );
       }
     }
+  });
+});
+
+function dashboardScenario() {
+  const workspace = sampleWorkspace();
+  const { renderer, samples } = workspace;
+  const [, props] = samples.SwarmDashboardPanel;
+  const { dashboard, board } = samples.SwarmMembersView[1];
+  const { messages, messageRoutes } = samples.SwarmMessageBoard[1];
+  const { SwarmDashboardPanel } = renderer.load<{
+    SwarmDashboardPanel: (props: Record<string, unknown>) => unknown;
+  }>("swarm-dashboard.tsx");
+  const scrolls: number[] = [];
+  function mount(params: Record<string, unknown> = {}) {
+    const view = renderer.mount(SwarmDashboardPanel, {
+      ...props, params: { ...props.params, ...params },
+    }, node => {
+      if (node.type === "ScrollView") {
+        (node.props.ref as { current: unknown }).current = {
+          scrollTo: ({ y }: { y: number }) => scrolls.push(y),
+        };
+      }
+    });
+    const find = (id: string) => findNodeByTestId(view.tree, id);
+    function get(id: string) {
+      const node = find(id);
+      assert.ok(node, id);
+      return node;
+    }
+    function button(label: string) {
+      const [node] = collectNodesByPredicate(view.tree, item =>
+        item.type === "Pressable" && textContent(item).startsWith(label));
+      assert.ok(node, label);
+      return node;
+    }
+    const tap = (id: string) => flushDashMicrotasks(() => press(find(id) ?? button(id)));
+    function layout(node: DashVNode, y: number) {
+      const { onLayout } = node.props;
+      assert.ok(typeof onLayout === "function");
+      act(() => onLayout({ nativeEvent: { layout: { y } } }));
+    }
+    function wrapper(id: string) {
+      const containers = collectNodesByPredicate(view.tree, node =>
+        typeof node.props.onLayout === "function" && node.children.some(child =>
+          child && typeof child === "object" && child.props.testID === id));
+      assert.equal(containers.length, 1, id);
+      return containers[0];
+    }
+    async function switchRun(runId: string) {
+      const { transport } = props;
+      const detail = await transport.getBoardDetail();
+      const events = await transport.getEvents();
+      transport.getBoardDetail = async () => ({
+        ...detail, board: { ...detail.board, runId }, dashboard: { ...detail.dashboard, runId },
+      });
+      transport.getEvents = async () => ({ ...events, runId });
+      await tap("dashboard.refreshAction");
+    }
+    return { view, get, find, button, tap, layout, wrapper, switchRun };
+  }
+  function addMessage(privateRoute = false) {
+    Object.assign(board, { recentMessages: [{ ...messages[0], taskId: "task" }] });
+    Object.assign(dashboard, { messageRoutes: [{
+      ...messageRoutes[0], audience: privateRoute ? "direct" : "scoped",
+      toAgentIds: privateRoute ? ["root"] : [], recipientCount: privateRoute ? 1 : 0,
+    }] });
+  }
+  return { ...workspace, board, dashboard, props, mount, scrolls, addMessage };
+}
+
+describe("dashboard navigation and live updates", () => {
+  it("accepts current and legacy links and migrates saved activity tabs", () => {
+    const { SwarmDashboardParamsSchema, DashboardTabStateSchema } =
+      load<typeof import("../swarm-dashboard.tsx")>("swarm-dashboard.tsx");
+    for (const tab of ["overview", "board", "members", "graph", "activity", "collaboration"]) {
+      assert.deepEqual(SwarmDashboardParamsSchema.parse({ tab }), { tab });
+    }
+    assert.equal(SwarmDashboardParamsSchema.safeParse({ tab: "unknown" }).success, false);
+    assert.deepEqual(DashboardTabStateSchema.parse({ activeTab: "activity", taskFilter: "blocked" }), {
+      version: 2, activeTab: "overview", taskFilter: "blocked", sideRailTab: "activity", doneExpanded: false,
+    });
+  });
+
+  it("negotiates directory support and defers member links until the first board arrives", async () => {
+    for (const version of [1, 2, undefined]) {
+      const { renderer, props, mount, directorySubscriptions } = dashboardScenario();
+      const rpc = renderer.state.rpcHandler;
+      renderer.state.rpcHandler = async (def, input) => ({
+        ...await rpc(def, input) as object, dashboardVersion: version,
+      });
+      const detail = props.transport.getBoardDetail;
+      const requests: unknown[] = [];
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      Object.assign(props.transport, {
+        async getBoardDetail(input: unknown) {
+          requests.push(input);
+          await gate;
+          return detail();
+        },
+      });
+      const { view, find, get, tap } = mount({ tab: "members", memberId: "worker", viewVersion: 2 });
+      await flushDashMicrotasks();
+      assert.equal(collectNodesByPredicate(view.tree, node => node.type === "Loading").length, 1);
+      assert.equal(find("swarm-members-view"), null);
+      assert.equal(requests.length, 1);
+      const request = requests[0] as Record<string, unknown>;
+      if (version === 1) assert.equal(request.dashboardVersion, 1);
+      else assert.ok(!Object.hasOwn(request, "dashboardVersion"));
+      await flushDashMicrotasks(release);
+      get("swarm-members-view");
+      assert.equal(Boolean(find("swarm-members-legacy-notice")), version !== 1);
+      assert.equal(directorySubscriptions.size, version === 1 ? 1 : 0);
+      await tap("dashboard.tabMessagesBoard");
+      assert.equal(Boolean(find("swarm-message-board-legacy-banner")), version !== 1);
+      view.unmount();
+      assert.equal(directorySubscriptions.size, 0);
+    }
+  });
+
+  it("retries a failed board request and restores updates after hiding the tab", async () => {
+    const { props, renderer, mount, subscriptions } = dashboardScenario();
+    const detail = props.transport.getBoardDetail;
+    let visible = true;
+    const layout = renderer.sdk.useWorkspaceLayout;
+    Object.assign(renderer.sdk, {
+      useWorkspaceLayout: (id: string, selector?: unknown) => selector ? visible : layout(id),
+    });
+    props.transport.getBoardDetail = async () => { throw new Error("Board unavailable"); };
+    const { view, tap } = mount();
+    await flushDashMicrotasks();
+    assert.match(textContent(view.tree), /dashboard.loadErrorTitleBoard unavailable/);
+    props.transport.getBoardDetail = detail;
+    await tap("dashboard.retryAction");
+    assert.match(textContent(view.tree), /Review changes/);
+    for (visible of [false, true]) {
+      view.rerender({});
+      await flushDashMicrotasks();
+      assert.equal(subscriptions.size, visible ? 1 : 0);
+    }
+  });
+
+  it("keeps other agents out of member counts and carries focus between members, graph and board", async () => {
+    const { dashboard, mount, addMessage } = dashboardScenario();
+    addMessage();
+    Object.assign(dashboard, {
+      otherAgents: [{ agentId: "guest", roleId: "qa", status: "running", pendingWakeup: false,
+        agentWorkspaceId: "workspace", navigable: true }],
+      otherAgentsTotal: 1,
+    });
+    const { get, tap, find, button } = mount();
+    await flushDashMicrotasks();
+    button('dashboard.overviewMetricsMembers:{"count":2}');
+    button('dashboard.overviewMetricsOtherAgents:{"count":1}');
+    get("swarm-other-summary-open-guest");
+    await tap("dashboard.overviewMetricsMembers");
+    get("swarm-member-row-worker");
+    assert.equal(find("swarm-member-row-guest"), null);
+    await tap("swarm-member-graph-worker");
+    assert.match(textContent(get("swarm-graph-focus-banner")), /backend · worker/);
+    await tap("swarm-graph-detail-view-messages");
+    assert.match(textContent(get("swarm-message-board-focus-banner")), /backend · worker/);
+    await tap("swarm-message-board-clear-focus");
+    await tap("dashboard.tabMembers");
+    await tap("swarm-member-messages-worker");
+    assert.match(textContent(get("swarm-message-board-focus-banner")), /backend · worker/);
+  });
+
+  it("filters announcements from the graph and resets the board filter on run change", async () => {
+    const { dashboard, mount } = dashboardScenario();
+    dashboard.graph.rootAnnouncementCount = 2;
+    const { tap, get, switchRun } = mount();
+    await flushDashMicrotasks();
+    await tap("dashboard.tabGraph");
+    await tap("swarm-graph-announcement-pill");
+    await tap("swarm-graph-announcement-filter-action");
+    assert.deepEqual(get("board-filter-scope-announcement").props.accessibilityState, { selected: true });
+    await switchRun("next");
+    assert.deepEqual(get("board-filter-scope-all").props.accessibilityState, { selected: true });
+  });
+
+  it("cancels a pending task jump when another run reuses the same task ID", async () => {
+    const { mount, scrolls, clock } = dashboardScenario();
+    const { tap, view, layout, switchRun } = mount({ taskId: "task" });
+    await flushDashMicrotasks();
+    assert.ok(clock.delays.includes(90));
+    await switchRun("next");
+    assert.ok(!clock.delays.includes(90));
+    const containers = collectNodesByPredicate(view.tree, node =>
+      node.type === "View" && node.props.collapsable !== false &&
+      typeof node.props.onLayout === "function" && textContent(node).includes("Review changes"));
+    assert.ok(containers.length > 0);
+    for (const node of containers) layout(node, 100);
+    clock.advance(100);
+    assert.deepEqual(scrolls, []);
+  });
+
+  it("waits for fresh board layout on every task message jump", async () => {
+    const { mount, addMessage, scrolls } = dashboardScenario();
+    addMessage();
+    const { tap, layout, get, wrapper } = mount();
+    await flushDashMicrotasks();
+    for (const y of [100, 220]) {
+      await tap("overview.viewTaskMessages");
+      assert.match(textContent(get("board-active-chip-task")), /task/);
+      layout(get("board-message-card-note"), 20);
+      layout(get("swarm-message-board-list"), 20);
+      const before = y === 100 ? [] : [112];
+      assert.deepEqual(scrolls, before);
+      layout(wrapper("swarm-message-board"), y);
+      assert.deepEqual(scrolls, [...before, y + 12]);
+      await tap("dashboard.tabOverview");
+    }
+  });
+
+  it("skips task messages marked private only by the directory route and disables a revoked owner", async () => {
+    const { mount, addMessage, dashboard, board, scrolls, samples } = dashboardScenario();
+    addMessage(true);
+    const { messages, messageRoutes } = samples.SwarmMessageBoard[1];
+    Object.assign(board, {
+      recentMessages: [
+        { ...messages[0], messageId: "public", taskId: "task", createdAtMs: 500 },
+        ...board.recentMessages,
+      ],
+    });
+    Object.assign(dashboard, {
+      messageRoutes: [{ ...messageRoutes[0], messageId: "public", recipientCount: 0 }, ...dashboard.messageRoutes],
+    });
+    dashboard.members[1].navigable = false;
+    Object.assign(board.tasks[0], { ownerNavigable: true, ownerWorkspaceId: "workspace" });
+    const { view, get, tap, layout, wrapper } = mount();
+    await flushDashMicrotasks();
+    const owner = get("swarm-task-owner-static-task");
+    assert.equal(owner.type, "View");
+    assert.match(textContent(owner), /backend · worker/);
+    assert.equal(collectNodesByPredicate(view.tree, node =>
+      node.type === "Pressable" && textContent(node) === textContent(owner)).length, 0);
+    await tap("overview.viewTaskMessages");
+    layout(get("board-message-card-note"), 20);
+    layout(get("swarm-message-board-list"), 20);
+    layout(wrapper("swarm-message-board"), 100);
+    assert.deepEqual(scrolls, []);
+    layout(get("board-message-card-public"), 60);
+    assert.deepEqual(scrolls, [152]);
+    await tap("board-participant-from-worker");
+    assert.match(textContent(get("board-active-chip-participant")), /worker/);
+  });
+
+  it("scrolls to a focused worker once per request from graph and the Members tab", async () => {
+    const { mount, scrolls } = dashboardScenario();
+    const { tap, get, layout, wrapper } = mount({ tab: "graph", memberId: "worker", viewVersion: 2 });
+    await flushDashMicrotasks();
+    function measureWorker() {
+      for (const id of ["swarm-member-row-worker", "swarm-members-group-list-workers",
+        "swarm-members-group-workers", "swarm-members-official-groups", "swarm-members-official-section"]) {
+        layout(get(id), 20);
+      }
+    }
+    for (const action of ["swarm-graph-detail-view-in-members", "dashboard.tabMembers"]) {
+      const previous = [...scrolls];
+      await tap(action);
+      measureWorker();
+      assert.deepEqual(scrolls, previous);
+      const y = 100 + previous.length * 50;
+      layout(wrapper("swarm-members-view"), y);
+      layout(get("swarm-member-row-worker"), 40);
+      assert.deepEqual(scrolls, [...previous, y + 88]);
+      if (!previous.length) await tap("dashboard.tabGraph");
+    }
+    await tap("dashboard.tabMembers");
+    assert.deepEqual(scrolls, [188, 238, 258]);
+    await tap("dashboard.tabGraph");
+    await tap("swarm-graph-clear-focus");
+    await tap("dashboard.tabMembers");
+    layout(wrapper("swarm-members-view"), 150);
+    measureWorker();
+    assert.deepEqual(scrolls, [188, 238, 258]);
+  });
+
+  it("shows the revoked notice and badge across all tabs after a directory revocation", async () => {
+    const { mount, directorySubscriptions } = dashboardScenario();
+    const { view, tap, get } = mount();
+    await flushDashMicrotasks();
+    const [revoke] = directorySubscriptions as Set<(event: object) => void>;
+    await flushDashMicrotasks(() => revoke({
+      workspaceId: "workspace", rootCommanderId: "root", revision: 9, changedAt: 1000, reason: "revoked",
+    }));
+    for (const tab of ["Overview", "MessagesBoard", "Members", "Graph"]) {
+      await tap("dashboard.tab" + tab);
+      const banner = textContent(get("swarm-dashboard-revoked-banner"));
+      assert.match(banner, /dashboard.revokedTitle/);
+      assert.match(banner, /dashboard.revokedBody/);
+      assert.doesNotMatch(banner, /dashboard.unresolvedRootTitle/);
+      assert.match(textContent(view.tree), /dashboard.revokedBadge/);
+      assert.doesNotMatch(textContent(view.tree), /Review changes/);
+    }
+  });
+});
+
+describe("dashboard integration", () => {
+  it("opens peer wake activity from the board and shows the author and recipient of a blocker", async () => {
+    const { mount, board, props, addMessage } = dashboardScenario();
+    addMessage();
+    Object.assign(board.recentMessages[0], { kind: "blocker", toTaskId: "task" });
+    board.eventSeq = 2;
+    Object.assign(props.transport, {
+      getEvents: async () => makeEventsOutput({
+        runId: board.runId, revision: 1, eventSeq: 2, nextAfterSeq: 2, nextBeforeSeq: 2,
+        events: [makeEvent(2, {
+          kind: "peer_wake", revision: 1, actorAgentId: "root", actorRoleId: "commander",
+          targetAgentId: "worker", targetRoleId: "backend", wakeReason: "mention", deliveryStatus: "queued",
+        })],
+      }),
+    });
+    const { tap, view } = mount();
+    await flushDashMicrotasks();
+    assert.ok(textContent(view.tree).includes(
+      'collaboration.messageKind.blockerbackend · worker → collaboration.messageToTaskTarget:{"taskId":"task"}',
+    ));
+    await tap("dashboard.tabBoard");
+    await tap("swarm-message-board-load-older");
+    assert.equal(collectNodesByPredicate(view.tree, node => node.type === "Modal" && node.props.open === true).length, 1);
+    await tap("events.kind.peer_wake");
+    assert.match(textContent(view.tree), /events.deliveryStatus.queued/);
+    assert.match(textContent(view.tree), /events.peerWakeRoute:.*commander · root.*backend · worker.*events.wakeReason.mention/);
+  });
+
+  it("reports an unsupported directory stream without blocking the board", async () => {
+    const { props, mount } = dashboardScenario();
+    props.transport.subscribeDirectoryUpdates = () => { throw new Error("unsupported subscription"); };
+    const { view, get } = mount();
+    await flushDashMicrotasks();
+    assert.match(textContent(get("swarm-dashboard-directory-degraded-notice")), /dashboard.directoryDegradedNotice/);
+    assert.match(textContent(view.tree), /Review changes/);
+  });
+
+  it("ignores a late brief decision after leaving a run and returning to the same scope", async () => {
+    const { renderer, board, mount } = dashboardScenario();
+    Object.assign(board, { brief: makeBoard().brief });
+    const rpc = renderer.state.rpcHandler;
+    const decisions: Array<(result: object) => void> = [];
+    renderer.state.rpcHandler = (def, input) => (input as { decision?: string }).decision
+      ? new Promise(resolve => decisions.push(resolve))
+      : rpc(def, input);
+    const { tap, button, switchRun } = mount();
+    await flushDashMicrotasks();
+    await tap("dashboard.brief.confirmAction");
+    await switchRun("second");
+    await switchRun("run");
+    await tap("dashboard.brief.confirmAction");
+    assert.equal(decisions.length, 2);
+    await flushDashMicrotasks(() => decisions[0]({ ok: false, error: "old" }));
+    assert.equal(renderer.state.toastCalls.length, 0);
+    assert.equal(button("dashboard.brief.confirmingAction").props.disabled, true);
+    await flushDashMicrotasks(() => decisions[1]({ ok: false, error: "current" }));
+    assert.match(renderer.state.toastCalls[0].message, /current/);
+    assert.equal(button("dashboard.brief.confirmAction").props.disabled, false);
+  });
+
+  for (const mode of ["measured", "relative", "dragged"]) {
+    it("scrolls to a task dependency inside the workspace panel: " + mode, async () => {
+      const { renderer, samples } = sampleWorkspace();
+      const { board } = samples.SwarmPanelSection[1];
+      board.tasks.push({ ...board.tasks[0], taskId: "next", title: "Dependent", dependsOn: [] });
+      Object.assign(board.tasks[1], { dependsOn: ["task"] });
+      board.counts.total = 2;
+      const { TeamWorkspacePanel } = renderer.load<Record<string, (props: object) => unknown>>("team-panel.tsx");
+      const scrolls: number[] = [];
+      const container = {};
+      const view = renderer.mount(TeamWorkspacePanel, samples.TeamWorkspacePanel[1], node => {
+        const ref = node.props.ref;
+        if (typeof ref === "function") {
+          ref(mode === "measured" ? {
+            measureLayout(parent: unknown, done: (x: number, y: number) => void) {
+              assert.equal(parent, container);
+              done(0, 540);
+            },
+          } : {});
+        } else {
+          (ref as { current: unknown }).current = node.type === "ScrollView"
+            ? { scrollTo: ({ y }: { y: number }) => scrolls.push(y) } : container;
+        }
+      });
+      const tap = (label: string) => flushDashMicrotasks(() => press(collectNodesByPredicate(view.tree,
+        node => node.type === "Pressable" && textContent(node).startsWith(label))[0]));
+      await flushDashMicrotasks();
+      await tap("panel.swarm.subtabs.tasks");
+      const [outer, list, ...rows] = collectNodesByPredicate(view.tree,
+        node => node.type === "View" && typeof node.props.onLayout === "function" &&
+          textContent(node).includes("panel.swarm.taskStatuses"));
+      function layout(node: DashVNode, y: number) {
+        const { onLayout } = node.props;
+        assert.ok(typeof onLayout === "function");
+        act(() => onLayout({ nativeEvent: { layout: { y } } }));
+      }
+      layout(list, 50);
+      for (const row of rows) layout(row, 40);
+      await tap("task");
+      if (mode === "dragged") {
+        const [scroll] = collectNodesByPredicate(view.tree, node => node.type === "ScrollView");
+        const { onScrollBeginDrag } = scroll.props;
+        assert.ok(typeof onScrollBeginDrag === "function");
+        act(() => onScrollBeginDrag());
+      }
+      layout(outer, 300);
+      assert.deepEqual(scrolls, mode === "measured" ? [528] : mode === "dragged" ? [78] : [78, 378]);
+    });
+  }
+});
+
+describe("dashboard integration across hosts", () => {
+  it("binds both dashboard and badge subscriptions to each contribution and cleans them up independently", async t => {
+    const { renderer, samples } = sampleWorkspace();
+    Object.assign(renderer.sdk, {
+      defineTranslations: (resource: object) => ({ ...resource, message: (key: string) => key }),
+      settingsRpc: (name: string) => ({ name }),
+    });
+    const { default: contribute } = renderer.load<{ default: (client: object) => () => void }>("../index.client.tsx");
+    const { transport } = samples.SwarmDashboardPanel[1];
+    const surface = samples.TeamWorkspacePanel[1];
+    type Surface = (props: typeof surface) => ReturnType<typeof renderer.react.createElement>;
+    function register() {
+      const components = new Map<string, Surface>();
+      const streams = new Set<string>();
+      const client = new Proxy({
+        async rpc({ name }: { name: string }) {
+          if (name === "team.swarm_board_detail") return transport.getBoardDetail();
+          if (name === "team.swarm_events") return transport.getEvents();
+          return {};
+        },
+        subscribe({ name }: { name: string }) {
+          streams.add(name);
+          return Object.assign(() => streams.delete(name), { ready: Promise.resolve() });
+        },
+      }, {
+        get(target, key) {
+          if (typeof key !== "string" || !key.startsWith("add")) return Reflect.get(target, key);
+          return ({ id, Component }: { id: string; Component?: Surface }) => {
+            if (Component) components.set(id, Component);
+            return () => components.delete(id);
+          };
+        },
+      });
+      const dispose = contribute(client);
+      t.after(dispose);
+      function pair() {
+        return ["swarm-dashboard", "workspace-team-badge"].map(id => {
+          const Component = components.get(id);
+          assert.ok(Component, id);
+          return renderer.react.createElement(Component, { ...surface, key: id });
+        });
+      }
+      return { pair, streams, dispose };
+    }
+    const first = register();
+    const second = register();
+    const { createElement, Fragment } = renderer.react;
+    const view = renderer.mount(({ both }) => createElement(Fragment, null,
+      both && createElement(Fragment, { key: "first" }, first.pair()),
+      createElement(Fragment, { key: "second" }, second.pair())), { both: true });
+    await flushDashMicrotasks();
+    const expected = new Set(["team.swarm_updates", "team.swarm_directory_updates", "team.workspace_badges"]);
+    assert.deepEqual(first.streams, expected);
+    assert.deepEqual(second.streams, expected);
+    view.rerender({ both: false });
+    first.dispose();
+    assert.equal(first.streams.size, 0);
+    assert.deepEqual(second.streams, expected);
+    view.unmount();
+    second.dispose();
+    assert.equal(second.streams.size, 0);
+  });
+
+  it("keeps separate panel rectangles and ignores out-of-order measurements after a resize", async () => {
+    const { renderer, samples } = sampleWorkspace();
+    const props = samples.SwarmDashboardPanel[1];
+    const { SwarmDashboardPanel } = renderer.load<{
+      SwarmDashboardPanel: (input: typeof props) => ReturnType<typeof renderer.react.createElement>;
+    }>("swarm-dashboard.tsx");
+    const { createElement, Fragment } = renderer.react;
+    const measurements: Array<(x: number, y: number, w: number, h: number) => void> = [];
+    const view = renderer.mount(() => createElement(Fragment, null,
+      createElement(SwarmDashboardPanel, props), createElement(SwarmDashboardPanel, props)), {}, node => {
+      if (node.props.collapsable === false) {
+        (node.props.ref as { current: unknown }).current = {
+          measureInWindow: (cb: typeof measurements[number]) => measurements.push(cb),
+        };
+      }
+    });
+    await flushDashMicrotasks();
+    const roots = collectNodesByPredicate(view.tree, node => node.props.collapsable === false);
+    assert.equal(roots.length, 2);
+    measurements.length = 0;
+    for (const node of [roots[0], roots[1], roots[0]]) {
+      const { onLayout } = node.props;
+      assert.ok(typeof onLayout === "function");
+      act(() => onLayout({ nativeEvent: { layout: { width: 1024 } } }));
+    }
+    measurements[2](300, 0, 300, 100);
+    measurements[1](200, 0, 300, 100);
+    measurements[0](100, 0, 300, 100);
+    const entries = () => props.presenceRegistry.getWorkspaceEntries(props.workspaceId);
+    assert.deepEqual(entries().map(entry => entry.rect?.x).sort(), [200, 300]);
+    view.unmount();
+    assert.equal(entries().length, 0);
   });
 });

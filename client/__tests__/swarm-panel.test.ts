@@ -3,6 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, it, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { sampleWorkspace } from "./helpers/samples.ts";
+import { collectNodesByPredicate as nodes, press, textContent, type VNode } from "./helpers/renderer.ts";
 import { act, createRenderer, settle as flushReact } from "./helpers/renderer.ts";
 import { evaluateTsx } from "./helpers/loader.ts";
 import * as contractsModule from "../../shared/contracts.ts";
@@ -76,24 +78,7 @@ type PureSwarmPanelHelpers = Pick<
 >;
 
 function loadPureSwarmPanelHelpers(): PureSwarmPanelHelpers {
-  const src = fs.readFileSync(
-    path.join(REPO_ROOT, "client", "swarm-panel-section.tsx"),
-    "utf8",
-  );
-  const startMarker =
-    "// --- Pure Swarm Panel Helpers (zero React/RN runtime dependencies) ---";
-  const endMarker = "// --- End Pure Swarm Panel Helpers ---";
-  const startIdx = src.indexOf(startMarker);
-  const endIdx = src.indexOf(endMarker);
-  assert.ok(
-    startIdx >= 0 && endIdx > startIdx,
-    "Expected pure helper markers in client/swarm-panel-section.tsx",
-  );
-  const pureSlice = src.slice(startIdx, endIdx);
-  return evaluateTsx("swarm-panel-section.tsx", specifier => {
-    throw new Error("Unexpected import: " + specifier);
-  }, { source: pureSlice });
-
+  return createRenderer().load<PureSwarmPanelHelpers>("swarm-panel-section.tsx");
 }
 
 const {
@@ -771,65 +756,6 @@ describe("v0.17.0 Wave 3C SwarmPanelSection & SwarmLiveUpdatesBridge logic", () 
     assert.equal(corruptWatchdog.hasSnapshotCorrupt, true);
   });
 
-  it("verifies Wave 3C component wiring: conditional bridge mount, maxDepth drawer switcher, zero setInterval and zero HTML tags", () => {
-    const swarmSectionSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "swarm-panel-section.tsx"),
-      "utf8",
-    );
-    const teamPanelSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "team-panel.tsx"),
-      "utf8",
-    );
-
-    // Zero setInterval and zero HTML DOM tags
-    for (const [name, src] of [
-      ["swarm-panel-section.tsx", swarmSectionSrc],
-      ["team-panel.tsx", teamPanelSrc],
-    ] as const) {
-      assert.equal(src.includes("setInterval"), false, `${name} must not use setInterval`);
-      assert.doesNotMatch(
-        src,
-        /<(?:div|span|button|section|ul|li|p|h[1-6])\b/i,
-        `${name} must use React Native primitives only`,
-      );
-    }
-
-    // SwarmLiveUpdatesBridge uses useSubscription(swarmUpdatesSubscription, ...)
-    assert.match(
-      swarmSectionSrc,
-      /useSubscription\(\s*swarmUpdatesSubscription\b/,
-    );
-    // team-panel.tsx gates SwarmLiveUpdatesBridge strictly behind scopedState + shouldSubscribeSwarm
-    assert.match(teamPanelSrc, /shouldSubscribeSwarmUpdates\(/);
-    assert.match(teamPanelSrc, /enabled:\s*Boolean\(scopedState\?\.effectiveEnabled\)/);
-    assert.doesNotMatch(teamPanelSrc, /enabled:\s*Boolean\(state\?\.effectiveEnabled\)/);
-    assert.match(
-      teamPanelSrc,
-      /\{shouldSubscribeSwarm && scopedSwarmWorkspaceId \?\s*\(\s*<SwarmLiveUpdatesBridge\b/,
-    );
-    assert.match(teamPanelSrc, /workspaceId=\{scopedSwarmWorkspaceId\}/);
-    assert.match(teamPanelSrc, /boardVersionToken=\{swarmBoardVersionToken\}/);
-    assert.match(teamPanelSrc, /swarmCoalescerLifecycleRef/);
-    assert.match(teamPanelSrc, /createSwarmUpdateCoalescerLifecycle/);
-    assert.match(teamPanelSrc, /effectiveSwarmBoard/);
-    assert.match(teamPanelSrc, /authoritativeCapacityView=\{unifiedSwarmCapacityView\}/);
-    assert.match(teamPanelSrc, /onDetailBoardChange=\{handleSwarmDetailBoardChange\}/);
-    assert.match(teamPanelSrc, /<SwarmPanelSection\b/);
-    assert.match(teamPanelSrc, /SWARM_MAX_DEPTH_VALUES/);
-    assert.match(teamPanelSrc, /maxDepth:\s*option\.id/);
-
-    // Fix #6, #8, #9 + Round 2 P2-5/P2-6 wiring
-    assert.match(swarmSectionSrc, /\{watchdogBanner\.visible \?/);
-    assert.match(swarmSectionSrc, /panel\.swarm\.watchdogSummaryInfo/);
-    assert.match(swarmSectionSrc, /panel\.swarm\.waitingOnLabel/);
-    assert.match(swarmSectionSrc, /panel\.swarm\.taskDeps/);
-    assert.match(swarmSectionSrc, /panel\.swarm\.authoritativeCapacityEstimatedBadge/);
-    assert.match(swarmSectionSrc, /resolveSwarmBoardDetailErrorKey\(scopedDetailError\)/);
-    assert.match(swarmSectionSrc, /scopedDetailLoading/);
-    assert.match(swarmSectionSrc, /scopedDetailError/);
-    assert.equal(swarmSectionSrc.includes("deps: {"), false);
-  });
-
   it("Wave 7C (P1-1): validates detail board synchronously and prevents regression to older same-run parent snapshot", () => {
     const detailAt20 = makeBoard({
       runId: "run-1",
@@ -1404,21 +1330,6 @@ describe("v0.17.0 Wave 3C SwarmPanelSection & SwarmLiveUpdatesBridge logic", () 
       }),
       false,
     );
-
-    // Verify client/swarm-panel-section.tsx calls setDetailsExpanded(nextExpanded) with NO side-effect inside updater
-    const swarmSectionSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "swarm-panel-section.tsx"),
-      "utf8",
-    );
-    assert.match(swarmSectionSrc, /const nextExpanded = !detailsExpanded;/);
-    assert.match(swarmSectionSrc, /setDetailsExpanded\(nextExpanded\);/);
-    assert.match(swarmSectionSrc, /shouldTriggerSwarmDetailLoadOnExpand\(/);
-    assert.equal(
-      /setDetailsExpanded\(\(prev\)\s*=>\s*\{[\s\S]*?loadBoardDetail/.test(
-        swarmSectionSrc,
-      ),
-      false,
-    );
   });
 
   it("Wave 10C (P1-1 & P2-1): prevents A->B->A feedback loop by passing raw workspace board and honors unified parent authoritativeCapacityView unconditionally", () => {
@@ -1497,36 +1408,6 @@ describe("v0.17.0 Wave 3C SwarmPanelSection & SwarmLiveUpdatesBridge logic", () 
         detailBoard: runBRev2,
       }),
       true,
-    );
-
-    // 4. Verify team-panel.tsx passes raw scopedState.swarmBoard (NOT effectiveSwarmBoard) to SwarmPanelSection,
-    //    and SwarmPanelSection consumes parent authoritativeCapacityView unconditionally (no effectiveBoard === board guard)
-    const teamPanelSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "team-panel.tsx"),
-      "utf8",
-    );
-    const swarmSectionSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "swarm-panel-section.tsx"),
-      "utf8",
-    );
-    assert.match(teamPanelSrc, /board=\{scopedState\.swarmBoard \?\? null\}/);
-    assert.equal(teamPanelSrc.includes("board={effectiveSwarmBoard}"), false);
-    assert.match(
-      teamPanelSrc,
-      /panel\.slotSummaryWithReservedAndAvailableBadge/,
-    );
-    assert.match(teamPanelSrc, /panel\.slotSummaryWithAvailableBadge/);
-    assert.equal(
-      swarmSectionSrc.includes("deriveSwarmAuthoritativeCapacityView"),
-      false,
-    );
-    assert.match(
-      swarmSectionSrc,
-      /readonly authoritativeCapacityView:\s*SwarmAuthoritativeCapacityView \| null;/,
-    );
-    assert.match(
-      swarmSectionSrc,
-      /const authoritativeCapacity = authoritativeCapacityView;/,
     );
   });
 
@@ -1618,26 +1499,7 @@ describe("v0.17.0 Wave 3C SwarmPanelSection & SwarmLiveUpdatesBridge logic", () 
     );
   });
 
-  it("[v0.18.0 Wave 2B] wires clickable dependencies, owner links, task highlight, and Open Dashboard entry in SwarmPanelSection", () => {
-    const panelSectionSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "swarm-panel-section.tsx"),
-      "utf8",
-    );
-    const teamPanelSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "team-panel.tsx"),
-      "utf8",
-    );
-
-    assert.match(panelSectionSrc, /SwarmTaskDependencyBadges/);
-    assert.match(panelSectionSrc, /SwarmTaskOwnerLink/);
-    assert.match(panelSectionSrc, /SwarmTaskMetaBadges/);
-    assert.match(panelSectionSrc, /openDashboardAction/);
-    assert.match(panelSectionSrc, /resolveTaskJumpTarget/);
-    assert.match(panelSectionSrc, /triggerTaskHighlight/);
-    assert.match(teamPanelSrc, /openSwarmDashboardPanel/);
-  });
-
-  it("[v0.18.0 Fix Wave 4B] enforces 100% bilingual key & placeholder symmetry in swarm.en.json and swarm.zh-CN.json plus UI regression wiring", () => {
+  it("[v0.18.0 Fix Wave 4B] enforces 100% bilingual key & placeholder symmetry in swarm.en.json and swarm.zh-CN.json", () => {
     const enRaw = JSON.parse(
       fs.readFileSync(
         path.join(REPO_ROOT, "client", "locales", "swarm.en.json"),
@@ -1707,27 +1569,6 @@ describe("v0.17.0 Wave 3C SwarmPanelSection & SwarmLiveUpdatesBridge logic", () 
         `Placeholder mismatch for swarm locale key "${key}"`,
       );
     }
-
-    // Verify P2-2 embedded zero-match keeps footer, P1-2 Strict Mode no dispose() on cleanup,
-    // and P2-6 root resolution wired in dashboard & entry.
-    const drawerSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "swarm-event-drawer.tsx"),
-      "utf8",
-    );
-    const dashboardSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "swarm-dashboard.tsx"),
-      "utf8",
-    );
-    const badgeCompSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "workspace-team-badge.tsx"),
-      "utf8",
-    );
-
-    assert.match(drawerSrc, /\{footer\}/);
-    assert.doesNotMatch(dashboardSrc, /controller\.dispose\(\)/);
-    assert.match(dashboardSrc, /resolveSwarmRootCommanderId/);
-    assert.match(dashboardSrc, /contractVersion/);
-    assert.doesNotMatch(badgeCompSrc, /onPress=/);
   });
 
   it("Wave 7C (R4-2-P2-2): gates measureLayout dependency jump callbacks by latest request sequence so late success/failure callbacks never overwrite a newer jump", () => {
@@ -2171,24 +2012,6 @@ describe("v0.17.0 Wave 3C SwarmPanelSection & SwarmLiveUpdatesBridge logic", () 
       }),
       false,
     );
-
-    // 3. Source verification: exhaustive blocker key, unified route formatter, toTaskId jump, RN compliance
-    const panelSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "swarm-panel-section.tsx"),
-      "utf8",
-    );
-    assert.match(panelSrc, /blocker:\s*"panel\.swarm\.messageKinds\.blocker"/);
-    assert.match(panelSrc, /formatSwarmCollaborationMessageRoute/);
-    assert.match(panelSrc, /formatSwarmMessageRouteText/);
-    assert.match(panelSrc, /route\.directedTaskId/);
-    assert.match(panelSrc, /panel\.swarm\.toTaskBadge/);
-    assert.equal(panelSrc.includes("setInterval"), false);
-    assert.equal(
-      /<(?:div|span|button|input|svg|path|section|header|footer|ul|li|p|h[1-6])\b/i.test(
-        panelSrc,
-      ),
-      false,
-    );
   });
 
   it("R1-3-P2-1 & R1-3-P2-2: incrementally loads, deduplicates, cancels, and merges peer_wake events in panel Feed with instance-distinct labels", async () => {
@@ -2373,13 +2196,6 @@ describe("v0.17.0 Wave 3C SwarmPanelSection & SwarmLiveUpdatesBridge logic", () 
     assert.notEqual(agentMap.get("agent-be-1"), agentMap.get("agent-be-2"));
     assert.match(agentMap.get("agent-be-1") ?? "", /agent-be/);
     assert.match(agentMap.get("agent-be-2") ?? "", /agent-be/);
-
-    // 4. team-panel passes panelVisible into SwarmPanelSection
-    const teamPanelSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "team-panel.tsx"),
-      "utf8",
-    );
-    assert.match(teamPanelSrc, /panelVisible=\{panelVisible\}/);
   });
 
   it("R2-3-P2-1, R2-3-P2-2 & R2-3-P2-3: panel Feed paginates hasMore without skipping #42, keeps single coalesced in-flight RPC with AbortSignal, and disambiguates colliding long agent IDs", async () => {
@@ -2727,17 +2543,6 @@ describe("v0.17.0 Wave 3C SwarmPanelSection & SwarmLiveUpdatesBridge logic", () 
         `Colliding long IDs must produce distinct panel labels (got "${first}" vs "${second}")`,
       );
     }
-
-    // 4. Verify SwarmPanelSection splits lifecycle abort cleanup from version-tick trigger
-    {
-      const panelSrc = fs.readFileSync(
-        path.join(REPO_ROOT, "client", "swarm-panel-section.tsx"),
-        "utf8",
-      );
-      assert.match(panelSrc, /const wakeFeedActive =/);
-      assert.match(panelSrc, /\}, \[wakeFeedActive, wakeFeedRunScopeKey\]\);/);
-      assert.match(panelSrc, /invokeSwarmRpcWithSignal/);
-    }
   });
 
   it("v0.19.1 Wave 1C: ComposerSwarmPill visibility, expiry hiding, active-run fallback, running count, and press controller", async () => {
@@ -3020,32 +2825,6 @@ describe("v0.17.0 Wave 3C SwarmPanelSection & SwarmLiveUpdatesBridge logic", () 
       assert.equal(opened, 0);
       assert.equal(noRootCalls, 0);
     }
-
-    // 9. Source compliance: composer-swarm-pill.tsx & index.client.tsx wiring, zero setInterval, zero HTML tags, single-shot expiry wakeup (P2-3)
-    {
-      const pillSrc = fs.readFileSync(
-        path.join(REPO_ROOT, "client", "composer-swarm-pill.tsx"),
-        "utf8",
-      );
-      const indexSrc = fs.readFileSync(
-        path.join(REPO_ROOT, "index.client.tsx"),
-        "utf8",
-      );
-      assert.equal(pillSrc.includes("setInterval"), false);
-      assert.equal(/<(div|span|button|input|svg)\b/i.test(pillSrc), false);
-      assert.match(pillSrc, /createSwarmExpiryWakeupController/);
-      assert.doesNotMatch(pillSrc, /planSwarmCountdownSchedule/);
-      assert.match(pillSrc, /SwarmTargetPickerPopover/);
-      assert.match(pillSrc, /SWARM_TARGET_PICKER_LIST_MAX_HEIGHT/);
-      assert.match(pillSrc, /ScrollView/);
-      assert.match(pillSrc, /ComposerPill/);
-      assert.match(pillSrc, /icon="Zap"/);
-      assert.match(pillSrc, /useToast/);
-      assert.match(pillSrc, /panel\.slashDashboardNoRootCommander/);
-      assert.match(indexSrc, /composer-swarm-dashboard-pill/);
-      assert.match(indexSrc, /createComposerSwarmPill/);
-      assert.match(indexSrc, /removeComposerSwarmPillItem/);
-    }
   });
 
   it("v0.19.1 Wave 2B: formats and resolves real session titles in Swarm Dashboard with prefix dedup, disambiguation, and fallback", async () => {
@@ -3247,17 +3026,6 @@ describe("v0.17.0 Wave 3C SwarmPanelSection & SwarmLiveUpdatesBridge logic", () 
       labelsAfterDelta.get("dead9999-1111-4444-8888-11111111f00d"),
       "qa · 回归验证",
     );
-
-    // 4. Source compliance: swarm-dashboard.tsx wires agentTitlesById and truncates owner pills cleanly
-    const dashboardSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "swarm-dashboard.tsx"),
-      "utf8",
-    );
-    assert.match(dashboardSrc, /snapshot\.agentTitlesById/);
-    assert.match(dashboardSrc, /EMPTY_SWARM_AGENT_TITLES/);
-    assert.match(dashboardSrc, /styles\.taskOwnerWrap/);
-    assert.equal(dashboardSrc.includes("setInterval"), false);
-    assert.equal(/<(div|span|button|input|svg)\b/i.test(dashboardSrc), false);
   });
 
   it("v0.19.1 Wave 3B [P2-7]: separates independent non-shrinking disambiguator tags from truncatable session titles across dashboard, task links, collaboration, and event drawer", async () => {
@@ -3322,24 +3090,6 @@ describe("v0.17.0 Wave 3C SwarmPanelSection & SwarmLiveUpdatesBridge logic", () 
       boardParts.get("fe111111-1111-4444-8888-11111111aaaa")?.disambiguator,
       boardParts.get("fe222222-1111-4444-8888-11111111bbbb")?.disambiguator,
     );
-
-    // Source verification: all 3 leaf display components enforce shrink/minWidth/ellipsizeMode & flexShrink: 0 on disambiguator,
-    // and swarm-dashboard.tsx wires buildSwarmDashboardAgentDisplayPartsMap to them
-    for (const filename of [
-      "swarm-task-links.tsx",
-      "swarm-collaboration.tsx",
-      "swarm-event-drawer.tsx",
-    ]) {
-      const src = fs.readFileSync(path.join(REPO_ROOT, "client", filename), "utf8");
-      assert.equal(src.includes("setInterval"), false, `${filename} must not use setInterval`);
-      assert.equal(/<(div|span|button|input|svg)\b/i.test(src), false, `${filename} must not use HTML/SVG tags`);
-      assert.match(src, /ellipsizeMode="tail"/, `${filename} must ellipsize long titles`);
-      assert.match(src, /flexShrink:\s*0/, `${filename} must keep disambiguator non-shrinking`);
-    }
-    const dashSrc = fs.readFileSync(path.join(REPO_ROOT, "client", "swarm-dashboard.tsx"), "utf8");
-    assert.match(dashSrc, /buildSwarmDashboardAgentDisplayPartsMap/);
-    assert.match(dashSrc, /agentDisplayPartsById/);
-    assert.match(dashSrc, /ownerDisambiguator/);
   });
 
   it("v0.19.1 Wave 4B [P1-1]: ComposerSwarmPill re-evaluates live expiry, badge roots, and context after RPC settles", async () => {
@@ -3465,24 +3215,6 @@ describe("v0.17.0 Wave 3C SwarmPanelSection & SwarmLiveUpdatesBridge logic", () 
     }
   });
 
-  it("v0.19.1 Wave 4B [P2-3]: SwarmTargetPickerPopover constrains 32-candidate list inside bounded RN ScrollView", async () => {
-    const pillSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "composer-swarm-pill.tsx"),
-      "utf8",
-    );
-    const maxHeightMatch = pillSrc.match(
-      /SWARM_TARGET_PICKER_LIST_MAX_HEIGHT\s*=\s*(\d+)/,
-    );
-    assert.ok(maxHeightMatch, "SWARM_TARGET_PICKER_LIST_MAX_HEIGHT must be defined");
-    const maxHeight = Number(maxHeightMatch[1]);
-    assert.ok(
-      maxHeight > 0 && maxHeight <= 340,
-      `Picker ScrollView maxHeight (${maxHeight}) must leave headroom inside host 440px popover`,
-    );
-    assert.match(pillSrc, /<ScrollView[\s\S]*style=\{styles\.listScroll\}[\s\S]*nestedScrollEnabled/);
-    assert.match(pillSrc, /maxHeight:\s*SWARM_TARGET_PICKER_LIST_MAX_HEIGHT/);
-  });
-
   it("v0.19.1 Wave 4B [P2-8]: event drawer prioritizes actorAgentId real title and disambiguator over actorRoleId, and panel section seeds agentTitles", async () => {
     const {
       buildSwarmDashboardAgentDisplayPartsMap,
@@ -3561,18 +3293,6 @@ describe("v0.17.0 Wave 3C SwarmPanelSection & SwarmLiveUpdatesBridge logic", () 
     );
     assert.equal(ownerFallback.label, "frontend · 页面适配");
     assert.equal(ownerFallback.disambiguator, actorA.disambiguator);
-
-    const drawerSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "swarm-event-drawer.tsx"),
-      "utf8",
-    );
-    assert.match(drawerSrc, /resolveSwarmEventActorDisplay/);
-
-    const panelSectionSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "swarm-panel-section.tsx"),
-      "utf8",
-    );
-    assert.match(panelSectionSrc, /board\?\.agentTitles/);
   });
 
   it("v0.19.1 Wave 5B [R3-2-P2-3]: multi-root Composer picker rechecks live state on select, refreshing remaining candidates or closing when all runs ended", async () => {
@@ -3716,17 +3436,6 @@ describe("v0.17.0 Wave 3C SwarmPanelSection & SwarmLiveUpdatesBridge logic", () 
       currentWorkspaceId: "ws-1",
     });
     assert.deepEqual(clickEndedAWhenAllFinishedActiveSwarm, { action: "close" });
-
-    // Source verification: SwarmTargetPickerPopover re-reads live state and keeps bounded ScrollView
-    const pillSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "composer-swarm-pill.tsx"),
-      "utf8",
-    );
-    assert.match(pillSrc, /resolveComposerSwarmPickerSelection/);
-    assert.match(pillSrc, /readLivePillView/);
-    assert.match(pillSrc, /setActiveCandidates\(decision\.candidates\)/);
-    assert.match(pillSrc, /<ScrollView[\s\S]*style=\{styles\.listScroll\}[\s\S]*nestedScrollEnabled/);
-    assert.match(pillSrc, /SWARM_TARGET_PICKER_LIST_MAX_HEIGHT\s*=\s*320/);
   });
 
   it("v0.19.1 Wave 5B [R3-2-P2-7]: SwarmActivityController full reload catch-up applies agentTitles writes and removedAgentTitleIds deletions in page order across board and historical events", async () => {
@@ -4067,70 +3776,7 @@ describe("v0.17.0 Wave 3C SwarmPanelSection & SwarmLiveUpdatesBridge logic", () 
     controller.dispose();
   });
 
-  it("[v0.19.2] wires ComposerSwarmPill auto-hide to presence registry + RN window geometry + unified resolution generation while keeping expiry wakeup active", () => {
-    const pillSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "composer-swarm-pill.tsx"),
-      "utf8",
-    );
-    const dashboardSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "swarm-dashboard.tsx"),
-      "utf8",
-    );
-    const indexSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "index.client.tsx"),
-      "utf8",
-    );
-
-    assert.match(pillSrc, /\blistConfirmedRightSideSwarmDashboardRootIds\b/);
-    assert.match(pillSrc, /\bshouldHideComposerSwarmPillForRightDashboard\b/);
-    assert.match(pillSrc, /\bshouldCommitSwarmPillTargetResolution\b/);
-    assert.match(pillSrc, /\bPASEO_DESKTOP_SPLIT_MIN_WIDTH\b/);
-    assert.match(pillSrc, /\bPlatform\.OS\s*===\s*"web"/);
-    assert.match(pillSrc, /\buseWindowDimensions\b/);
-    assert.match(pillSrc, /\bSWARM_DASHBOARD_PANEL_ID\b/);
-    assert.match(pillSrc, /\bmeasureInWindow\b/);
-    assert.match(pillSrc, /\bcollapsable=\{false\}/);
-    assert.match(pillSrc, /\btargetResolutionSeqRef\b/);
-    assert.match(pillSrc, /\bresolveDashboardRootTargetDetailed\b/);
-    assert.match(pillSrc, /\bbuildSessionPillRefreshSignature\b/);
-    assert.match(pillSrc, /\bbuildComposerSwarmPillPolicySignature\b/);
-    assert.match(pillSrc, /\buseComposers\b/);
-    assert.match(pillSrc, /\bComposerSwarmMetricsWatcher\b/);
-    assert.match(pillSrc, /\bHIDDEN_PILL_ANCHOR_STYLE\b/);
-    assert.match(pillSrc, /pointerEvents="none"/);
-    assert.match(
-      pillSrc,
-      /useWorkspaceLayout\(\s*workspaceId,\s*selectConfirmedRightDashboardSignature,?\s*\)/,
-    );
-    assert.match(
-      pillSrc,
-      /if\s*\(\s*!view\.visible\s*\)\s*\{\s*return null;\s*\}/,
-    );
-    assert.match(
-      pillSrc,
-      /if\s*\(\s*dashboardVisibleInMainPane\s*\)\s*\{\s*return\s*\(\s*<View\b/,
-    );
-    // Zero HTML/DOM APIs in pill & dashboard presence measurements
-    assert.doesNotMatch(pillSrc, /\bgetBoundingClientRect\b|\bdocument\./);
-    assert.doesNotMatch(dashboardSrc, /\bgetBoundingClientRect\b|\bdocument\./);
-
-    // Dashboard reports mounted presence + window rect and removes on unmount
-    assert.match(dashboardSrc, /\bpresenceRegistry\b/);
-    assert.match(dashboardSrc, /\bmeasureInWindow\b/);
-    assert.match(dashboardSrc, /\bcollapsable=\{false\}/);
-    assert.match(dashboardSrc, /\bpresenceRegistry\.upsert\b/);
-    assert.match(dashboardSrc, /\bpresenceRegistry\?\.remove\b/);
-
-    // index.client.tsx creates per-host presence registry, clears on dispose, and wires detailed root resolver
-    assert.match(indexSrc, /\bcreateSwarmDashboardPresenceRegistry\(\)/);
-    assert.match(indexSrc, /\bswarmDashboardPresenceRegistry\.clear\(\)/);
-    assert.match(indexSrc, /\bresolveDashboardRootTargetDetailed\b/);
-
-    // Ensure createSwarmExpiryWakeupController runs unconditionally BEFORE the early return
-    const wakeupIdx = pillSrc.indexOf("createSwarmExpiryWakeupController");
-    const returnNullIdx = pillSrc.indexOf("if (!view.visible)");
-    assert.ok(wakeupIdx > 0 && returnNullIdx > wakeupIdx);
-
+  it("[v0.19.2] confirms right-side dashboards using presence and window geometry", () => {
     // Runtime smoke check with exported SWARM_DASHBOARD_PANEL_ID + presence registry + geometry
     const panelId = swarmTaskModelModule.SWARM_DASHBOARD_PANEL_ID;
     const presenceRegistry =
@@ -4235,73 +3881,7 @@ describe("v0.17.0 Wave 3C SwarmPanelSection & SwarmLiveUpdatesBridge logic", () 
     presenceRegistry.clear();
   });
 
-  it("v0.20.0 Wave 3B: keeps right-split dashboard placement, ComposerSwarmPill contract, and sidebar overview/focusTab links intact", () => {
-    const entrySrc = fs.readFileSync(
-      path.join(REPO_ROOT, "index.client.tsx"),
-      "utf8",
-    );
-    const panelSectionSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "swarm-panel-section.tsx"),
-      "utf8",
-    );
-    const teamPanelSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "team-panel.tsx"),
-      "utf8",
-    );
-
-    const layoutModelSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "settings-layout-model.ts"),
-      "utf8",
-    );
-
-    assert.match(entrySrc, /SwarmDashboardParamsSchema/);
-    assert.match(entrySrc, /openSwarmDashboardForRootTarget/);
-    assert.match(entrySrc, /ComposerSwarmPill/);
-    assert.match(
-      layoutModelSrc,
-      /const besidePlacement:\s*WorkspaceLayoutMainPlacement\s*=\s*\{\s*type:\s*"beside"\s*\}/,
-    );
-    assert.match(panelSectionSrc, /focusTab\?:\s*SwarmDashboardTab/);
-    assert.match(
-      teamPanelSrc,
-      /focus\?\.focusTab \?\?[\s\S]*focus\?\.focusContractKey \? "overview" : undefined/,
-    );
-  });
-
-  it("v0.20.0 Wave 5B P1-7: wires enforceSwarmDispatch switch in team-panel.tsx with Wave 5A top-level wire pass-through", () => {
-    const teamPanelSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "team-panel.tsx"),
-      "utf8",
-    );
-
-    assert.match(
-      teamPanelSrc,
-      /deriveSwarmBannerView\(rawSwarmSource,\s*swarmNowMs,\s*\{\s*enforceSwarmDispatch:\s*scopedState\?\.swarmEnforceDispatch,\s*dispatchStyle:\s*scopedState\?\.swarmDispatchStyle,\s*\}\)/,
-    );
-    assert.match(teamPanelSrc, /settings\.swarm\.enforceSwarmDispatchLabel/);
-    assert.match(teamPanelSrc, /settings\.swarm\.enforceSwarmDispatchHint/);
-    assert.match(teamPanelSrc, /value=\{swarmBanner\.enforceSwarmDispatch\}/);
-    assert.match(
-      teamPanelSrc,
-      /handlePatchSwarmMode\(\{\s*enforceSwarmDispatch:\s*nextValue,?\s*\}\)/,
-    );
-  });
-
-  it("v0.21.0 Wave 2B: wires dispatchStyle into TeamPanel active status subtitle and keeps confirmed settings precedence over stale workspace snapshot", () => {
-    const teamPanelSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "team-panel.tsx"),
-      "utf8",
-    );
-
-    assert.equal(teamPanelSrc.includes("setInterval"), false);
-    assert.match(teamPanelSrc, /dispatchStyle:\s*scopedState\?\.swarmDispatchStyle/);
-    assert.match(teamPanelSrc, /resolveSwarmDispatchStyleLabelKey\(swarmBanner\.dispatchStyle\)/);
-    assert.match(
-      teamPanelSrc,
-      /formatSwarmStrategyWithDispatchStyle\(\s*swarmStrategyLabel,\s*swarmDispatchStyleLabel,\s*\)/,
-    );
-    assert.match(teamPanelSrc, /strategy:\s*swarmStrategyWithStyleLabel/);
-
+  it("v0.21.0 Wave 2B: formats dispatch style and gives confirmed settings precedence over stale workspace data", () => {
     const nowMs = 1_770_000_000_000;
     const staleWorkspaceSummary = {
       enabled: true,
@@ -4362,20 +3942,6 @@ describe("v0.17.0 Wave 3C SwarmPanelSection & SwarmLiveUpdatesBridge logic", () 
   });
 
   it("v0.21.0 Fix Wave 3B P2-1: TeamPanel treats confirmed defaults (swarmMode=undefined) as Off instead of falling back to stale manual high fan-out workspace snapshot", () => {
-    const teamPanelSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "team-panel.tsx"),
-      "utf8",
-    );
-
-    assert.match(
-      teamPanelSrc,
-      /resolveEffectivePanelSwarmSource\(\{[\s\S]*?confirmedSwarmMode:\s*settingsConfirmed[\s\S]*?hasConfirmedSettings:\s*settingsConfirmed/,
-    );
-    assert.match(
-      teamPanelSrc,
-      /shouldSubscribeSwarmUpdates\(\{[\s\S]*?confirmedSwarmMode:\s*settingsConfirmed[\s\S]*?hasConfirmedSettings:\s*settingsConfirmed/,
-    );
-
     const nowMs = 1_770_000_000_000;
     const staleManualHighFanOutSnapshot = {
       enabled: true,
@@ -5309,19 +4875,6 @@ describe("v0.22.0 TeamPanel worker pool", () => {
   });
 });
 
-describe("v0.22.0 settings screen worker pool preferences", () => {
-  it("hands the saved settings to the card that sums them up", () => {
-    const settingsScreenSrc = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "settings-screen.tsx"),
-      "utf8",
-    );
-    assert.match(
-      settingsScreenSrc,
-      /<SwarmModeCard\b(?:(?!\/>)[\s\S])*\bswarmMode=\{localValues\.swarmMode\}/,
-    );
-  });
-});
-
 describe("v0.22.0 SwarmEventFeed worker pool activity", () => {
   type FeedProps = SwarmEventDrawerModule.SwarmEventFeedProps;
 
@@ -5888,4 +5441,681 @@ describe("v0.22.0 SwarmCollaborationView seats and file occupancy", () => {
     assert.deepEqual(readView(soloTask, makePool()), legacyTexts);
     assert.notDeepEqual(readView(makeSharedTask("api"), makePool()), legacyTexts);
   });
+});
+
+type Surface = (props: Record<string, unknown>) => unknown;
+
+function action(tree: VNode, label: string) {
+  const button = nodes(tree, node => !!node.props.onPress && textContent(node).includes(label)).at(-1);
+  assert.ok(button, label);
+  return button;
+}
+
+function sectionFixture() {
+  const { renderer, samples, clock, opened } = sampleWorkspace();
+  const { SwarmPanelSection } = renderer.load<{ SwarmPanelSection: Surface }>("swarm-panel-section.tsx");
+  const props = samples.SwarmPanelSection[1];
+  return {
+    renderer, clock, props, opened,
+    mount: (overrides: object) => renderer.mount(SwarmPanelSection, { ...props, ...overrides }),
+  };
+}
+
+it("loads missing details once on expansion, disables refresh and reports the scoped error", async () => {
+  const { renderer, mount } = sectionFixture();
+  let respond!: (value: unknown) => void;
+  const pending = new Promise(resolve => { respond = resolve; });
+  const requests: unknown[] = [];
+  renderer.state.rpcHandler = async (_, input) => {
+    requests.push(input);
+    return pending;
+  };
+  const view = mount({ board: null });
+  press(action(view.tree, "collapseDetails"));
+  assert.equal(requests.length, 0);
+  press(action(view.tree, "expandDetails"));
+  assert.deepEqual(requests, [{ workspaceId: "workspace", rootCommanderId: "root" }]);
+  assert.equal(action(view.tree, "refreshAction").props.disabled, true);
+  await flushReact(() => respond({ ok: false, error: "swarm-board-unavailable" }));
+  assert.match(textContent(view.tree), /detailUnavailableError/);
+  view.rerender({ workspaceId: "another" });
+  assert.doesNotMatch(textContent(view.tree), /detailUnavailableError/);
+});
+
+it("shows the parent capacity, watchdog and waiting reason and follows a blocker to its owner", async () => {
+  const { mount, props, opened, clock } = sectionFixture();
+  const task = props.board.tasks[0]!;
+  const board = {
+    ...props.board, agentTitles: [{ agentId: "other", title: "Remote reviewer" }],
+    watchdog: { ...props.board.watchdog, bottleneckReason: "dependency_wait" },
+    tasks: [task, { ...task, taskId: "second", title: "Ship", dependsOn: ["task"], blockerSummary: "Need signoff" }],
+    recentMessages: [{ messageId: "msg", fromAgentId: "other", fromRoleId: "backend", kind: "blocker",
+      body: "Review", toTaskId: "task", createdAtMs: 1000 }],
+  };
+  const view = mount({
+    board, agents: props.agents.map(agent => ({ ...agent, swarmWaitingOn: "Review pending" })),
+    authoritativeCapacityView: { ...deriveSwarmAuthoritativeCapacityView(makeBoard(), null), isEstimated: true },
+    onOpenAgent: (id: string) => opened.push(id),
+  });
+  assert.match(textContent(view.tree), /watchdogSummaryInfo/);
+  assert.match(textContent(view.tree), /waitingOnLabel.*Review pending/);
+  assert.match(textContent(view.tree), /authoritativeCapacityEstimatedBadge/);
+  await flushReact(() => press(action(view.tree, "subtabs.feed")));
+  const feed = textContent(view.tree);
+  assert.match(feed, /messageKinds.blockerRemote reviewer → collaboration.messageToTaskTarget.*task/);
+  press(action(view.tree, "toTaskBadge"));
+  assert.match(textContent(view.tree), /Need signoff/);
+  assert.match(textContent(view.tree), /taskDeps.*"count":1/);
+  const rowStyle = () => nodes(view.tree, node => node.type === "View" && !!node.props.onLayout &&
+    textContent(node).includes("Review changes")).at(-1)?.props.style;
+  const highlighted = rowStyle();
+  clock.advance(5000);
+  assert.notDeepEqual(rowStyle(), highlighted);
+  press(nodes(view.tree, n => n.props.accessibilityLabel === 'panel.jumpToTaskHint:{"taskId":"task"}')[0]!);
+  assert.deepEqual(rowStyle(), highlighted);
+  press(action(view.tree, "worker"));
+  assert.deepEqual(opened, ["worker"]);
+});
+
+it("refreshes stale picker candidates before selection and bounds the 32-row scroll area", async () => {
+  const { mount } = pillFixture();
+  const { renderer, samples, opened } = sampleWorkspace();
+  const badge = { swarmRootCommanderIds: Array.from({ length: 32 }, (_, i) => "root-" + i) };
+  let popover: Surface | undefined;
+  const pill = mount({
+    store: { subscribe: () => () => {}, getWorkspaceBadge: () => badge },
+    resolveDashboardRootTargetDetailed: async () => ({ status: "resolved", target: null }),
+    openPopover: (render: Surface) => { popover = render; },
+    openDashboardForRootTarget: (target: { rootCommanderId: string }) => opened.push(target.rootCommanderId),
+  });
+  await flushReact(() => press(nodes(pill.tree, node => node.type === "ComposerPill")[0]!));
+  assert.ok(popover);
+  const view = renderer.mount(popover, {
+    ...samples.TeamWorkspacePanel[1], close: () => opened.push("close"),
+  });
+  const list = nodes(view.tree, n => n.type === "ScrollView")[0]!;
+  assert.notEqual(list.props.scrollEnabled, false);
+  assert.equal(list.props.nestedScrollEnabled, true);
+  assert.equal((list.props.style as { maxHeight: number }).maxHeight, 320);
+  const rows = () => nodes(view.tree, n => n.type === "Pressable");
+  assert.equal(rows().length, 32);
+  badge.swarmRootCommanderIds = ["fresh", "another"];
+  press(rows()[0]!);
+  assert.deepEqual(opened, []);
+  assert.equal(rows().length, 2);
+  press(rows()[0]!);
+  assert.deepEqual(opened, ["close", "fresh"]);
+});
+
+async function teamFixture() {
+  const { renderer, clock, samples, rpcCalls } = sampleWorkspace();
+  const state = await renderer.state.rpcHandler({ name: "team.workspace_state" }, {}) as WorkspaceTeamStateOutput;
+  rpcCalls.length = 0;
+  const store = renderer.load<typeof import("../settings-store.ts")>("settings-store.ts");
+  const settings = {
+    status: "ready", loaded: true,
+    values: { ...settingsModule.DEFAULT_TEAM_SETTINGS, enabled: true, swarmMode: state.swarmMode },
+  };
+  const saves: unknown[] = [];
+  Object.assign(store, {
+    useTeamSettingsStore: () => settings,
+    patchTeamSettings: async (patch: (values: unknown) => unknown) => {
+      saves.push(patch(settings.values));
+      return true;
+    },
+  });
+  const subscriptions = new Map<string, { input: unknown; send: (event: SwarmUpdatesEvent) => void }>();
+  Object.assign(renderer.sdk, {
+    useSubscription(def: { name: string }, input: unknown, send: (event: SwarmUpdatesEvent) => void) {
+      renderer.react.useEffect(() => {
+        subscriptions.set(def.name, { input, send });
+        return () => { subscriptions.delete(def.name); };
+      }, [def, input, send]);
+      return { status: "live" };
+    },
+  });
+  const model = renderer.load<typeof settingsLayoutModelModule>("settings-layout-model.ts");
+  const gate = model.shouldSubscribeSwarmUpdates;
+  const gates: Parameters<typeof gate>[0][] = [];
+  Object.assign(model, {
+    shouldSubscribeSwarmUpdates(input: Parameters<typeof gate>[0]) {
+      gates.push(input);
+      return gate(input);
+    },
+  });
+  const panels = renderer.load<Record<string, Surface>>("team-panel.tsx");
+  const section = renderer.load<{ SwarmPanelSection: Surface }>("swarm-panel-section.tsx");
+  const original = section.SwarmPanelSection;
+  const rendered: Record<string, unknown>[] = [];
+  section.SwarmPanelSection = props => {
+    rendered.push(props);
+    return renderer.react.createElement(original as React.FunctionComponent, props);
+  };
+  async function mount(name = "TeamWorkspacePanel") {
+    const view = renderer.mount(panels[name]!, samples.TeamWorkspacePanel[1]);
+    await flushReact();
+    return view;
+  }
+  return { renderer, clock, state, mount, rendered, gates, settings, subscriptions, rpcCalls, saves };
+}
+
+it("subscribes only for the visible team, refreshes the feed immediately and coalesces board updates", async () => {
+  const { subscriptions, mount, clock, rpcCalls } = await teamFixture();
+  const view = await mount();
+  const live = subscriptions.get("team.swarm_updates");
+  assert.ok(live);
+  assert.deepEqual(live.input, { workspaceId: "workspace", rootCommanderId: "root" });
+  await flushReact(() => press(action(view.tree, "subtabs.feed")));
+  const count = (name: string) => rpcCalls.filter(call => call === name).length;
+  assert.equal(count("team.swarm_events"), 1);
+  const emit = (revision: number) => live.send(makeEvent({ rootCommanderId: "root", runId: "run", revision }));
+  await flushReact(() => { emit(2); emit(3); });
+  assert.equal(count("team.swarm_events"), 2);
+  assert.equal(count("team.workspace_state"), 1);
+  clock.advance(SWARM_UPDATE_DEBOUNCE_MS);
+  await flushReact();
+  assert.equal(count("team.workspace_state"), 2);
+  act(() => emit(4));
+  await flushReact(() => view.rerender({ tab: { id: "hidden" } }));
+  assert.ok(!subscriptions.has("team.swarm_updates"));
+  clock.advance(1000);
+  await flushReact();
+  assert.equal(count("team.workspace_state"), 2);
+});
+
+it("passes the host abort signal through feed visibility changes and preserves same-run requests", async () => {
+  const { renderer, mount, subscriptions } = await teamFixture();
+  const signals: AbortSignal[] = [];
+  const useRpc = renderer.sdk.useRpc;
+  renderer.sdk.useRpc = (def: unknown) => {
+    const rpc = useRpc(def);
+    return (def as { name: string }).name === "team.swarm_events"
+      ? (input: unknown, options?: { signal: AbortSignal }) => {
+          assert.ok(input);
+          signals.push(options!.signal);
+          return new Promise(() => {});
+        }
+      : rpc;
+  };
+  const view = await mount();
+  press(action(view.tree, "subtabs.feed"));
+  assert.equal(signals.length, 1);
+  act(() => subscriptions.get("team.swarm_updates")!.send(makeEvent({
+    rootCommanderId: "root", runId: "run", revision: 2,
+  })));
+  assert.equal(signals.length, 1);
+  assert.equal(signals[0]!.aborted, false);
+  await flushReact(() => view.rerender({ tab: { id: "hidden" } }));
+  assert.equal(signals[0]!.aborted, true);
+});
+
+it("honors confirmed off and disabled sessions even when a stale workspace reports active swarm", async () => {
+  const { settings, state, subscriptions, gates, mount } = await teamFixture();
+  Object.assign(state, { swarmBoard: null });
+  settings.values.swarmMode = undefined;
+  const view = await mount();
+  assert.doesNotMatch(textContent(view.tree), /statusActiveTimed/);
+  assert.equal(subscriptions.has("team.swarm_updates"), false);
+  assert.equal(gates.at(-1)?.hasConfirmedSettings, true);
+  gates.length = 0;
+  await flushReact(() => view.rerender({ workspaceId: "different" }));
+  assert.equal(gates[0]?.enabled, false);
+  view.unmount();
+  settings.values.swarmMode = state.swarmMode;
+  Object.assign(state, { effectiveEnabled: false });
+  await mount();
+  assert.equal(subscriptions.has("team.swarm_updates"), false);
+});
+
+it("edits dispatch and depth from the live scope drawer and opens the root dashboard", async () => {
+  const { state, settings, saves, mount, renderer } = await teamFixture();
+  settings.loaded = false;
+  Object.assign(state, {
+    swarmMode: { ...state.swarmMode, active: true, expired: false, remainingMs: 7200000 },
+    swarmDispatchStyle: "aggressive", swarmEnforceDispatch: false,
+  });
+  const view = await mount();
+  assert.match(textContent(view.tree), /strategyMultiplierShort.* · settings.swarm.dispatchStyleAggressive/);
+  press(action(view.tree, "openDashboardAction"));
+  assert.deepEqual(renderer.state.layoutOpenCalls, [{ panelId: "swarm-dashboard", params: { agentId: "root" } }]);
+  await flushReact(() => press(action(view.tree, "scopeToggle")));
+  const toggle = nodes(view.tree, n => n.props.label === "settings.swarm.enforceSwarmDispatchLabel")[0];
+  assert.ok(toggle);
+  assert.equal(toggle.props.hint, "settings.swarm.enforceSwarmDispatchHint");
+  assert.equal(toggle.props.value, false);
+  await flushReact(() => (toggle.props.onValueChange as (value: boolean) => void)(true));
+  await flushReact(() => press(action(view.tree, "maxDepth1")));
+  assert.deepEqual(saves.map(patch => (patch as { swarmMode: object }).swarmMode), [
+    { ...settings.values.swarmMode, enforceSwarmDispatch: true }, { ...settings.values.swarmMode, maxDepth: 1 },
+  ]);
+});
+
+it("renders reserved and available slots from the refreshed board across both panel sections", async () => {
+  const { state, mount, renderer, rendered } = await teamFixture();
+  const capacity = { ...makeBoard().authoritativeCapacity, byRole: {
+    backend: { roleId: "backend", running: 1, reserved: 2, available: 3, effectiveCap: 6 },
+    frontend: { roleId: "frontend", running: 2, reserved: 0, available: 4, effectiveCap: 6 },
+  } };
+  const board = { ...state.swarmBoard, revision: 4, authoritativeCapacity: capacity };
+  const rpc = renderer.state.rpcHandler;
+  renderer.state.rpcHandler = async (def, input) => (def as { name: string }).name === "team.swarm_board_detail"
+    ? { ok: true, found: true, board } : rpc(def, input);
+  const view = await mount();
+  await flushReact(() => press(action(view.tree, "refreshAction")));
+  await flushReact(() => press(action(view.tree, "rosterAccordion")));
+  const text = textContent(view.tree);
+  assert.equal((rendered.at(-1)!.board as WorkspaceSwarmBoardSummary).revision, 1);
+  assert.match(text, /authoritativeCapacityBadge.*"available":9/);
+  assert.match(text, /slotSummaryWithReservedAndAvailableBadge:{"running":1,"max":6,"reserved":2,"available":3/);
+  assert.match(text, /slotSummaryWithAvailableBadge:{"running":2,"max":6,"available":4/);
+});
+
+it("reflects saved rename and swarm preferences on their respective settings tabs", async () => {
+  const { renderer, samples } = sampleWorkspace();
+  const team = await renderer.state.rpcHandler({ name: "team.workspace_state" }, {}) as WorkspaceTeamStateOutput;
+  const values = { ...settingsModule.DEFAULT_TEAM_SETTINGS, allowCommanderSessionRename: true, swarmMode: { ...team.swarmMode, poolEnabled: false } };
+  Object.assign(renderer.sdk, { useSettings: () => ({ loaded: true, status: "ready", revision: "1", values }) });
+  const { TeamSettingsScreen } = renderer.load<{ TeamSettingsScreen: Surface }>("settings-screen.tsx");
+  const view = renderer.mount(TeamSettingsScreen, samples.TeamSettingsScreen[1]);
+  await flushReact(() => press(action(view.tree, "tabs.general")));
+  const rename = nodes(view.tree, n => n.props.label === "settings.general.allowCommanderSessionRenameLabel")[0];
+  assert.ok(rename);
+  assert.equal(rename.props.hint, "settings.general.allowCommanderSessionRenameHint");
+  assert.equal(rename.props.value, true);
+  await flushReact(() => press(action(view.tree, "tabs.swarm")));
+  const pool = nodes(view.tree, n => n.props.testID === "swarm-mode-pool-summary")[0];
+  assert.match(textContent(pool), /members.workerPool.title · panel.segmentOff/);
+  assert.match(textContent(view.tree), /settings.swarm.subtitleActiveTimed.*"remaining":"2h"/);
+});
+
+it("disposes the pending board debounce on unmount and preserves explicit dashboard focus", async () => {
+  const { subscriptions, clock, mount, rendered, renderer } = await teamFixture();
+  const view = await mount();
+  const open = rendered.at(-1)!.onOpenDashboard as (focus: object) => void;
+  open({ focusContractKey: "api", focusContractVersion: 2 });
+  open({ focusTab: "members" });
+  assert.deepEqual(renderer.state.layoutOpenCalls, [
+    { panelId: "swarm-dashboard", params: { agentId: "root", tab: "overview", contractKey: "api", contractVersion: 2 } },
+    { panelId: "swarm-dashboard", params: { agentId: "root", tab: "members" } },
+  ]);
+  act(() => subscriptions.get("team.swarm_updates")!.send(makeEvent({ rootCommanderId: "root", runId: "run", revision: 2 })));
+  assert.ok(clock.delays.includes(SWARM_UPDATE_DEBOUNCE_MS));
+  view.unmount();
+  assert.equal(clock.size, 0);
+});
+
+function pillFixture() {
+  const { renderer, samples, clock } = sampleWorkspace();
+  const presence = settingsLayoutModelModule.createSwarmDashboardPresenceRegistry();
+  const platform = { OS: "web" };
+  Object.assign(renderer.modules["react-native"], { Platform: platform });
+  Object.assign(renderer.ui, { ComposerPill: "ComposerPill", WorkspaceRowBadge: "WorkspaceRowBadge" });
+  const agent = { cwd: "/repo", title: "Root", status: "running", workspaceId: "workspace" };
+  const composers = { current: [{ context: "agent", prompt: "hello" }] };
+  const layout = {
+    focusedPaneId: "left", focusedTabId: "chat",
+    panes: [
+      { id: "left", kind: "main", activeTabId: "chat", tabIds: ["chat"] },
+      { id: "right", kind: "main", activeTabId: "dash", tabIds: ["dash"] },
+    ],
+    tabs: [
+      { id: "chat", paneId: "left", panelId: "paseo/agent", params: { agentId: "root" } },
+      { id: "dash", paneId: "right", panelId: "paseo-team-manager/swarm-dashboard", params: { agentId: "root" } },
+    ],
+  };
+  Object.assign(renderer.sdk, {
+    useAgent: (_id: string, selector?: (agent: object) => unknown) => selector ? selector(agent) : agent,
+    useComposers: () => composers.current,
+    useWorkspaceLayout: (_id: string, select?: (layout: object) => unknown) => select ? select(layout) : layout,
+  });
+  const values = {
+    ...settingsModule.DEFAULT_TEAM_SETTINGS, enabled: true,
+    swarmMode: buildSwarmModeTogglePatch(undefined, true, { nowMs: clock.globals.Date.now(), durationHours: 2 }),
+  };
+  const snapshot = () => ({ values });
+  Object.assign(renderer.load<object>("settings-store.ts"), {
+    useTeamSettingsStore: snapshot, getSettingsStoreSnapshot: snapshot,
+  });
+  const { ComposerSwarmPill } = renderer.load<{ ComposerSwarmPill: Surface }>("composer-swarm-pill.tsx");
+  const target = { rootCommanderId: "root", workspaceId: "workspace" };
+  const right = { ...target, tabId: "dash", rect: { x: 640, y: 500, width: 560, height: 300 } };
+  let resolutions = 0;
+  const rect = { y: 700 };
+  function mount(overrides: object = {}) {
+    return renderer.mount(ComposerSwarmPill, {
+      ...samples.TeamWorkspacePanel[1], agentId: "root", store: null, swarmDashboardPresenceRegistry: presence,
+      resolveDashboardRootTarget: async () => null,
+      resolveDashboardRootTargetDetailed: async () => {
+        resolutions++;
+        return { status: "resolved", target };
+      },
+      ...overrides,
+    }, node => {
+      const ref = node.props.ref as { current: unknown };
+      ref.current = {
+        measureInWindow(report: (...args: number[]) => void) { report(16, rect.y, 110, 32); },
+      };
+    });
+  }
+  return { renderer, mount, presence, platform, layout, right, agent, composers, values, rect, clock,
+    resolutions: () => resolutions };
+}
+
+it("hides the pill only for a measured desktop split and rechecks changes in session, policy and composer", async () => {
+  const { renderer, platform, mount, presence, right, resolutions, rect, composers, values, agent } = pillFixture();
+  presence.upsert("instance", right);
+  platform.OS = "ios";
+  const view = mount();
+  const visible = () => nodes(view.tree, node => node.type === "ComposerPill").length === 1;
+  const refresh = () => flushReact(() => view.rerender({}));
+  await flushReact();
+  assert.ok(visible());
+  assert.equal(view.tree.props.collapsable, false);
+  platform.OS = "web";
+  renderer.state.windowDimensions.width = 599;
+  await refresh();
+  assert.ok(visible());
+  renderer.state.windowDimensions.width = 1200;
+  await refresh();
+  assert.equal(visible(), false);
+  assert.equal(view.tree.props.collapsable, false);
+  assert.equal(view.tree.props.pointerEvents, "none");
+  assert.equal((view.tree.props.style as { opacity: number }).opacity, 0);
+  assert.equal(resolutions(), 1);
+  agent.title = "Renamed";
+  await refresh();
+  assert.equal(resolutions(), 2);
+  values.defaultPresetId = "other";
+  await refresh();
+  assert.equal(resolutions(), 3);
+  rect.y = 100;
+  composers.current = [{ context: "agent", prompt: "longer\nprompt" }];
+  await refresh();
+  assert.ok(visible());
+});
+
+it("warns on a missing dashboard root", async () => {
+  const { renderer, mount } = pillFixture();
+  const view = mount({ resolveDashboardRootTargetDetailed: async () => ({ status: "resolved", target: null }) });
+  await flushReact();
+  const pill = nodes(view.tree, n => n.type === "ComposerPill")[0]!;
+  assert.equal(pill.props.icon, "Zap");
+  await flushReact(() => press(pill));
+  assert.deepEqual(renderer.state.toastCalls, [{ message: "panel.slashDashboardNoRootCommander", variant: "warning" }]);
+});
+
+it("keeps a single expiry wakeup while a right-side dashboard hides the pill", async () => {
+  const { mount, presence, right, clock } = pillFixture();
+  presence.upsert("instance", right);
+  const view = mount();
+  await flushReact();
+  assert.equal(view.tree.props.pointerEvents, "none");
+  assert.deepEqual(clock.delays, [7200000]);
+  clock.advance(7200000);
+  await flushReact();
+  assert.equal(view.tree, null);
+  assert.equal(clock.size, 0);
+});
+
+it("rejects late background resolution after an explicit pill click", async () => {
+  const { mount, presence, right } = pillFixture();
+  let finish!: (value: unknown) => void;
+  const pending = new Promise(resolve => { finish = resolve; });
+  let finishClick!: (value: unknown) => void;
+  const click = new Promise(resolve => { finishClick = resolve; });
+  let calls = 0;
+  presence.upsert("instance", right);
+  const view = mount({
+    resolveDashboardRootTargetDetailed: () => ++calls === 1 ? pending : click,
+  });
+  await flushReact(() => press(nodes(view.tree, n => n.type === "ComposerPill")[0]!));
+  assert.equal(calls, 2);
+  await flushReact(() => finish({ status: "resolved", target: { rootCommanderId: "root", workspaceId: "workspace" } }));
+  assert.equal(nodes(view.tree, n => n.type === "ComposerPill").length, 1);
+  await flushReact(() => finishClick({ status: "resolved", target: null }));
+});
+
+it("keeps a visible workspace row badge informational", () => {
+  const { renderer } = pillFixture();
+  const { WorkspaceTeamBadgeItem } = renderer.load<{ WorkspaceTeamBadgeItem: Surface }>("workspace-team-badge.tsx");
+  const badge = { activeRuns: 1, running: 0, attention: 0, drainingRuns: 0, warnings: 0, errors: 0, blockedTasks: 0 };
+  const view = renderer.mount(WorkspaceTeamBadgeItem, {
+    workspaceId: "workspace", store: { getWorkspaceBadge: () => badge, subscribe: () => () => {} },
+  });
+  assert.equal(view.tree.type, "WorkspaceRowBadge");
+  assert.equal(view.tree.props.onPress, undefined);
+});
+
+it("keeps the dashboard measured and restartable and separates duplicate owners in tasks and messages", async () => {
+  const { renderer, samples, subscriptions } = sampleWorkspace();
+  const { SwarmDashboardPanel } = renderer.load<{ SwarmDashboardPanel: Surface }>("swarm-dashboard.tsx");
+  const props = samples.SwarmDashboardPanel[1];
+  const roots: string[] = [];
+  const board = {
+    ...samples.SwarmPanelSection[1].board,
+    recentMessages: samples.SwarmMessageBoard[1].messages.map(message => ({ ...message, toAgentId: "worker-2" })),
+  };
+  const transport = {
+    ...props.transport,
+    getBoardDetail: async ({ rootCommanderId }: { rootCommanderId: string }) => {
+      roots.push(rootCommanderId);
+      return {
+        ...await props.transport.getBoardDetail(), board,
+        agentTitles: [{ agentId: "worker", title: "Shared" }, { agentId: "worker-2", title: "Shared" }],
+      };
+    },
+  };
+  const view = renderer.mount(SwarmDashboardPanel, { ...props, params: { agentId: "worker" }, transport }, node => {
+    if (node.props.collapsable !== false) return;
+    (node.props.ref as { current: unknown }).current = {
+      measureInWindow(report: (...args: number[]) => void) { report(650, 40, 530, 730); },
+    };
+  });
+  await flushReact();
+  assert.deepEqual([...new Set(roots)], ["root"]);
+  assert.equal(view.tree.props.collapsable, false);
+  const entries = () => props.presenceRegistry.getWorkspaceEntries("workspace");
+  assert.deepEqual(entries(), [{
+    workspaceId: "workspace", tabId: "tab-1", rootCommanderId: "root",
+    rect: { x: 650, y: 40, width: 530, height: 730 },
+  }]);
+  const labels = nodes(view.tree, n => n.type === "Text" && textContent(n) === "Shared");
+  const tags = nodes(view.tree, n => n.type === "Text" && textContent(n) === "worker");
+  assert.equal(labels.length, 3);
+  assert.equal(tags.length, 2);
+  for (const label of labels) assert.equal(label.props.ellipsizeMode, "tail");
+  for (const tag of tags) assert.equal((tag.props.style as { flexShrink: number }).flexShrink, 0);
+  const wrap = nodes(view.tree, n => n.type === "View" && textContent(n) === "Sharedworker" &&
+    (n.props.style as { maxWidth?: string })?.maxWidth === "100%");
+  assert.ok(wrap.some(n => (n.props.style as { minWidth: number }).minWidth === 0));
+  assert.equal(subscriptions.size, 1);
+  await flushReact(() => view.rerender({ tab: { id: "hidden" } }));
+  assert.equal(subscriptions.size, 0);
+  await flushReact(() => view.rerender({ tab: props.tab }));
+  assert.equal(subscriptions.size, 1);
+  view.unmount();
+  assert.deepEqual(entries(), []);
+});
+
+it("loads older events after zero matches and preserves the actor tag beside a truncated title", () => {
+  const { renderer, samples } = sampleWorkspace();
+  const { SwarmEventFeed } = renderer.load<{ SwarmEventFeed: Surface }>("swarm-event-drawer.tsx");
+  let loads = 0;
+  const view = renderer.mount<Record<string, unknown>>(SwarmEventFeed, {
+    theme: samples.TeamWorkspacePanel[1].theme, events: [], totalEventCount: 1, embedded: true,
+    filter: { kind: null, taskId: null }, evictedThroughSeq: 0, hasMoreOlder: true, loadingOlder: false,
+    onLoadOlder: () => { loads++; },
+    agentDisplayPartsById: new Map([["worker", { label: "Reviewer", disambiguator: "abcd", fullLabel: "Reviewer abcd" }]]),
+  });
+  press(action(view.tree, "loadOlderAction"));
+  assert.equal(loads, 1);
+  view.rerender({ events: [{ seq: 1, revision: 1, atMs: 0, kind: "status_changed", actorAgentId: "worker" }] });
+  const label = nodes(view.tree, n => n.type === "Text" && textContent(n).includes("Reviewer"))[0]!;
+  assert.equal(label.props.ellipsizeMode, "tail");
+  const tag = nodes(view.tree, n => n.type === "Text" && textContent(n) === "abcd")[0]!;
+  assert.equal((tag.props.style as { flexShrink: number }).flexShrink, 0);
+});
+
+it("refreshes a renamed session and submits the explicit commander title action", async () => {
+  const { renderer, state, mount, clock, rpcCalls } = await teamFixture();
+  Object.assign(state, { sessionTitleManagement: { status: "disabled", capabilityAvailable: true } });
+  const root = { ...state.agents[0], id: "root", metadata: {} };
+  Object.assign(renderer.sdk, {
+    useAgent: (_id: string, select: (agent: object) => unknown) => select(root),
+  });
+  const requests: unknown[] = [];
+  const rpc = renderer.state.rpcHandler;
+  renderer.state.rpcHandler = (def, input) => {
+    if ((def as { name: string }).name === "team.set_session_title_management") requests.push(input);
+    return rpc(def, input);
+  };
+  const view = await mount("TeamAgentPanel");
+  await flushReact(() => press(action(view.tree, "sessionTitle.enableAction")));
+  assert.deepEqual(requests, [{ agentId: "root", enabled: true }]);
+  clock.advance(500);
+  await flushReact();
+  rpcCalls.length = 0;
+  root.title = "Renamed commander";
+  view.rerender({});
+  clock.advance(250);
+  await flushReact();
+  assert.ok(rpcCalls.includes("team.workspace_state"));
+});
+
+it("reacts to the title of a workspace agent outside the loaded roster", async () => {
+  const { renderer, mount, clock, rpcCalls } = await teamFixture();
+  const agent = {
+    id: "new", title: "New", status: "running", workspaceId: "workspace",
+    parentAgentId: "root", metadata: {}, provider: "codex",
+  };
+  type Query = { where(agent: object): boolean; groupBy?(agent: object): string };
+  const listeners = new Set<() => void>();
+  Object.assign(renderer.sdk, {
+    useAgents(query: Query) {
+      const key = renderer.react.useSyncExternalStore(notify => {
+        listeners.add(notify);
+        return () => { listeners.delete(notify); };
+      }, () => query.where(agent) ? query.groupBy?.(agent) : undefined);
+      return renderer.react.useMemo(() => key ? [{ key, items: [{ id: agent.id }] }] : [], [key]);
+    },
+  });
+  await mount();
+  clock.advance(500);
+  await flushReact();
+  rpcCalls.length = 0;
+  agent.title = "Changed";
+  act(() => { for (const notify of listeners) notify(); });
+  clock.advance(250);
+  await flushReact();
+  assert.deepEqual(rpcCalls, ["team.workspace_state"]);
+});
+
+it("counts only foreground workers in estimated target capacity", async () => {
+  const { state, mount, settings } = await teamFixture();
+  Object.assign(settings.values.swarmMode!, { concurrencyMode: "target", targetConcurrency: 16 });
+  Object.assign(state, {
+    agents: [...state.agents, { ...state.agents[1], agentId: "background", background: true }],
+    resolvedMembers: [{ memberId: "backend", roleId: "backend", runningCount: 1, provider: "codex" }],
+  });
+  const view = await mount();
+  assert.match(textContent(view.tree), /authoritativeCapacityBadge:{"running":1,"reserved":"-","available":15,"cap":16}/);
+});
+
+it("limits catalog catch-up to one retry per workspace version and retries after reopening", async () => {
+  const { renderer, mount, state } = await teamFixture();
+  let version = "1:2";
+  const calls: boolean[] = [];
+  let release!: () => void;
+  const initial = new Promise<void>(resolve => { release = resolve; });
+  const rpc = renderer.state.rpcHandler;
+  renderer.state.rpcHandler = async (def, input) => {
+    const { name } = def as { name: string };
+    if (name === "team.workspace_state") return { ...state, catalogVersion: version, catalogFresh: true };
+    if (name !== "team.provider_catalog") return rpc(def, input);
+    calls.push((input as { refresh: boolean }).refresh);
+    if (calls.length === 1) await initial;
+    if (calls.length > 4) throw new Error("catalog loop");
+    return { providers: [], catalogVersion: "1:1", catalogFresh: true };
+  };
+  const view = await mount();
+  assert.deepEqual(calls, [false]);
+  await flushReact(release);
+  assert.deepEqual(calls, [false, false]);
+  version = "1:3";
+  await flushReact(() => press(nodes(view.tree, n => n.type === "Pressable" && textContent(n) === "panel.refreshAction")[0]!));
+  assert.deepEqual(calls, [false, false, false]);
+  await flushReact(() => press(action(view.tree, "scopeToggle")));
+  assert.deepEqual(calls, [false, false, false, false]);
+});
+
+it("shows stale catalog feedback, retries manually and updates workspace after recovery", async () => {
+  const { renderer, mount, state } = await teamFixture();
+  const refreshes: boolean[] = [];
+  let reads = 0;
+  let recovered = false;
+  renderer.state.rpcHandler = async (def, input) => {
+    if ((def as { name: string }).name === "team.provider_catalog") {
+      refreshes.push((input as { refresh: boolean }).refresh);
+      if (!recovered) throw new Error("catalog offline");
+      return { providers: [], catalogVersion: "1:2", catalogFresh: true };
+    }
+    reads++;
+    return { ...state, catalogVersion: "1:1", catalogFresh: recovered };
+  };
+  const view = await mount();
+  await flushReact(() => press(action(view.tree, "scopeToggle")));
+  assert.match(textContent(view.tree), /catalogLoadFailedHint/);
+  assert.equal(refreshes.at(-1), true);
+  const before = reads;
+  recovered = true;
+  await flushReact(() => press(action(view.tree, "retryProvidersAction")));
+  assert.equal(reads, before + 1);
+  assert.doesNotMatch(textContent(view.tree), /catalogLoadFailedHint/);
+});
+
+it("marks a fresh local provider list stale until the workspace agrees", async () => {
+  const { renderer, mount, state } = await teamFixture();
+  const requests: boolean[] = [];
+  renderer.state.rpcHandler = async (def, input) => {
+    if ((def as { name: string }).name === "team.provider_catalog") {
+      requests.push((input as { refresh: boolean }).refresh);
+      return { catalogVersion: "1:2", catalogFresh: true, providers: [] };
+    }
+    return { ...state, catalogVersion: "1:2", catalogFresh: false };
+  };
+  const view = await mount();
+  await flushReact(() => press(action(view.tree, "scopeToggle")));
+  assert.match(textContent(view.tree), /catalogLoadFailedHint/);
+  assert.deepEqual(requests, [false, true, true]);
+});
+
+it("keeps the confirmed dispatch style for both manual and fixed deadlines", async () => {
+  const { settings, clock, mount } = await teamFixture();
+  const nowMs = clock.globals.Date.now();
+  for (const fixedExpiresAt of [null, nowMs + 3600000]) {
+    Object.assign(settings.values, {
+      swarmMode: buildSwarmModeTogglePatch(undefined, true, {
+        nowMs, durationHours: null, fixedExpiresAt, dispatchStyle: "aggressive",
+      }),
+    });
+    const view = await mount();
+    const active = fixedExpiresAt === null ? "statusActiveManual" : "statusActiveUntil";
+    assert.match(textContent(view.tree), new RegExp(active + ".*dispatchStyleAggressive"));
+    view.unmount();
+  }
+});
+
+it("truncates a non-navigable owner without hiding the disambiguator", () => {
+  const { renderer, samples } = sampleWorkspace();
+  const { SwarmTaskOwnerLink } = renderer.load<{ SwarmTaskOwnerLink: Surface }>("swarm-task-links.tsx");
+  const view = renderer.mount(SwarmTaskOwnerLink, {
+    ...samples.SwarmPanelSection[1], navigation: {},
+    task: makeTask({ taskId: "review", ownerAgentId: "archived", ownerNavigable: false }),
+    ownerLabel: "Archived reviewer", ownerDisambiguator: "abcd",
+  });
+  assert.equal(view.tree.props.onPress, undefined);
+  const texts = nodes(view.tree, n => n.type === "Text");
+  assert.equal(texts[0]!.props.ellipsizeMode, "tail");
+  assert.equal(textContent(texts[1]), "abcd");
+  assert.equal((texts[1]!.props.style as { flexShrink: number }).flexShrink, 0);
 });

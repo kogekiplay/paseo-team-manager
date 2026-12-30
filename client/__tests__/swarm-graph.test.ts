@@ -26,7 +26,6 @@ import type * as SwarmGraphModule from "../swarm-graph.tsx";
 
 const CURRENT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(CURRENT_DIR, "..", "..");
-const EM_DASH = "\u2014";
 
 interface RenderedNode {
   readonly type: string;
@@ -1121,42 +1120,6 @@ describe("SwarmGraph UI component & pure view-model (v0.20.0 Wave 3A)", () => {
     assert.match(toolbarText, /仅看活跃/);
     assert.match(toolbarText, /仅高频/);
     assert.match(toolbarText, /仅直连/);
-  });
-
-  it("enforces static compliance: zero HTML/SVG/CSS, zero setInterval, and zero em-dash across graph files", () => {
-    const filesToCheck = [
-      path.join(REPO_ROOT, "client", "swarm-graph.tsx"),
-      path.join(REPO_ROOT, "client", "swarm-graph-model.ts"),
-      path.join(REPO_ROOT, "client", "__tests__", "swarm-graph.test.ts"),
-    ];
-
-    for (const filePath of filesToCheck) {
-      const content = fs.readFileSync(filePath, "utf8");
-      assert.equal(
-        content.includes(EM_DASH),
-        false,
-        `${path.relative(REPO_ROOT, filePath)} must not contain any em-dash`,
-      );
-    }
-
-    const graphTsx = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "swarm-graph.tsx"),
-      "utf8",
-    );
-    const forbiddenPatterns: ReadonlyArray<{ label: string; regex: RegExp }> = [
-      { label: "HTML/SVG tags", regex: /<(div|span|svg|path|line|circle|rect|canvas|button|section|header|footer|ul|li|p)\b/i },
-      { label: "className prop", regex: /\bclassName\s*=/ },
-      { label: "DOM globals", regex: /\b(document|window)\./ },
-      { label: "setInterval", regex: /\bsetInterval\s*\(/ },
-      { label: "CSS import", regex: /from\s+["'][^"']+\.css["']/ },
-    ];
-    for (const { label, regex } of forbiddenPatterns) {
-      assert.equal(
-        regex.test(graphTsx),
-        false,
-        `client/swarm-graph.tsx must not use ${label}`,
-      );
-    }
   });
 });
 

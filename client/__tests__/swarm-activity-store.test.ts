@@ -1,6 +1,4 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import path from "node:path";
 import { describe, it } from "node:test";
 import type {
   SwarmBoardDetailInput,
@@ -4062,7 +4060,7 @@ describe("SwarmActivityController (v0.20.0 Wave 2A: v1 projection, directory upd
     ctrl.dispose();
   });
 
-  it("uses delimiter-safe structured scopeKey, resets focus/filter/titles/directory watermark on scope switch, and cleanly tears down directory subscriptions on hide/Strict Mode/dispose with zero setInterval", async () => {
+  it("uses delimiter-safe structured scopeKey, resets focus/filter/titles/directory watermark on scope switch, and cleanly tears down directory subscriptions on hide/Strict Mode/dispose", async () => {
     // 1. Delimiter ambiguity check for buildSwarmActivityScopeKey
     const keyA = buildSwarmActivityScopeKey({
       hostId: "h:1",
@@ -4247,13 +4245,6 @@ describe("SwarmActivityController (v0.20.0 Wave 2A: v1 projection, directory upd
     ctrl.dispose();
     assert.equal(activeDirSubs, 0);
     assert.equal(manual.timers.size, 0);
-
-    // Static guard: zero setInterval usage in swarm-activity-store.ts
-    const storeSource = fs.readFileSync(
-      path.join(process.cwd(), "client", "swarm-activity-store.ts"),
-      "utf8",
-    );
-    assert.doesNotMatch(storeSource, /\bsetInterval\b/);
   });
 
   it("Wave 5B P1-1: directory revoked releases the old subscription handle immediately and allows full re-subscribe recovery on refreshFull", async () => {

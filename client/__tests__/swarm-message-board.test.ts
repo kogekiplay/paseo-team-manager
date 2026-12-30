@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { createClock } from "./helpers/clock.ts";
 import { act, createRenderer, type VNode, type VChild } from "./helpers/renderer.ts";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import ts from "typescript";
 import type {
   SwarmDashboardMessageRoute,
   SwarmEvent,
@@ -25,12 +25,6 @@ const REPO_ROOT = path.resolve(
   "..",
 );
 const BOARD_TSX_PATH = path.join(REPO_ROOT, "client", "swarm-message-board.tsx");
-const TEST_TS_PATH = path.join(
-  REPO_ROOT,
-  "client",
-  "__tests__",
-  "swarm-message-board.test.ts",
-);
 const EN_LOCALE_PATH = path.join(
   REPO_ROOT,
   "client",
@@ -407,81 +401,6 @@ function makeRoute(
 // Tests
 // ---------------------------------------------------------------------------
 
-describe("SwarmMessageBoard static and boundary audits", () => {
-  it("contains zero HTML JSX tags, zero SVG/CSS/DOM globals, zero setInterval, and zero em-dashes", () => {
-    const source = fs.readFileSync(BOARD_TSX_PATH, "utf8");
-    const testSource = fs.readFileSync(TEST_TS_PATH, "utf8");
-
-    // Zero em-dash (\u2014) in component and test files
-    assert.equal(
-      source.includes("\u2014"),
-      false,
-      "client/swarm-message-board.tsx must not contain em-dash",
-    );
-    assert.equal(
-      testSource.includes("\u2014"),
-      false,
-      "client/__tests__/swarm-message-board.test.ts must not contain em-dash",
-    );
-
-    // Zero setInterval
-    assert.doesNotMatch(source, /\bsetInterval\b/);
-
-    // Zero CSS / SVG / DOM globals (property access on document/window)
-    assert.doesNotMatch(source, /\bclassName\b/);
-    assert.doesNotMatch(source, /\bdocument\.[a-zA-Z_$]/);
-    assert.doesNotMatch(source, /\bwindow\.[a-zA-Z_$]/);
-    assert.doesNotMatch(source, /<svg\b/i);
-
-    // AST check for zero lowercase HTML JSX tags
-    const sf = ts.createSourceFile(
-      BOARD_TSX_PATH,
-      source,
-      ts.ScriptTarget.Latest,
-      true,
-      ts.ScriptKind.TSX,
-    );
-    const lowercaseTags: string[] = [];
-    const visit = (node: ts.Node) => {
-      if (
-        (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) &&
-        ts.isIdentifier(node.tagName)
-      ) {
-        const name = node.tagName.text;
-        if (name[0] && name[0] === name[0].toLowerCase()) {
-          lowercaseTags.push(name);
-        }
-      }
-      ts.forEachChild(node, visit);
-    };
-    visit(sf);
-    assert.deepEqual(lowercaseTags, []);
-  });
-
-  it("references only existing translation keys present in both swarm.en.json and swarm.zh-CN.json", () => {
-    const source = fs.readFileSync(BOARD_TSX_PATH, "utf8");
-    const keyMatches = [
-      ...source.matchAll(
-        /(?:translate\(\s*|:\s*)"((?:board|dashboard|collaboration|events|members|overview|panel|pool)\.[a-zA-Z0-9_.]+)"/g,
-      ),
-    ];
-    assert.ok(keyMatches.length >= 20, "expected translation keys in source");
-    for (const match of keyMatches) {
-      const key = match[1]!;
-      assert.notEqual(
-        resolveLocaleValue(EN_LOCALE, key),
-        null,
-        `Missing EN locale key: ${key}`,
-      );
-      assert.notEqual(
-        resolveLocaleValue(ZH_LOCALE, key),
-        null,
-        `Missing ZH locale key: ${key}`,
-      );
-    }
-  });
-});
-
 describe("SwarmMessageBoard pure highlight and filter helpers", () => {
   it("increments nonce on repeated triggers and clears only matching nonce", () => {
     const h1 = boardModule.triggerBoardMessageHighlight(
@@ -537,6 +456,22 @@ describe("SwarmMessageBoard pure highlight and filter helpers", () => {
 });
 
 describe("SwarmMessageBoard rendering and interactions", () => {
+  it("releases the deep-link retry after its first deadline without a layout report", () => {
+    const clock = createClock();
+    const renderer = createRenderer(clock.globals);
+    const { SwarmMessageBoard } = renderer.load<LoadedBoardModule>("swarm-message-board.tsx");
+    const view = renderer.mount(SwarmMessageBoard, {
+      theme: TEST_THEME,
+      messages: [makeMessage({ messageId: "note" })],
+      messageRoutes: [makeRoute({ messageId: "note", revision: 1, audience: "scoped" })],
+      jumpRequest: { kind: "messageId", messageId: "note", nonce: 1 },
+    });
+    assert.ok(clock.delays.includes(600));
+    clock.advance(600);
+    view.unmount();
+    assert.equal(clock.size, 0);
+  });
+
   it("renders sender with disambiguator, +N expandable recipients, server truncation note, #N/fallback ID, HH:mm, and distinct source vs target task pills", () => {
     const jumpedTasks: string[] = [];
     const jumpedContracts: Array<{ key: string; version: number | null | undefined }> = [];

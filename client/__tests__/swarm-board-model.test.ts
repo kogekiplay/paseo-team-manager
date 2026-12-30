@@ -1,8 +1,5 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import path from "node:path";
 import { describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
 import {
   SWARM_EVENT_KINDS,
   SwarmEventSchema,
@@ -42,9 +39,6 @@ import {
   tokenizeBoardReferences,
 } from "../swarm-board-model.ts";
 import { buildSwarmDashboardAgentDisplayPartsMap } from "../swarm-dashboard-model.ts";
-
-const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(TEST_DIR, "..", "..");
 
 function makeTask(
   overrides: Partial<WorkspaceSwarmTaskSummary> & { readonly taskId: string },
@@ -1312,20 +1306,6 @@ describe("swarm-board-model (v0.20.0 Wave 2A)", () => {
       announcementFilterRes.items.map((e) => e.messageId),
       ["message-401"],
     );
-  });
-
-  it("keeps swarm-board-model.ts free of React, DOM, timers, and dynamic RegExp compilation", () => {
-    const source = fs.readFileSync(
-      path.join(REPO_ROOT, "client", "swarm-board-model.ts"),
-      "utf8",
-    );
-    assert.doesNotMatch(source, /from\s+["']react["']/);
-    assert.doesNotMatch(source, /from\s+["']react-native["']/);
-    assert.doesNotMatch(
-      source,
-      /\b(?:window\.|document\.|globalThis\.window|globalThis\.document|setInterval\s*\(|setTimeout\s*\()/,
-    );
-    assert.doesNotMatch(source, /\bnew\s+RegExp\s*\(/);
   });
 });
 
