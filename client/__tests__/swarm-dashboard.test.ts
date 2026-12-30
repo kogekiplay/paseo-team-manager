@@ -3768,6 +3768,44 @@ describe("v0.22.0 W4C: worker pool on the four pages", () => {
     ]);
   });
 
+  it("marks the button of a proposal as busy while its decision is on its way", async () => {
+    const ui = await openPoolDashboard({
+      board: {
+        tasks: [makeTask({ taskId: "p-1", pendingReason: "waiting_approval" })],
+        queueSummary: { ...EMPTY_POOL_QUEUE, waitingApproval: 1, pendingProposals: 1 },
+      },
+    });
+    let reply!: (receipt: SwarmPoolDecideOutput) => void;
+    ui.server.decide = () =>
+      new Promise((resolve) => {
+        reply = resolve;
+      });
+    const readState = (testID: string) => {
+      const { disabled, busy } = ui.get(testID).props.accessibilityState as {
+        disabled?: boolean;
+        busy?: boolean;
+      };
+      return { disabled, busy };
+    };
+    await ui.press("swarm-overview-pool-approvals");
+    for (const [button, open] of [
+      ["swarm-pool-approve-p-1", null],
+      ["swarm-pool-reject-confirm-p-1", "swarm-pool-reject-p-1"],
+    ] as const) {
+      if (open) await ui.press(open);
+      assert.deepEqual(readState(button), { disabled: false, busy: false });
+      await ui.press(button);
+      assert.deepEqual(readState(button), { disabled: true, busy: true });
+      reply({ ok: false, mode: "rejected", code: "COMMANDER_WAKE_FAILED" });
+      await ui.render();
+      assert.deepEqual(readState(button), { disabled: false, busy: false });
+      assert.equal(
+        ui.text("swarm-overview-pool-notice"),
+        "pool.error.COMMANDER_WAKE_FAILED",
+      );
+    }
+  });
+
   it("offers no decision on tasks that only wait for the Brief", async () => {
     const waiting = ["t-1", "t-2"].map((taskId) =>
       makeTask({ taskId, pendingReason: "waiting_approval" }),
@@ -4470,6 +4508,31 @@ describe("dashboard integration", () => {
     await flushDashMicrotasks(() => decisions[1]({ ok: false, error: "current" }));
     assert.match(renderer.state.toastCalls[0].message, /current/);
     assert.equal(button("dashboard.brief.confirmAction").props.disabled, false);
+  });
+
+  it("shows which button of the Brief is at work, and what to do about a sleeping commander", async () => {
+    const { renderer, board, mount } = dashboardScenario();
+    Object.assign(board, { brief: makeBoard().brief });
+    const rpc = renderer.state.rpcHandler;
+    let answer!: (result: object) => void;
+    renderer.state.rpcHandler = (def, input) => (input as { decision?: string }).decision
+      ? new Promise(resolve => { answer = resolve; })
+      : rpc(def, input);
+    const { tap, button } = mount();
+    await flushDashMicrotasks();
+    for (const [pressed, sending, other] of [
+      ["confirmAction", "confirmingAction", "cancelAction"],
+      ["cancelAction", "cancellingAction", "confirmAction"],
+    ]) {
+      await tap("dashboard.brief." + pressed);
+      assert.deepEqual(button("dashboard.brief." + sending).props.accessibilityState, { disabled: true, busy: true });
+      assert.deepEqual(button("dashboard.brief." + other).props.accessibilityState, { disabled: true, busy: false });
+      await flushDashMicrotasks(() => answer({ ok: false, error: "COMMANDER_WAKE_FAILED" }));
+      assert.deepEqual(renderer.state.toastCalls.splice(0), [
+        { message: "pool.error.COMMANDER_WAKE_FAILED", variant: "error" },
+      ]);
+      assert.deepEqual(button("dashboard.brief." + pressed).props.accessibilityState, { disabled: false, busy: false });
+    }
   });
 
   for (const mode of ["measured", "relative", "dragged"]) {

@@ -271,7 +271,7 @@ export function createRenderer(globals?: Props) {
     useToast: () => ({
       show: (message: string, options?: { variant?: string }) =>
         state.toastCalls.push({ message, variant: options?.variant }),
-      info() {}, error() {}, success() {},
+      error: (message: string) => state.toastCalls.push({ message, variant: "error" }),
     }),
   };
   const sdk = {
