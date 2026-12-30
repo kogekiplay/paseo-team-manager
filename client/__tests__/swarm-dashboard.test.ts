@@ -3510,6 +3510,14 @@ describe("v0.22.0 W4C: worker pool on the four pages", () => {
         mutate: async () => ({
           ok: false,
           mode: "rejected",
+          code: "COMMANDER_WAKE_FAILED",
+        }),
+        notice: "pool.error.COMMANDER_WAKE_FAILED",
+      },
+      {
+        mutate: async () => ({
+          ok: false,
+          mode: "rejected",
           code: "INVALID_INPUT",
         }),
         notice: 'pool.rejectedReason:{"reason":"pool.error.INVALID_REQUEST"}',

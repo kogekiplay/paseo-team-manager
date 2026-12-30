@@ -359,6 +359,7 @@ function describePoolWriteResult(
       return { kind: "proposed", text: t("pool.result.proposed") };
     case "rejected": {
       const { code, message } = result.receipt;
+      if (code === "COMMANDER_WAKE_FAILED") return { kind: "failed", text: t("pool.error.COMMANDER_WAKE_FAILED") };
       if (code === "ROLE_REMOVED") return { kind: "rejected", text: t("pool.approval.roleRemoved") };
       if (code === "UNRESOLVED_MODEL") return { kind: "rejected", text: t("pool.approval.missingModel") };
       const reason = code ? describeSwarmPoolError(code, t) : message;
@@ -656,6 +657,7 @@ interface PoolFormPartProps {
 }
 
 interface PoolButtonProps extends PoolFormPartProps {
+  readonly busy?: boolean;
   readonly testID: string;
   readonly label: string;
   readonly icon?: string;
@@ -667,6 +669,7 @@ interface PoolButtonProps extends PoolFormPartProps {
 }
 
 function PoolButton({
+  busy,
   testID,
   label,
   icon,
@@ -689,7 +692,7 @@ function PoolButton({
     <Pressable
       testID={testID}
       accessibilityRole="button"
-      accessibilityState={{ disabled, expanded }}
+      accessibilityState={{ disabled, expanded, busy }}
       disabled={disabled}
       onPress={onPress}
       style={[
@@ -1255,6 +1258,7 @@ function PoolApprovals({
         <View style={styles.actions}>
           <PoolButton
             testID={`swarm-pool-approve-${taskId}`}
+            busy={isDeciding}
             tone="primary"
             icon="Check"
             label={
@@ -1297,6 +1301,7 @@ function PoolApprovals({
         <View style={styles.actions}>
           <PoolButton
             testID={`swarm-pool-reject-confirm-${taskId}`}
+            busy={isDeciding}
             tone="danger"
             label={
               isDeciding
@@ -2846,6 +2851,8 @@ export function SwarmDashboardPanel({
           // confirm and cancel so `brief` and `run_status_changed` events arrive
           // and empty-run cancellations immediately transition board status.
           void opController?.syncIncremental();
+        } else if (result.error === "COMMANDER_WAKE_FAILED") {
+          toast.error(t("pool.error.COMMANDER_WAKE_FAILED"));
         } else {
           const errText = result.error ?? "unknown error";
           const isConflict = /version|conflict|stale|mismatch/i.test(errText);
@@ -3864,6 +3871,7 @@ export function SwarmDashboardPanel({
           <Pressable
             accessibilityRole="button"
             disabled={busy}
+            accessibilityState={{ disabled: busy, busy: briefBusyAction === "confirm" }}
             onPress={() => void handleBriefDecision("confirm")}
             style={[
               styles.btn,
@@ -3886,6 +3894,7 @@ export function SwarmDashboardPanel({
           <Pressable
             accessibilityRole="button"
             disabled={busy}
+            accessibilityState={{ disabled: busy, busy: briefBusyAction === "cancel" }}
             onPress={() => void handleBriefDecision("cancel")}
             style={[styles.btn, busy ? styles.btnDisabled : null]}
           >

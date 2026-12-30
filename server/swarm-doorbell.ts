@@ -29,6 +29,7 @@ export { swarmMemberDeliveryKey };
 
 export interface SwarmDoorbellAgentState {
   status: string;
+  sleepingCommander?: boolean;
   id?: string;
   archived?: boolean;
   archivedAt?: string | null;
@@ -2003,6 +2004,24 @@ export class SwarmDoorbell {
       peerWake(member ?? { agentId }, batch, failure ? "failed" : "queued", summary), true);
   }
 
+  private stopLanes(rootId: string, matches?: (key?: string) => boolean) {
+    for (const [id, lane] of this.lanes) {
+      if (lane.rootId !== rootId || (matches && !matches(lane.key))) continue;
+      lane.canceled = true;
+      this.clear(lane);
+      this.lanes.delete(id);
+    }
+  }
+
+  suspendRoot(rootId: string) {
+    // Timers depend on the live directory. The queue and its durable receipts
+    // belong to the run and are reconciled when the commander returns.
+    this.stopLanes(rootId);
+    for (const message of this.queued.values()) {
+      if (message.rootId === rootId && !message.stale) this.forgetQueued(message);
+    }
+  }
+
   cancelRoot(rootId: string, runId?: string, generation?: number) {
     const matches = (key?: string) => {
       if (!runId || !key) return true;
@@ -2010,12 +2029,7 @@ export class SwarmDoorbell {
       const offset = parts.length === 4 ? 1 : 0;
       return parts[offset] === runId && parts[offset + 1] === generation;
     };
-    for (const [id, lane] of this.lanes) {
-      if (lane.rootId !== rootId || !matches(lane.key)) continue;
-      lane.canceled = true;
-      this.clear(lane);
-      this.lanes.delete(id);
-    }
+    this.stopLanes(rootId, matches);
     for (const [id, turn] of this.active) {
       if (turn.rootId === rootId && matches(turn.deliveryKey)) this.active.delete(id);
     }
@@ -2081,7 +2095,8 @@ export class SwarmDoorbell {
       const host = await this.deps.inspectAgentState(agentId);
       if (!host) return missing;
       if (host.id !== undefined && host.id !== agentId) return "ambiguous";
-      if (host.archived || host.archivedAt || host.background || closed.has(host.status)) return "permanent";
+      if (host.archived || host.archivedAt || host.background ||
+          (closed.has(host.status) && !host.sleepingCommander)) return "permanent";
       if (typeof host.queue?.held !== "boolean" || !Array.isArray(host.queue.items)) return "ambiguous";
       return host;
     } catch (error) {

@@ -53,7 +53,7 @@ import {
   resolveSwarmWorkerBinding, consistentSwarmMarkers, hasDetachedMemberMarkers, hasSwarmMarkers, readAgentBounded, readSwarmTicket, canonicalSwarmLabels, resolveSwarmBinding, stripSwarmMarkers, swarmServerId,
   SWARM_GENERATION_LABEL, SWARM_ROOT_LABEL, type SwarmCreateRequest,
 } from "./hooks.ts";
-import type { HostPaseoApi } from "./paseo-types.ts";
+import type { HostAgent, HostPaseoApi } from "./paseo-types.ts";
 import type { ProviderCatalogReadResult } from "./provider-catalog-cache.ts";
 import {
   boundedRead, buildSwarmActorFromContext, nextSwarmScanSeq, noteSwarmCloseBoundary, noteSwarmEvictionBoundary,
@@ -312,6 +312,7 @@ type SwarmOpenAuthorization =
       }; status: "active" | "draining" };
 
 type RuntimeCode = Extract<SwarmStoreResult, { ok: false }>["code"]
+  | "COMMANDER_WAKE_FAILED"
   | "SWARM_INACTIVE" | "TEAM_DISABLED" | "FORBIDDEN_ROLE" | "DEPTH_EXCEEDED" | "CAPACITY_EXCEEDED"
   | "CATALOG_STALE" | "PROVIDER_SCOPE" | "UNRESOLVED_MODEL" | "BATCH_CONFLICT" | "FANOUT_LIMIT" | "INVALID_TARGET" | "INVALID_WORKSPACE"
   | "INVALID_CLAIM_PATH" | "INVALID_INPUT" | "HOST_UNAVAILABLE" | "ABORTED" | "RESERVATION_UNAVAILABLE" | "WORKSPACE_SETUP_BLOCKED"
@@ -1911,12 +1912,22 @@ async function ringParentAlerts(bell: SwarmDoorbell, state: SwarmRootRuntimeStat
   return recipients;
 }
 
-// V1 has no closed member status. Adapt only the display directory, keeping
-// discovery, authorization and the returned host snapshots on the real status.
+function sleepingCommander(agent?: HostAgent | null) {
+  return agent?.status === "closed" && !agent.archivedAt && !("archived" in agent && agent.archived) &&
+    resolveSessionIdentity(agent).isCommander;
+}
+
+// V1 has no closed member status. Adapt only the display directory and its
+// owner checks, keeping authorization and host snapshots on the real status.
+function sleepingDashboardContext(context: LiveSwarmContext) {
+  const root = { ...context.root, status: "idle" as const };
+  const agentsById = new Map(context.agentsById).set(root.id, root);
+  return { ...context, root, agentsById };
+}
+
 function sleepingDashboardView(view: RootView): RootView {
-  const root = { ...view.root, status: "idle" as const };
-  const agentsById = new Map(view.context.agentsById).set(root.id, root);
-  return { ...view, root, context: { ...view.context, root, agentsById } };
+  const context = sleepingDashboardContext(view.context);
+  return { ...view, root: context.root, context };
 }
 
 function workspaceDashboard(view: RootView, state: SwarmRootRuntimeState | null) {
@@ -2478,6 +2489,7 @@ export class SwarmRuntimeService {
     workerId: string; workerVersion: number; operationId: string; signal?: AbortSignal;
   }>();
   private readonly dispatchers = new Map<string, SwarmDispatchCoordinator>();
+  private readonly commanderReloads = new Map<string, ReturnType<AgentHandle["reload"]>>();
   private readonly bells = new Map<string, SwarmDoorbell>();
   private readonly turns = new Map<string, {
     openSeq: number; turnId: string | null; deliveryKey?: string; ambiguous: boolean; sessionSeq?: number;
@@ -2922,8 +2934,10 @@ export class SwarmRuntimeService {
       if (cold && runtimeWork && this.options.getSettings().enabled && state.board.status !== "completed") {
         const result = await this.refreshAgent(paseo, { id }, false).catch(() => null);
         if (!result?.ok) {
-          await this.schedulePermissionRecovery({ paseo }, state);
-          return false;
+          const host = await readAgentBounded(paseo, id, this.signal);
+          const asleep = sleepingCommander(host) && swarmServerId(paseo, id) === serverId;
+          const recovered = await this.schedulePermissionRecovery({ paseo }, state);
+          return asleep && recovered;
         }
       }
       return this.schedulePermissionRecovery({ paseo }, this.store.getState(serverId, id) ?? state);
@@ -3157,6 +3171,9 @@ export class SwarmRuntimeService {
     const snapshot = await withSwarmReceiptProbe(serverId, () => ref.refresh(), this.signal, 2000);
     if (snapshot?.agent.id !== id || ref.address.serverId !== serverId) return null;
     let agent = snapshot.agent;
+    // The host stores "closed" before delivering the hook. During this gap
+    // the commander is busy for delivery purposes and can still own a queue.
+    const asleep = sleepingCommander(agent) && !!this.store.getState(serverId, id);
     if (agent.status === "closed" && !this.closedAgents.get(rootKey(serverId, id))?.interrupted) {
       const markers = parseSwarmWorkerMarkers(agent.labels, agent.metadata);
       const view = markers && this.views.get(rootKey(serverId, markers.rootCommanderId));
@@ -3168,12 +3185,12 @@ export class SwarmRuntimeService {
         agent = { ...agent, status: "idle" };
       }
     }
-    if (agent.archivedAt || ["closed", "archived"].includes(agent.status)) {
+    if (!asleep && (agent.archivedAt || ["closed", "archived"].includes(agent.status))) {
       return { ...agent, queue: { held: false, items: [] } };
     }
     const queue = await withSwarmReceiptProbe(serverId, () => ref.queue.list({ timeout: 2000 }), this.signal, 2000);
     if (ref.address.serverId !== serverId) return null;
-    return { ...agent, queue };
+    return { ...agent, queue, sleepingCommander: asleep };
   }
 
   private doorbell(paseo: HostPaseoApi, serverId: string) {
@@ -3183,6 +3200,7 @@ export class SwarmRuntimeService {
       const view = this.views.get(rootKey(serverId, id));
       const state = this.store.getState(serverId, id);
       if (!state || state.corrupted) return null;
+      if (!withdrawalsOnly && state.board.status === "active" && this.isClosed(serverId, id)) return null;
       if ((withdrawalsOnly || state.board.status !== "active") && (!view || !state.reconciled)) {
         return { ...state, members: [], swarmActive: false, peerWakeEnabled: false };
       }
@@ -4484,10 +4502,11 @@ export class SwarmRuntimeService {
     if (!closed.length) return context;
     let directory: Map<string, SwarmHostAgentRecord> | undefined;
     const resumingOwners = new Set<string>();
+    const bindingContext = context.root.status === "closed" ? sleepingDashboardContext(context) : context;
     await mapLaunchChecks(closed, async claim => {
       const { agentId } = claim;
       const row = context.directory.get(agentId)!;
-      if (sleepingWorker(context, state, agentId, row)?.claim !== claim) return;
+      if (sleepingWorker(bindingContext, state, agentId, row)?.claim !== claim) return;
       // The cursor is cleared on a verified reopen, so an older alert on the
       // same claim cannot turn a later idle cleanup into another exit.
       const marked = state.deliveryState?.[claimDeliveryKey(state, claim)]?.pausedReason === "closed";
@@ -6728,26 +6747,80 @@ export class SwarmRuntimeService {
     return result;
   }
 
-  private async poolManager(paseo: HostPaseoApi, caller: SwarmCaller | null | undefined,
-    scope: Pick<SwarmPoolDetailInput, "serverId" | "rootCommanderId" | "workspaceId" | "runId" | "generation"> &
-      Partial<Pick<SwarmPoolDecideInput, "decision" | "authorizationId">>,
-    signal?: AbortSignal) {
+  private async wakeCommander(paseo: HostPaseoApi, context: DiscoveredRoot, signal: AbortSignal) {
+    const { localServerId: serverId, rootCommanderId: id } = context;
+    const key = rootKey(serverId, id);
+    const ref = paseo.agents.ref(id);
+    // A reload can interrupt a live turn. Verify the current session and
+    // coalesce requests outside the Root lock, including callers that time out.
+    const current = (await boundedRead(() => ref.refresh(), signal, 1_000))?.agent;
+    const identity = current && resolveSessionIdentity(current);
+    if (current?.id !== id || this.disposed || signal.aborted || ref.address.serverId !== serverId ||
+        current.background || current.archivedAt || ("archived" in current && current.archived) ||
+        current.workspaceId !== context.root.workspaceId || identity?.kind !== "root-commander" ||
+        (identity.parentServerId && identity.parentServerId !== serverId) ||
+        !resolveEffectiveTeamConfig({ ...current, settings: this.options.getSettings(), homeDir: this.options.homeDir }).enabled ||
+        this.closedSince(context) || !this.enabled()) return false;
+    let pending = this.commanderReloads.get(key);
+    if (!pending) {
+      if (current.status !== "closed") return true;
+      if (this.turns.has(id) || this.options.getOpenSeq?.(id) !== context.openSeqs?.root) return false;
+      pending = ref.reload().catch(() => null).finally(() => this.commanderReloads.delete(key));
+      this.commanderReloads.set(key, pending);
+    }
+    // Paseo's plugin RPC expires at 30s. Leave time for fresh discovery,
+    // the catalog and the original operation. A lost reply can hide an open.
+    await boundedRead(() => pending, signal, 12_000);
+    return true;
+  }
+
+  private async dashboardRoot(paseo: HostPaseoApi, caller: SwarmCaller | null | undefined,
+    scope: Pick<SwarmPoolDetailInput, "serverId" | "rootCommanderId" | "workspaceId" | "runId" | "generation">,
+    kind: "detail" | "pool" | "brief", signal = this.signal, allowWake = true) {
     if (!caller?.id || caller.id !== scope.rootCommanderId || caller.parentAgentId || caller.background ||
         (caller.openSeq !== undefined && caller.openSeq !== this.options.getOpenSeq?.(caller.id)) ||
         caller.archivedAt || (caller.identity && !caller.identity.isCommander)) return fail("UNAUTHORIZED");
-    const context = await this.discover(paseo, caller, { workspaceId: scope.workspaceId, signal });
+    const { workspaceId } = scope;
+    const hostId = swarmServerId(paseo, caller.id);
+    const loading = hostId && this.commanderReloads.has(rootKey(hostId, caller.id));
+    const context = await this.discover(paseo, caller, { workspaceId, signal, allowClosedRootRead: allowWake || kind === "detail" });
+    if (signal.aborted) return fail("ABORTED");
     if (!context.ok || context.member.depth !== 0 || context.rootCommanderId !== caller.id ||
-        (scope.serverId && context.localServerId !== scope.serverId)) return fail("UNAUTHORIZED");
+        (scope.serverId && context.localServerId !== scope.serverId)) {
+      return fail(kind === "brief" ? "FORBIDDEN_ROLE" : "UNAUTHORIZED");
+    }
     const state = await this.store.ensureLoaded(context.localServerId, context.rootCommanderId, { readOnly: true });
     if (!matchesRun(state, scope)) return fail("VERSION_CONFLICT");
-    if (state && (state.corrupted || !state.board.poolProtocol || !state.workerPool || !resolveActor(context, state).bound)) {
+    const sleeping = context.root.status === "closed";
+    if (kind !== "brief" && state && (state.corrupted || !state.board.poolProtocol || !state.workerPool ||
+        (!sleeping && !resolveActor(context, state).bound))) {
       return fail("UNAUTHORIZED");
     }
-    const approval = scope.decision === "approve_authorization" && state?.workerDispatchJobs?.find(job =>
+    if ((sleeping || loading) && kind !== "detail") {
+      if (!allowWake || state?.corrupted || !this.enabled()) return fail("FORBIDDEN_ROLE");
+      const loaded = await this.wakeCommander(paseo, context, signal).catch(() => false);
+      if (signal.aborted) return fail("ABORTED");
+      if (!loaded) return fail("COMMANDER_WAKE_FAILED");
+      const fresh = await this.discover(paseo, caller, { workspaceId, signal, allowClosedRootRead: true });
+      if (!fresh.ok || fresh.root.status === "closed") return fail("COMMANDER_WAKE_FAILED");
+      if (fresh.localServerId !== context.localServerId || fresh.rootCommanderId !== caller.id ||
+          fresh.member.depth !== 0 || (state && !resolveActor(fresh, state).bound)) return fail("UNAUTHORIZED");
+      return { ok: true as const, context: fresh, state };
+    }
+    return { ok: true as const, context, state };
+  }
+
+  private async poolManager(paseo: HostPaseoApi, caller: SwarmCaller | null | undefined,
+    scope: SwarmPoolDetailInput | SwarmPoolDecideInput | SwarmPoolMutateInput, signal?: AbortSignal) {
+    const detail = !("action" in scope || "decision" in scope);
+    const access = await this.dashboardRoot(paseo, caller, scope, detail ? "detail" : "pool", signal);
+    if (!access.ok) return access;
+    const { context, state } = access;
+    const approval = "decision" in scope && scope.decision === "approve_authorization" && state?.workerDispatchJobs?.find(job =>
       job.phase === "awaiting_authorization" && (job.workerId === scope.authorizationId || job.leaseId === scope.authorizationId));
-    const root = await this.prepare(paseo, context, { workspaceId: scope.workspaceId, signal },
+    const root = await this.prepare(paseo, context, { workspaceId: scope.workspaceId, signal, allowClosedRootRead: detail },
       approval ? new Set([approval.roleId]) : undefined);
-    const denied = this.validateRoot(root, signal);
+    const denied = this.validateRoot(root, signal, false, undefined, detail);
     if (denied) return denied;
     return { ok: true as const, root, state };
   }
@@ -6921,14 +6994,14 @@ export class SwarmRuntimeService {
     return output.success ? output.data : denied("INVALID_SNAPSHOT");
   }
 
-  async decideBrief(paseo: HostPaseoApi, input: SwarmBriefDecisionInput, signal?: AbortSignal) {
+  async decideBrief(paseo: HostPaseoApi, input: SwarmBriefDecisionInput, signal?: AbortSignal, allowWake = true) {
     if (Object.values(input).some(value => typeof value === "string" && detectSensitiveSwarmUrlUserinfo(value))) {
       return fail("SENSITIVE_CONTENT_REJECTED");
     }
     const { rootCommanderId, workspaceId, operationId, expectedVersion, briefVersion, decision } = input;
-    const context = await this.discover(paseo, { id: rootCommanderId }, { workspaceId, signal });
-    if (signal?.aborted) return fail("ABORTED");
-    if (!context.ok || context.rootCommanderId !== rootCommanderId || context.member.depth !== 0) return fail("FORBIDDEN_ROLE");
+    const access = await this.dashboardRoot(paseo, { id: rootCommanderId }, input, "brief", signal, allowWake);
+    if (!access.ok) return access;
+    const { context } = access;
     const root = await this.prepare(paseo, context, { workspaceId, signal });
     return this.transact(root, signal, async state => {
       if (!state || !matchesRun(state, input)) return fail("VERSION_CONFLICT");
@@ -7888,6 +7961,21 @@ export class SwarmRuntimeService {
         || loaded.parentAlerts?.some(alert => alert.sourceAgentId === agent.id || alert.recipientId === agent.id)
         || loaded.board.tasks.some(task => task.ownerAgentId === agent.id) || view?.agents.some(item => item.agentId === agent.id);
       if (!tracked && agent.id !== rootCommanderId) continue;
+      if (agent.id === rootCommanderId && !archived && !agent.archivedAt) {
+        // The close hook has no reason. Idle cleanup leaves a resumable host
+        // record. A failed lookup also cannot prove that the run was deleted.
+        const snapshot = await readClaimRecord("agent", agent.id,
+          () => paseo.agents.ref(agent.id).refresh(), this.signal).catch(() => undefined);
+        if (this.disposed || isCloseStale()) return;
+        const current = snapshot?.agent;
+        if (snapshot === undefined || (current?.id === agent.id && sleepingCommander(current))) {
+          this.recordScanFence(key, nextSwarmScanSeq());
+          this.views.delete(key);
+          this.bells.get(serverId)?.suspendRoot(rootCommanderId);
+          if (!this.permissionChecks.has(key)) this.watchdog.removeRoot(key);
+          continue;
+        }
+      }
       if (!archived && await this.retainSleepingWorker(paseo, loaded, agent.id, isCloseStale)) continue;
       // A close can be the first host event after restart. Inspect the remaining
       // directory before locking so an absent cache cannot retire a live Lead.
@@ -8289,6 +8377,7 @@ export class SwarmRuntimeService {
     this.evictedAnonymousTurns.clear();
     await Promise.all([...this.dispatchers.values()].map(coordinator => coordinator.dispose()));
     this.dispatchers.clear();
+    this.commanderReloads.clear();
     await Promise.allSettled(this.permissionWork);
     this.permissionWork.clear();
     await this.store.dispose();

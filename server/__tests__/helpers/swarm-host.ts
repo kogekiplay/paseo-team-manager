@@ -222,6 +222,7 @@ export async function swarmHost(t: { after(cleanup: () => Promise<void>): void }
     refresh: readCatalog,
   };
   const options: SwarmRuntimeServiceOptions = {
+    getOpenSeq: id => rows.get(id)?.openSeq,
     directory: join(directory, "state"), homeDir: directory, getSettings: () => settings, isReady: () => true,
     getAgentCapabilities: () => ({ tools: true, disabledTools: [], limited: false, reasons: [], appendSystemPrompt: true }),
     catalogCache,
@@ -365,13 +366,16 @@ export async function swarmHost(t: { after(cleanup: () => Promise<void>): void }
   async function loadSession(id: string, trigger: "reload" | "message" | "startup") {
     const actor = rows.get(id);
     assert.ok(actor && actor.status === "closed" && !actor.archivedAt);
-    const auth = await runtime.authorizeOpenBefore(paseo, {
-      agentId: id, workspaceId: actor.workspaceId, cwd: actor.cwd, provider: actor.provider,
-      parentAgentId: actor.parentAgentId, labels: actor.labels, metadata: actor.metadata,
-      purpose: "interactive", reason: "resume", background: false,
-      capabilities,
-    }, { root, parent: root, maxDepth: 2 });
-    assert.ok(auth.authorized);
+    runtime.onAgentLifecycleOpened(paseo, actor.id, actor.labels, actor.metadata);
+    if (actor !== root) {
+      const auth = await runtime.authorizeOpenBefore(paseo, {
+        agentId: id, workspaceId: actor.workspaceId, cwd: actor.cwd, provider: actor.provider,
+        parentAgentId: actor.parentAgentId, labels: actor.labels, metadata: actor.metadata,
+        purpose: "interactive", reason: "resume", background: false,
+        capabilities,
+      }, { root, parent: root, maxDepth: 2 });
+      assert.ok(auth.authorized);
+    }
     opens.push({ id, trigger });
     // The host publishes the new session only after agent.open.before returns.
     actor.openSeq = (actor.openSeq ?? 0) + 1;
@@ -508,7 +512,8 @@ export async function swarmHost(t: { after(cleanup: () => Promise<void>): void }
     store = openStore();
     runtime = new SwarmRuntimeService({ ...options, store });
     await store.ensureLoaded(serverId, root.id);
-    success(await board({ action: "read" }));
+    if (root.status === "closed") await runtime["recoverStartupPermissions"](paseo);
+    else success(await board({ action: "read" }));
   }
   async function restart(resumeOnStartup = false) {
     // A daemon crash loses the live hooks. prepareStartup repairs running
@@ -548,6 +553,7 @@ export async function swarmHost(t: { after(cleanup: () => Promise<void>): void }
   async function reopen(actor: Row) {
     actor.status = "idle";
     actor.openSeq = (actor.openSeq ?? 0) + 1;
+    runtime.onAgentLifecycleOpened(paseo, actor.id, actor.labels, actor.metadata);
     await runtime.onAgentOpened(paseo, actor);
   }
   async function advance(ms: number) {
@@ -602,6 +608,7 @@ export async function swarmHost(t: { after(cleanup: () => Promise<void>): void }
     assert.deepEqual(failures, []);
   }
   return {
+    get runtime() { return runtime; }, paseo, settings,
     timeline: ref(root.id).timeline, appendTimeline,
     plan, start, snapshot, state, agent, root, board, before, after, pause, complete, consumeWake, pauses,
     sent, alerts, creates, calls, notifications, reload, restart, close, reopen, advance, verify, checkAlert, opens,
