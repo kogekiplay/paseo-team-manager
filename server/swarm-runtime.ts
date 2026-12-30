@@ -59,7 +59,7 @@ import {
   boundedRead, buildSwarmActorFromContext, nextSwarmScanSeq, noteSwarmCloseBoundary, noteSwarmEvictionBoundary,
   normalizeAgent, resolveLiveSwarmContext, toSwarmCapacityAgents,
   resolveCreationParentRoot, scanConsistentSwarmHostAgents, verifySwarmRootAncestors, type LiveSwarmContext,
-  type SwarmHostScanResult,
+  type SwarmHostAgentRecord, type SwarmHostScanResult,
 } from "./swarm-scope.ts";
 import { findSwarmFileConflicts } from "../shared/swarm-claims.ts";
 import { buildSwarmBrief, checkSwarmBriefPlan, summarizeSwarmBrief, type SwarmBrief, type SwarmBriefFields } from "../shared/swarm-brief.ts";
@@ -333,6 +333,7 @@ function fail(code: RuntimeCode, hint?: string): SwarmRuntimeFailure {
 const STALE_SCAN = Object.freeze(fail("VERSION_CONFLICT"));
 const MAX_SCAN_REFRESHES = 3;
 const MAX_CLOSED_AGENTS = 4096;
+const STARTUP_RESUME_GRACE_MS = 5 * 60_000;
 
 function inputFailure(issues: readonly z.core.$ZodIssue[]): SwarmRuntimeFailure {
   if (issues.some(issue => issue.message === "SENSITIVE_CONTENT_REJECTED")) return fail("SENSITIVE_CONTENT_REJECTED");
@@ -1792,7 +1793,8 @@ function sleepingWorker(context: LiveSwarmContext, state: SwarmRootRuntimeState,
   if (!binding?.claim || !isActiveSwarmClaim(binding.claim)) return;
   const key = swarmDeliveryKey({ runId: state.board.runId, generation: state.runGeneration,
     agentId: id, dispatchId: binding.claim.claimId, attempt: binding.workerEpoch });
-  if (!state.deliveryState?.[key]?.pausedReason) return binding;
+  const pause = state.deliveryState?.[key]?.pausedReason;
+  if (!pause || pause === "closed") return binding;
 }
 
 function recoveredWorkerCursors(context: LiveSwarmContext, state: SwarmRootRuntimeState) {
@@ -1801,10 +1803,9 @@ function recoveredWorkerCursors(context: LiveSwarmContext, state: SwarmRootRunti
   for (const worker of state.workerPool.workers) {
     const id = worker.agentId;
     if (!id) continue;
-    // An interrupted claim needs a real reopen. A verified idle sleeper
-    // may also carry an obsolete closed pause from an earlier plugin.
-    const binding = worker.state === "idle" ? sleepingWorker(context, state, id)
-      : resolveSwarmWorkerBinding(state, id, context.agentsById, context.swarm.maxDepth);
+    // Shutdown can itself emit a close hook while startup recovery is pending.
+    const binding = sleepingWorker(context, state, id) ?? (worker.assignment
+      ? resolveSwarmWorkerBinding(state, id, context.agentsById, context.swarm.maxDepth) : undefined);
     if (!binding) continue;
     const key = swarmDeliveryKey({ runId: state.board.runId, generation: state.runGeneration,
       agentId: id, dispatchId: binding.claim?.claimId ?? worker.workerId, attempt: binding.workerEpoch });
@@ -2522,6 +2523,8 @@ export class SwarmRuntimeService {
   private readonly planScans = new Map<string, number>();
   private readonly taskBindings = new Map<string, Map<string, { runId: string; attempt: number; scanSeq: number }>>();
   private readonly closedAgents = new Map<string, CloseEvidence & { openSeq?: number; interrupted?: boolean }>();
+  private readonly startupResumeDeadline: number;
+  private readonly closedWorkerTurns = new Map<string, { runId: string; claimId: string; check: Promise<boolean> }>();
   private readonly activeCloseSeqs = new Map<string, number>();
   private readonly retiredCloseSeqByAgent = new Map<string, CloseEvidence>();
   private readonly treeCloseSeqByOwner = new Map<string, CloseEvidence>();
@@ -2535,6 +2538,7 @@ export class SwarmRuntimeService {
   constructor(options: SwarmRuntimeServiceOptions) {
     this.options = options;
     this.now = options.now ?? Date.now;
+    this.startupResumeDeadline = this.now() + STARTUP_RESUME_GRACE_MS;
     this.permissionReconcileMs = Math.max(1, options.permissionReconcileMs ?? 15_000);
     this.store = options.store ?? new SwarmStore({
       directory: options.directory, paseoHome: options.paseoHome ?? process.env.PASEO_HOME ?? join(options.homeDir, ".paseo"),
@@ -2576,6 +2580,7 @@ export class SwarmRuntimeService {
           return deadlines.length ? Math.min(...deadlines) : null;
         }
         if (view) {
+          if (view.context.resumeDeadlineMs) deadlines.push(view.context.resumeDeadlineMs);
           if (view.stallDeadlineMs) deadlines.push(view.stallDeadlineMs);
           if (view.heldDeadlineMs) deadlines.push(view.heldDeadlineMs);
           const busy = this.bells.get(state.serverId)?.busyDeadline(state.rootCommanderId);
@@ -2637,7 +2642,7 @@ export class SwarmRuntimeService {
         if (!this.enabled()) return permissionOnly();
         const dispatchDue = this.dispatchDeadlines(state).some(at => at <= nowMs);
         if (!view && !dispatchDue) return permissionOnly();
-        if (dispatchDue || state.reservations.some(ticket =>
+        if (dispatchDue || (view?.context.resumeDeadlineMs ?? Infinity) <= nowMs || state.reservations.some(ticket =>
           ticket.status === "reserved" && resolveSwarmReservationDeadline(ticket, nowMs).expired)) {
           if (!paseo) throw new SwarmWatchdogRetry("HOST_UNAVAILABLE");
           await this.reconcileDeadline(key, paseo, state, view?.workspaceId);
@@ -3141,7 +3146,8 @@ export class SwarmRuntimeService {
       const markers = parseSwarmWorkerMarkers(agent.labels, agent.metadata);
       const view = markers && this.views.get(rootKey(serverId, markers.rootCommanderId));
       const state = view && this.store.getState(serverId, view.rootCommanderId);
-      if (view && state && sleepingWorker(view.context, state, id, normalizeAgent(agent))) {
+      if (view && state && !view.context.directory.get(id)?.interrupted &&
+          sleepingWorker(view.context, state, id, normalizeAgent(agent))) {
         // Paseo keeps the queue, including held items and delivery receipts,
         // independently of the provider runtime.
         agent = { ...agent, status: "idle" };
@@ -4420,14 +4426,76 @@ export class SwarmRuntimeService {
     }
   }
 
+  private async readInterruptedTurn(paseo: HostPaseoApi, serverId: string, id: string) {
+    const ref = paseo.agents.ref(id);
+    if (ref.address.serverId !== serverId) return false;
+    const page = await boundedRead(() => ref.timeline.refetch({ direction: "tail", limit: 1 }), this.signal, 2_000);
+    const agent = page.agent;
+    if (ref.address.serverId !== serverId || page.agentId !== id || page.error || page.reset || page.gap ||
+        page.staleCursor || page.hasNewer || agent?.id !== id || agent.status !== "closed" || agent.archivedAt ||
+        agent.lastError || !("lastSettledTurnId" in agent)) return false;
+    // The first interrupted turn has an explicit null settlement. Older hosts
+    // omit this field, and untagged history is not proof of an interruption.
+    const settled = agent.lastSettledTurnId;
+    const turnId = page.entries.at(-1)?.turnId;
+    return !!turnId && (settled === null || typeof settled === "string" && !!settled) && turnId !== settled;
+  }
+
+  private async interruptedOwner(paseo: HostPaseoApi, state: SwarmRootRuntimeState, claim: SwarmClaim) {
+    const { serverId, board: { runId } } = state;
+    const { agentId, claimId } = claim;
+    const key = rootKey(serverId, agentId);
+    if (this.closedAgents.get(key)?.interrupted || this.turns.has(agentId)) return true;
+    let probe = this.closedWorkerTurns.get(key);
+    if (!probe || probe.runId !== runId || probe.claimId !== claimId) {
+      const check = this.readInterruptedTurn(paseo, serverId, agentId).catch(() => false);
+      probe = { runId, claimId, check };
+      this.closedWorkerTurns.set(key, probe);
+      if (this.closedWorkerTurns.size > MAX_CLOSED_AGENTS) {
+        this.closedWorkerTurns.delete(this.closedWorkerTurns.keys().next().value!);
+      }
+    }
+    if (!await probe.check || this.closedWorkerTurns.get(key) !== probe || this.disposed) return false;
+    const close = this.closedAgents.get(key);
+    if (close) close.interrupted = true;
+    return true;
+  }
+
+  private async checkClosedOwners(paseo: HostPaseoApi, context: LiveSwarmContext, state: SwarmRootRuntimeState) {
+    if (!state.workerPool || !state.board.claims?.length || state.board.status !== "active") return context;
+    const closed = state.board.claims.filter(claim =>
+      isActiveSwarmClaim(claim) && context.directory.get(claim.agentId)?.status === "closed");
+    if (!closed.length) return context;
+    let directory: Map<string, SwarmHostAgentRecord> | undefined;
+    let resumeDeadlineMs: number | undefined;
+    await mapLaunchChecks(closed, async claim => {
+      const { agentId } = claim;
+      const row = context.directory.get(agentId)!;
+      if (sleepingWorker(context, state, agentId, row)?.claim !== claim ||
+          !await this.interruptedOwner(paseo, state, claim)) return;
+      // A runtime close observed by this plugin is definitive. At startup
+      // Paseo also lists interrupted owners as closed while queuing resumes.
+      if (!this.closedAgents.has(rootKey(state.serverId, agentId)) && !this.turns.has(agentId) &&
+          this.now() < this.startupResumeDeadline) {
+        resumeDeadlineMs = this.startupResumeDeadline;
+        return;
+      }
+      directory ??= new Map(context.directory);
+      directory.set(agentId, { ...row, interrupted: true });
+    });
+    return directory || resumeDeadlineMs ? { ...context, directory: directory ?? context.directory, resumeDeadlineMs } : context;
+  }
+
   // A directory scan can recover a consumed SDK ticket without an open callback.
   // Recheck existing bindings too, as host workspace aliases can move across restarts.
-  private async verifyRecoveryWorktrees(paseo: HostPaseoApi, context: LiveSwarmContext, signal: AbortSignal): Promise<DiscoveredRoot> {
+  private async verifyRecoveryDirectory(paseo: HostPaseoApi, context: LiveSwarmContext, signal: AbortSignal): Promise<DiscoveredRoot> {
     const { liveAgentsById, localServerId, rootCommanderId } = context;
-    if (!liveAgentsById.size) return context;
+    if (!liveAgentsById.size && ![...context.directory.values()].some(row =>
+      row.status === "closed" && parseSwarmWorkerMarkers(row.labels, row.metadata)?.rootCommanderId === rootCommanderId)) return context;
     const closed = context.root.status === "closed";
     const state = await this.store.ensureLoaded(localServerId, rootCommanderId, { readOnly: closed || !this.enabled() });
     if (!state || state.corrupted) return context;
+    context = await this.checkClosedOwners(paseo, context, state);
     if (!closed) this.observeRegistrations(state, liveAgentsById);
     const protectedTrees = !!state.board.returnedWorktrees?.length;
     const live = new Map(liveAgentsById);
@@ -4521,7 +4589,7 @@ export class SwarmRuntimeService {
         (caller.parentServerId && caller.parentServerId !== context.localServerId) ||
         (options.workspaceId && options.workspaceId !== context.root.workspaceId)) return fail("FORBIDDEN_ROLE");
     try {
-      const verified = await this.verifyRecoveryWorktrees(paseo, context, options.signal ?? this.signal);
+      const verified = await this.verifyRecoveryDirectory(paseo, context, options.signal ?? this.signal);
       if (swarmServerId(paseo, context.rootCommanderId) !== context.localServerId) return fail("HOST_UNAVAILABLE");
       // Workspace RPCs stage their titles until after the final Commander check.
       if (options.workspaceId === undefined) {
@@ -5101,7 +5169,7 @@ export class SwarmRuntimeService {
   async reconcileRoot(paseo: HostPaseoApi, context: LiveSwarmContext, options: Omit<SwarmRootReadOptions, "allowClosedRootRead"> = {}) {
     return this.trackScan(context.localServerId, context.rootCommanderId, async tracking => {
       tracking.context = context;
-      const verified = await this.verifyRecoveryWorktrees(paseo, context, options.signal ?? this.signal);
+      const verified = await this.verifyRecoveryDirectory(paseo, context, options.signal ?? this.signal);
       const root = await this.prepare(paseo, verified, options);
       return this.transact(root, options.signal, state => state ? { ok: true as const, state } : fail("ROOT_NOT_FOUND"));
     });
@@ -5245,7 +5313,7 @@ export class SwarmRuntimeService {
   private async reloadWorker(
     paseo: HostPaseoApi, context: LiveSwarmContext, expected: SwarmSchedulerRoot, id: string,
     hold: (mutation: Promise<unknown>) => void,
-  ): Promise<"ready" | "failed" | "stale"> {
+  ): Promise<"rescan" | "failed" | "stale"> {
     const { localServerId: serverId, rootCommanderId } = context;
     const ref = paseo.agents.ref(id);
     if (ref.address.serverId !== serverId) return "stale";
@@ -5269,14 +5337,16 @@ export class SwarmRuntimeService {
         return pending;
       }, this.signal, 30_000);
     } catch {
-      // The provider can fail after open.before, or a competing send can win.
-      // A refreshed live session is authoritative in either case.
+      if (this.disposed || ref.address.serverId !== serverId) return "stale";
+      // A lost reply can hide a successful open. Only a positive observation
+      // of closure can retire the worker before the next directory scan.
+      const snapshot = await boundedRead(() => ref.refresh(), this.signal, 2_000).catch(() => undefined);
+      if (this.disposed || ref.address.serverId !== serverId) return "stale";
+      const current = snapshot?.agent;
+      if (current?.id === id && (current.archivedAt || current.status === "closed" ||
+          String(current.status) === "archived")) return "failed";
     }
-    if (this.disposed) return "stale";
-    const current = await readAgentBounded(paseo, id, this.signal);
-    if (ref.address.serverId !== serverId || this.disposed) return "stale";
-    if (!current || current.archivedAt || current.status === "closed" || current.status === "error") return "failed";
-    return "ready";
+    return "rescan";
   }
 
   private async schedulerHost(paseo: HostPaseoApi, key: string): Promise<SwarmSchedulerHost | null> {
@@ -7188,6 +7258,7 @@ export class SwarmRuntimeService {
       const openSeq = agent.openSeq ?? this.options.getOpenSeq?.(agent.id);
       if (closed && closed.openSeq == null && openSeq == null) this.retireClose(key, closed.scanSeq);
       else if (this.isClosed(serverId, agent.id, openSeq)) return Promise.resolve();
+      this.closedWorkerTurns.delete(key);
       this.rememberAgentTitle(paseo, serverId, agent.id, agent.title);
     }
     return this.refreshAgent(paseo, agent, false);
@@ -7757,7 +7828,9 @@ export class SwarmRuntimeService {
     if (this.disposed || isCloseStale() || host?.status !== "closed" || !view || !current ||
         swarmServerId(paseo, id) !== serverId) return false;
     const row = normalizeAgent(host);
-    if (!sleepingWorker(view.context, current, id, row)) return false;
+    const binding = sleepingWorker(view.context, current, id, row);
+    if (!binding || (binding.claim && await this.interruptedOwner(paseo, current, binding.claim)) ||
+        this.disposed || isCloseStale()) return false;
     // Preserve already queued notices and fence the previous live scan.
     this.recordScanFence(key, nextSwarmScanSeq());
     const agentsById = new Map(view.context.agentsById);
@@ -7890,6 +7963,15 @@ export class SwarmRuntimeService {
         if (current) {
           current.liveAgentsById.delete(agent.id);
           current.agents = current.agents.filter(item => item.agentId !== agent.id);
+          if (state.workerPool && !rootClosed) {
+            // A stale live binding would turn a real exit into a paused owner
+            // until the next board read. Sleepers returned before this path.
+            const agentsById = new Map(current.context.agentsById);
+            const directory = new Map(current.context.directory);
+            agentsById.delete(agent.id);
+            directory.delete(agent.id);
+            current.context = { ...current.context, agentsById, directory };
+          }
           current.pendingWakeupAgentIds = new Set([...current.pendingWakeupAgentIds].filter(id => id !== agent.id));
           current.watchdogAgents = current.watchdogAgents.map(item => item.agentId === agent.id
             ? { agentId: agent.id, status: archived ? "archived" : "closed", updatedAtMs: nowMs } : item);
@@ -7900,6 +7982,10 @@ export class SwarmRuntimeService {
         await this.doorbell(paseo, serverId).onAgentEnded(rootCommanderId, agent.id);
         if (isCloseStale()) return;
         const state = this.store.getState(serverId, rootCommanderId);
+        if (state?.board.status === "active" && !this.views.has(key) && this.enabled() &&
+            state.board.claims?.some(claim => claim.agentId === agent.id && isActiveSwarmClaim(claim))) {
+          await this.refreshAgent(paseo, { id: rootCommanderId }, false);
+        }
         if (state && this.enabled() && agent.id !== rootCommanderId && hasUnsettledParentAlerts(state)) {
           if (!this.views.has(key) || !state.reconciled) await this.refreshAgent(paseo, { id: rootCommanderId }, false);
           else await ringParentAlerts(this.doorbell(paseo, serverId), state);
@@ -8190,6 +8276,7 @@ export class SwarmRuntimeService {
     this.planScans.clear();
     this.taskBindings.clear();
     this.closedAgents.clear();
+    this.closedWorkerTurns.clear();
     this.activeCloseSeqs.clear();
     this.retiredCloseSeqByAgent.clear();
     this.treeCloseSeqByOwner.clear();

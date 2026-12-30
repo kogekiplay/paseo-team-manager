@@ -33,7 +33,7 @@ export interface SwarmSchedulerRoot extends Pick<WorkspaceClaimRoot, "workspaceI
 export interface SwarmWorkerEvidence {
   actor: SwarmActor;
   idle: boolean;
-  reload?: (expected: SwarmSchedulerRoot) => Promise<"ready" | "failed" | "stale">;
+  reload?: (expected: SwarmSchedulerRoot) => Promise<"rescan" | "failed" | "stale">;
   verifiedTaskIds: ReadonlySet<string>;
   verifiedWorktree?: boolean;
 }
@@ -109,7 +109,7 @@ interface RootState {
   deadline: number;
   pending?: Promise<void>;
   replacement?: SwarmRotationSeat;
-  failedReloads?: Map<string, number>;
+  reloadAttempts?: Map<string, { epoch: number; idleSinceMs: number | null }>;
 }
 
 type ScaleScope = Pick<SwarmSchedulerRoot, "board" | "workerPool" | "authorizationVersion">;
@@ -424,6 +424,7 @@ export class SwarmPoolScheduler {
     }
     if (result.ok && !result.replayed && result.claim && !this.disposed) {
       const claim = result.claim;
+      this.roots.get(rootKey)?.reloadAttempts?.delete(claim.workerId);
       await this.notify(rootKey, () => this.options.onHandoff?.(rootKey, claim));
     }
     return result;
@@ -466,7 +467,14 @@ export class SwarmPoolScheduler {
 
   private async evaluate(rootKey: string, refresh?: "contention" | "scale"): Promise<number> {
     const host = await this.options.readHost(rootKey);
-    if (this.disposed || !host || host.board.status !== "active" || !host.policy.poolEnabled
+    const root = this.roots.get(rootKey);
+    if (host && root?.reloadAttempts?.size) {
+      for (const id of root.reloadAttempts.keys()) {
+        const worker = host.workerPool.workers.find(item => item.workerId === id);
+        if (host.board.status !== "active" || worker?.state !== "idle") root.reloadAttempts.delete(id);
+      }
+    }
+    if (this.disposed || !root || !host || host.board.status !== "active" || !host.policy.poolEnabled
       || !checkSwarmBriefPlan(host.board.brief, host.board).ok) return Infinity;
     const idle = host.workerPool.workers.filter(worker => {
       const proof = host.evidence.get(worker.workerId);
@@ -497,19 +505,17 @@ export class SwarmPoolScheduler {
         if (preview.ok && proof.reload) {
           // Reload outside all locks. The serialized Root drain takes a fresh
           // directory and seat snapshot before any grant or further reload.
-          const root = this.roots.get(rootKey)!;
-          const outcome = root.failedReloads?.get(worker.workerId) === workerEpoch
+          const attempt = root.reloadAttempts?.get(worker.workerId);
+          const outcome = attempt?.epoch === workerEpoch && attempt.idleSinceMs === worker.idleSinceMs
             ? "failed" : await proof.reload(snapshot);
           if (this.disposed) return Infinity;
           if (outcome === "stale") return this.now() + 2_000;
-          if (outcome === "failed") {
-            // A concurrent board write can invalidate retirement. Retry its
-            // version check on the next scan, without repeating the host call.
-            root.failedReloads ??= new Map();
-            root.failedReloads.set(worker.workerId, workerEpoch);
-            await this.rotateIdle(rootKey, snapshot, worker, target);
-          }
-          if (outcome === "ready") this.markDirty(rootKey);
+          // Even a successful reload can close again before the scan. Only
+          // another assignment (or a new worker epoch) starts a fresh wait.
+          root.reloadAttempts ??= new Map();
+          root.reloadAttempts.set(worker.workerId, { epoch: workerEpoch, idleSinceMs: worker.idleSinceMs });
+          if (outcome === "failed") await this.rotateIdle(rootKey, snapshot, worker, target);
+          else this.markDirty(rootKey);
           return this.now() + (this.options.debounceMs ?? 10);
         }
         const result = preview.ok ? await this.transact(rootKey, host, input, target) : preview;
@@ -567,7 +573,7 @@ export class SwarmPoolScheduler {
     });
     if (saved && !this.disposed) {
       const state = this.roots.get(rootKey);
-      state?.failedReloads?.delete(workerId);
+      state?.reloadAttempts?.delete(workerId);
       if (state && candidate) {
         const { runId, generation, revision } = host.board;
         state.replacement = { runId, generation, revision, taskId: candidate.task.taskId, slotId: candidate.slot?.slotId };
@@ -691,7 +697,9 @@ export class SwarmPoolScheduler {
         this.options.onError?.(key, error);
       } finally {
         root.pending = undefined;
-        if (root.deadline === Infinity) this.roots.delete(key);
+        // A scan can be unavailable just after reload. Keep the attempt
+        // until an authoritative observation, without arming another timer.
+        if (root.deadline === Infinity && !root.reloadAttempts?.size) this.roots.delete(key);
         this.arm();
       }
     });

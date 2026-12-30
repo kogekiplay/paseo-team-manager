@@ -21,8 +21,10 @@ async function receive(host: Host, reason: string) {
 async function sleepPool(host: Host, count = 1, sleeping = count) {
   success(await host.submit({ operationId: "pool", pool: [{ roleId: "backend", count }] }));
   for (let i = 0; i < sleeping; i++) await host.complete(host.agent(i));
+  const reads = host.calls.get("timeline.refetch");
   await host.advance(hour);
   await host.flushScheduler();
+  assert.equal(host.calls.get("timeline.refetch"), reads);
   for (let i = 0; i < sleeping; i++) assert.equal(host.agent(i).status, "closed");
   assert.deepEqual(host.opens, []);
   assert.deepEqual(host.pauses(), []);
@@ -50,6 +52,48 @@ for (const restart of [false, true]) {
     assert.deepEqual(host.pauses(), []);
   });
 }
+
+test("a worker closed again before the next scan is replaced after one reload", async t => {
+  const host = await swarmHost(t, { timers: t.mock.timers, idleRuntimeCleanup: true, firstReload: "closeAgain" });
+  await sleepPool(host);
+  success(await host.enqueue(0, 1));
+  await host.flushScheduler();
+  assert.equal(host.calls.get("agents.reload"), 1);
+  assert.equal(host.state().workerPool!.workers[0].state, "retired");
+  assert.equal(host.creates.length, 2);
+  await host.complete(host.agent(1));
+  await host.flushScheduler();
+  assert.equal(host.state().board.claims?.[0]?.agentId, host.agent(1).id);
+});
+
+for (const firstReload of ["lostReply", "lostReplyAndRead"] as const) {
+  test("an open worker survives a reload timeout: " + firstReload, async t => {
+    const host = await swarmHost(t, { timers: t.mock.timers, idleRuntimeCleanup: true, firstReload });
+    await sleepPool(host);
+    success(await host.enqueue(0, 1));
+    await host.flushScheduler();
+    assert.equal(host.calls.get("agents.reload"), 1);
+    assert.equal(host.creates.length, 1);
+    assert.equal(host.state().board.claims?.[0]?.agentId, host.agent().id);
+  });
+}
+
+test("releasing a claim permits a new reload after the next hour idle", async t => {
+  const host = await swarmHost(t, { timers: t.mock.timers, idleRuntimeCleanup: true });
+  await sleepPool(host);
+  success(await host.enqueue(0, 1));
+  await host.flushScheduler();
+  const first = host.state().board.claims![0];
+  success(await host.board({ action: "update", operationId: "finish", status: "done", evidence: "reviewed",
+    claimId: first.claimId, taskId: first.taskId, expectedVersion: first.version }, host.agent()));
+  await host.complete(host.agent());
+  await host.advance(hour);
+  assert.equal(host.agent().status, "closed");
+  success(await host.enqueue(1, 1));
+  await host.flushScheduler();
+  assert.equal(host.calls.get("agents.reload"), 2);
+  assert.equal(host.state().board.claims?.[0]?.agentId, first.agentId);
+});
 
 test("restart removes a legacy closed pause only from a verified sleeping idle resident", async t => {
   const host = await swarmHost(t, { timers: t.mock.timers, idleRuntimeCleanup: true });
@@ -142,11 +186,13 @@ for (const restart of [false, true]) {
     await host.complete(actor);
     await host.advance(hour - 1);
     assert.equal(actor.status, "idle");
+    const reads = host.calls.get("timeline.refetch") ?? 0;
     await host.advance(1);
     assert.equal(actor.status, "closed");
     if (restart) await host.reload();
     const summary = await host.summary();
     assert.ok(summary);
+    assert.equal(host.calls.get("timeline.refetch"), reads + (restart ? 2 : 1));
     assert.deepEqual(host.state().board.claims, [claim]);
     assert.equal((await host.board({ action: "read" }, actor)).ok, false);
     const drop = await host.board({ action: "resolve", resolution: "drop_task", operationId: "drop",
@@ -194,9 +240,62 @@ test("a sleeping owner receives the completion of its last awaited task", async 
   await receive(host, "dependency");
 });
 
+const grace = 5 * 60_000;
+const exitReported = (host: Host) => host.state().journal?.events.some(event =>
+  event.kind === "watchdog_flagged" && event.warningKind === "agent_exited_unsubmitted");
+
+test("a close during a turn after plugin reload immediately reports exit with one timeline read", async t => {
+  const host = await swarmHost(t, { timers: t.mock.timers });
+  await host.start();
+  await host.complete(host.agent());
+  await host.before(host.agent(), "next");
+  await host.reload();
+  const reads = host.calls.get("timeline.refetch") ?? 0;
+  await host.close(host.agent());
+  assert.ok(exitReported(host));
+  assert.ok((await host.summary())?.watchdog.warnings.some(w => w.kind === "agent_exited_unsubmitted"));
+  assert.equal(host.calls.get("timeline.refetch"), reads + 1);
+});
+
+for (const resume of [false, true]) {
+  test("a daemon restart waits for interrupted owners, resumeOnStartup=" + resume, async t => {
+    const host = await swarmHost(t, { timers: t.mock.timers });
+    const [claim] = await host.start();
+    await host.before(host.agent(), "first-turn");
+    const reads = host.calls.get("timeline.refetch") ?? 0;
+    await host.restart(resume);
+    assert.ok(!exitReported(host));
+    await host.advance(grace - 1);
+    assert.ok(!exitReported(host));
+    assert.equal(host.agent().status, resume ? "running" : "closed");
+    await host.advance(1);
+    assert.equal(exitReported(host), !resume);
+    assert.equal((await host.summary())?.watchdog.warnings.some(w => w.kind === "agent_exited_unsubmitted"), !resume);
+    assert.deepEqual(host.state().board.claims, [claim]);
+    assert.deepEqual(host.opens, resume ? [{ id: claim.agentId, trigger: "startup" }] : []);
+    if (!resume) assert.equal(host.calls.get("timeline.refetch"), reads + 1);
+  });
+}
+
+test("an unreadable timeline keeps a sleeping owner reachable without repeated probes", async t => {
+  const host = await swarmHost(t, { timers: t.mock.timers });
+  const [claim] = await host.start();
+  await host.before(host.agent(), "unfinished");
+  await host.reload();
+  const reads = host.calls.get("timeline.refetch") ?? 0;
+  host.timeoutNext("timeline.refetch");
+  await host.close(host.agent());
+  await host.advance(grace);
+  await host.summary();
+  assert.ok(!exitReported(host));
+  assert.equal(host.calls.get("timeline.refetch"), reads + 1);
+  success(await host.board(mention(claim.taskId)));
+  await receive(host, "mention");
+});
+
 for (const reason of ["archive", "delete", "interrupted"] as const) {
   test("an unavailable owner still reports exit on " + reason, async t => {
-    const host = await swarmHost(t);
+    const host = await swarmHost(t, { timers: t.mock.timers });
     const [claim] = await host.start();
     const actor = host.agent();
     if (reason === "interrupted") await host.before(actor, "work");
@@ -204,6 +303,10 @@ for (const reason of ["archive", "delete", "interrupted"] as const) {
     await host.close(actor, reason === "interrupted" ? undefined : reason);
     assert.ok((await host.summary())?.watchdog.warnings.some(w => w.kind === "agent_exited_unsubmitted"));
     await host.reload();
+    if (reason === "interrupted") {
+      assert.ok(!(await host.summary())?.watchdog.warnings.some(w => w.kind === "agent_exited_unsubmitted"));
+      await host.advance(grace);
+    }
     assert.ok((await host.summary())?.watchdog.warnings.some(w => w.kind === "agent_exited_unsubmitted"));
     assert.equal((await host.board(mention(claim.taskId))).ok, false);
     assert.deepEqual(host.opens, []);
