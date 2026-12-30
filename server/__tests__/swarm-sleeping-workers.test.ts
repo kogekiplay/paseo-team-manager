@@ -1,18 +1,137 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { join } from "node:path";
 import { test } from "node:test";
 import { success, swarmHost } from "./helpers/swarm-host.ts";
 
 const hour = 60 * 60_000;
+type Host = Awaited<ReturnType<typeof swarmHost>>;
 const mention = (taskId: string) => ({
   action: "post", messageKind: "mention", toTaskId: taskId, operationId: "reply", body: "Continue review",
 });
 
-async function receive(host: Awaited<ReturnType<typeof swarmHost>>, reason: string) {
+async function receive(host: Host, reason: string) {
   assert.ok(host.state().pendingNotifications?.some(item => !item.needsResync && item.wakeReason === reason));
   for (let i = 0; i < 30 && host.state().pendingNotifications?.length; i++) await host.advance(500);
   assert.deepEqual(host.opens, [{ id: host.agent().id, trigger: "message" }]);
   assert.ok(host.state().journal?.events.some(event => event.targetAgentId === host.agent().id &&
     event.kind === "peer_wake" && event.deliveryStatus === "queued"));
+}
+
+async function sleepPool(host: Host, count = 1, sleeping = count) {
+  success(await host.submit({ operationId: "pool", pool: [{ roleId: "backend", count }] }));
+  for (let i = 0; i < sleeping; i++) await host.complete(host.agent(i));
+  await host.advance(hour);
+  await host.flushScheduler();
+  for (let i = 0; i < sleeping; i++) assert.equal(host.agent(i).status, "closed");
+  assert.deepEqual(host.opens, []);
+  assert.deepEqual(host.pauses(), []);
+}
+
+for (const restart of [false, true]) {
+  test("reloads only the required idle residents once" + (restart ? " across restart" : ""), async t => {
+    const host = await swarmHost(t, { timers: t.mock.timers, idleRuntimeCleanup: true, concurrency: 3 });
+    await sleepPool(host, 3);
+    if (restart) await host.reload();
+    success(await host.enqueue(0, 2));
+    await Promise.all([host.flushScheduler(), host.flushScheduler()]);
+    const claims = host.state().board.claims ?? [];
+    assert.equal(claims.length, 2);
+    assert.deepEqual(host.opens, claims.map(claim => ({ id: claim.agentId, trigger: "reload" })));
+    assert.equal(host.creates.length, 3);
+    for (let i = 0; i < 30 && host.state().pendingNotifications?.length; i++) await host.advance(500);
+    await host.reload();
+    await host.flushScheduler();
+    assert.deepEqual(host.state().board.claims, claims);
+    assert.equal(host.calls.get("agents.reload"), 2);
+    for (const claim of claims) {
+      assert.equal(host.notifications.filter(item => item.recipient === claim.agentId).length, 2);
+    }
+    assert.deepEqual(host.pauses(), []);
+  });
+}
+
+test("restart removes a legacy closed pause only from a verified sleeping idle resident", async t => {
+  const host = await swarmHost(t, { timers: t.mock.timers, idleRuntimeCleanup: true });
+  await sleepPool(host);
+  await host.seedClosedCursor();
+  assert.deepEqual(host.pauses(), ["closed"]);
+  await host.reload();
+  assert.deepEqual(host.pauses(), []);
+  success(await host.enqueue(0, 1));
+  await host.flushScheduler();
+  assert.equal(host.state().board.claims?.[0]?.agentId, host.agent().id);
+});
+
+test("prefers a compatible awake worker and respects a reduced concurrency limit", async t => {
+  const host = await swarmHost(t, { timers: t.mock.timers, idleRuntimeCleanup: true, concurrency: 2 });
+  await sleepPool(host, 2, 1);
+  await host.complete(host.agent(1));
+  success(await host.enqueue(0, 1));
+  await host.flushScheduler();
+  assert.equal(host.state().board.claims?.[0]?.agentId, host.agent(1).id);
+  assert.deepEqual(host.opens, []);
+  host.setConcurrency(1);
+  success(await host.enqueue(1, 1));
+  await host.flushScheduler();
+  assert.deepEqual(host.opens, []);
+  assert.equal(host.state().board.claims?.length, 1);
+});
+
+test("a task pinned to a worktree wakes its resident even when a main worker is awake", async t => {
+  const host = await swarmHost(t, { timers: t.mock.timers, idleRuntimeCleanup: true });
+  const tree = join(host.root.cwd, "tree");
+  execFileSync("git", ["init", "-q", "-b", "main", host.root.cwd]);
+  execFileSync("git", ["worktree", "add", "--orphan", "-b", "topic", tree], { cwd: host.root.cwd, stdio: "pipe" });
+  host.workspaces.set("tree", { id: "tree", workspaceDirectory: tree, workspaceKind: "worktree",
+    projectId: "project", parentWorkspaceId: host.root.workspaceId, branch: "topic", metadata: {} });
+  const task = { roleId: "backend", title: "Inspect", isolation: "worktree", existingWorkspaceId: "tree",
+    branchName: "topic", goal: "Check files" };
+  success(await host.submit({ operationId: "pool", pool: [{ roleId: "backend", count: 2 }],
+    tasks: [{ ...task, taskId: "first" }] }));
+  const index = host.state().workerPool!.workers.findIndex(w => w.workspaceId === "tree");
+  const actor = host.agent(index);
+  const pull = success(await host.board({ action: "claim_next", operationId: "pull",
+    expectedVersion: host.state().workerPool!.workers[index].workerVersion }, actor));
+  assert.ok("claim" in pull && pull.claim);
+  success(await host.board({ action: "update", operationId: "finished", status: "done", evidence: "checked",
+    claimId: pull.claim.claimId, taskId: "first", expectedVersion: pull.claim.version }, actor));
+  await host.complete(actor);
+  await host.advance(hour);
+  await host.complete(host.agent(1 - index));
+  success(await host.submit({ operationId: "more", pool: [], tasks: [{ ...task, taskId: "second" }] }));
+  await host.flushScheduler();
+  assert.deepEqual(host.opens, [{ id: actor.id, trigger: "reload" }]);
+  assert.equal(host.state().board.claims?.[0]?.agentId, actor.id);
+  assert.equal(host.creates.length, 2);
+});
+
+for (const refused of [false, true]) {
+  test("retires a failed reload once and " + (refused ? "reports a refused replacement" : "fills its seat"), async t => {
+    const host = await swarmHost(t, { timers: t.mock.timers, idleRuntimeCleanup: true, faults: {
+      "agents.reload": { failAt: [1], code: "AGENT_NOT_FOUND" },
+      ...(refused && { "agents.create": { failAt: [2], code: "PROVIDER_UNAVAILABLE" } }),
+    } });
+    await sleepPool(host);
+    success(await host.enqueue(0, 1));
+    await host.flushScheduler();
+    assert.equal(host.state().workerPool?.workers[0].state, "retired");
+    assert.equal(host.calls.get("agents.create"), 2);
+    if (refused) {
+      const alert = host.state().parentAlerts?.find(alert => alert.kind === "dispatch_failed");
+      assert.equal(alert?.lastErrorCode, "PROVIDER_UNAVAILABLE");
+      assert.match(alert.frozenText ?? "", /提供商不可用/);
+      await host.reload();
+    } else {
+      await host.complete(host.agent(1));
+      await host.flushScheduler();
+      assert.equal(host.state().board.claims?.[0]?.agentId, host.agent(1).id);
+    }
+    await host.advance(60_000);
+    await host.flushScheduler();
+    assert.equal(host.calls.get("agents.reload"), 1);
+    assert.equal(host.calls.get("agents.create"), 2);
+  });
 }
 
 for (const restart of [false, true]) {
@@ -84,7 +203,14 @@ for (const reason of ["archive", "delete", "interrupted"] as const) {
     else await host.complete(actor);
     await host.close(actor, reason === "interrupted" ? undefined : reason);
     assert.ok((await host.summary())?.watchdog.warnings.some(w => w.kind === "agent_exited_unsubmitted"));
-    assert.deepEqual((await host.board(mention(claim.taskId))).ok, false);
+    await host.reload();
+    assert.ok((await host.summary())?.watchdog.warnings.some(w => w.kind === "agent_exited_unsubmitted"));
+    assert.equal((await host.board(mention(claim.taskId))).ok, false);
     assert.deepEqual(host.opens, []);
+    if (reason === "interrupted") {
+      await host.reopen(actor);
+      assert.deepEqual(host.pauses(), []);
+      assert.equal((await host.board({ action: "read" }, actor)).ok, true);
+    }
   });
 }

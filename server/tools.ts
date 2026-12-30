@@ -30,7 +30,7 @@ import { isSwarmMemberDispatchable } from "../shared/swarm-plan.ts";
 import { formatToolCallErrorText, RosterSnapshotSchema } from "../shared/roster-timeline.ts";
 import { evaluateSubagentSync, selectSubagentTargetSpec } from "../shared/team-sync.ts";
 import {
-  CLOSED_ARCHIVE_GRACE_MS, selectSubagentsToArchive, selectSwarmManagedArchivePlan, type SubagentHygieneCandidate,
+  CLOSED_ARCHIVE_GRACE_MS, keepIdlePoolWorker, selectSubagentsToArchive, selectSwarmManagedArchivePlan, type SubagentHygieneCandidate,
 } from "../shared/subagent-hygiene.ts";
 import { parseSwarmAgentMarkers } from "../shared/swarm-scope.ts";
 import { getSwarmReservationEffectiveExpiryMs, type SwarmAuthoritativeCapacity } from "../shared/swarm-capacity.ts";
@@ -648,8 +648,7 @@ async function archiveSubagents(
         const state = serverId && swarmRuntime ? swarmRuntime.getRootRunSnapshot(serverId, parentId) : null;
         const flags = swarmArchiveFlags(current, state);
         if (flags.hasActiveSwarmTask || flags.hasActiveSwarmClaim || flags.hasPendingSwarmReservation ||
-            flags.hasUnmergedWorktree || (current.status === "idle" && flags.swarmWorkerState === "idle" &&
-              flags.swarmPoolKeepIdle && !flags.swarmPoolRetireRequested)) return false;
+            flags.hasUnmergedWorktree || keepIdlePoolWorker(current.status, mode, flags)) return false;
         const identity = resolveSessionIdentity(current);
         if (identity.protectedFromParentArchive || !hasLocalParent(paseo, identity, lead?.id ?? parentId)) return false;
         if (current.status === "idle") {

@@ -781,6 +781,11 @@ export function swarmAlertNotice(kind: SwarmParentAlertKind, code?: string,
     return outcome + "，" + resume + reassign;
   }
   if (kind === "dispatch_failed") {
+    if (code === "PROVIDER_UNAVAILABLE") return "派发失败，模型提供商不可用。请检查提供商设置。";
+    if (code === "PERMISSION_DENIED") return "派发失败，宿主拒绝了创建工人的权限请求。";
+    if (code === "INVALID_ARGUMENT") return "派发失败，宿主无法接受工人的启动参数。";
+    if (code === "AGENT_CREATE_REJECTED") return "派发失败，宿主拒绝创建工人。";
+    if (code === "AGENT_CREATE_FAILED") return "派发失败，宿主创建工人会话失败。";
     if (code === "WORKSPACE_CREATE_UNAUTHORIZED") return "派发失败，缺少创建工作区的权限。请用户检查工作区授权。";
     if (code === "TOOL_DISABLED") return "派发失败，创建工人的工具已停用。请用户检查工具设置。";
   }

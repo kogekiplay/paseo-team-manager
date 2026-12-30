@@ -30,15 +30,18 @@ export interface SwarmSchedulerRoot extends Pick<WorkspaceClaimRoot, "workspaceI
   authorizationVersion: string;
 }
 
+export interface SwarmWorkerEvidence {
+  actor: SwarmActor;
+  idle: boolean;
+  reload?: (expected: SwarmSchedulerRoot) => Promise<"ready" | "failed" | "stale">;
+  verifiedTaskIds: ReadonlySet<string>;
+  verifiedWorktree?: boolean;
+}
+
 export interface SwarmSchedulerHost extends SwarmSchedulerRoot {
   /** Recheck missing models after serving the other roles. Returns the next catalog retry deadline. */
   recoverMissingModels?: () => Promise<number>;
-  evidence: ReadonlyMap<string, {
-    actor: SwarmActor;
-    idle: boolean;
-    verifiedTaskIds: ReadonlySet<string>;
-    verifiedWorktree?: boolean;
-  }>;
+  evidence: ReadonlyMap<string, SwarmWorkerEvidence>;
   /** All relevant checkouts and aliases, using coordinator physical keys. */
   workspaceIdentities: ReadonlyMap<string, string>;
   taskWorkspaces?: ReadonlyMap<string, string>;
@@ -106,6 +109,7 @@ interface RootState {
   deadline: number;
   pending?: Promise<void>;
   replacement?: SwarmRotationSeat;
+  failedReloads?: Map<string, number>;
 }
 
 type ScaleScope = Pick<SwarmSchedulerRoot, "board" | "workerPool" | "authorizationVersion">;
@@ -300,7 +304,9 @@ function prepare(
   }
   if (!prior) {
     if (board.status !== "active" || !policy.poolEnabled) return recordWait(board, input, nowMs, "DRAINING");
-    if (!proof.idle || worker.state !== "idle" || worker.assignment) return failure("WORKER_BUSY");
+    // A sleeping worker may preview a specific seat, never commit it or pull.
+    const previewReload = proof.reload && target && !lease;
+    if ((!proof.idle && !previewReload) || worker.state !== "idle" || worker.assignment) return failure("WORKER_BUSY");
     if (!checkSwarmBriefPlan(board.brief, board).ok) return recordWait(board, input, nowMs, "WAITING_APPROVAL");
     if (!withinCapacity(root, worker)) return recordWait(board, input, nowMs, "WAITING_RESOURCE");
   }
@@ -464,11 +470,12 @@ export class SwarmPoolScheduler {
       || !checkSwarmBriefPlan(host.board.brief, host.board).ok) return Infinity;
     const idle = host.workerPool.workers.filter(worker => {
       const proof = host.evidence.get(worker.workerId);
-      return worker.state === "idle" && !worker.assignment && proof?.idle && proof.actor.bound &&
+      return worker.state === "idle" && !worker.assignment && proof && (proof.idle || proof.reload) && proof.actor.bound &&
         proof.actor.agentId === worker.agentId && proof.actor.roleId === worker.roleId &&
         host.workerEpochs.has(worker.workerId) && withinCapacity(host, worker);
     })
-      .sort((a, b) => a.idleSinceMs! - b.idleSinceMs! || a.workerId.localeCompare(b.workerId));
+      .sort((a, b) => Number(host.evidence.get(b.workerId)!.idle) - Number(host.evidence.get(a.workerId)!.idle)
+        || a.idleSinceMs! - b.idleSinceMs! || a.workerId.localeCompare(b.workerId));
     let snapshot = host;
     // Only a seat filled by this pass can advance the task version covered by its proof.
     // Changes to other tasks/workers in a concurrent commit still require a new host read.
@@ -487,6 +494,24 @@ export class SwarmPoolScheduler {
         const input = { actor: proof.actor, workerId: worker.workerId, workerEpoch, operationId: "assign-" + randomUUID() };
         const preview = prepare(host, snapshot, input, this.now(), undefined, target);
         if (!preview.ok && preview.code !== "VERSION_CONFLICT") continue;
+        if (preview.ok && proof.reload) {
+          // Reload outside all locks. The serialized Root drain takes a fresh
+          // directory and seat snapshot before any grant or further reload.
+          const root = this.roots.get(rootKey)!;
+          const outcome = root.failedReloads?.get(worker.workerId) === workerEpoch
+            ? "failed" : await proof.reload(snapshot);
+          if (this.disposed) return Infinity;
+          if (outcome === "stale") return this.now() + 2_000;
+          if (outcome === "failed") {
+            // A concurrent board write can invalidate retirement. Retry its
+            // version check on the next scan, without repeating the host call.
+            root.failedReloads ??= new Map();
+            root.failedReloads.set(worker.workerId, workerEpoch);
+            await this.rotateIdle(rootKey, snapshot, worker, target);
+          }
+          if (outcome === "ready") this.markDirty(rootKey);
+          return this.now() + (this.options.debounceMs ?? 10);
+        }
         const result = preview.ok ? await this.transact(rootKey, host, input, target) : preview;
         if (this.disposed) return Infinity;
         if (!result.ok) {
@@ -542,6 +567,7 @@ export class SwarmPoolScheduler {
     });
     if (saved && !this.disposed) {
       const state = this.roots.get(rootKey);
+      state?.failedReloads?.delete(workerId);
       if (state && candidate) {
         const { runId, generation, revision } = host.board;
         state.replacement = { runId, generation, revision, taskId: candidate.task.taskId, slotId: candidate.slot?.slotId };

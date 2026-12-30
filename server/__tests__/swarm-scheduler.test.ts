@@ -962,6 +962,34 @@ test("worker rotation skips a busy seat, a transient file conflict and an unveri
   scheduler.dispose();
 });
 
+test("a competing board write during a failed reload cannot cause another reload", async () => {
+  const h = new Harness();
+  h.enqueue(task("first"));
+  let reloads = 0;
+  const scheduler = h.scheduler({
+    async readHost() {
+      const host = h.host();
+      const evidence = new Map(host.evidence);
+      const id = h.pool.workers[0].workerId;
+      evidence.set(id, {
+        ...evidence.get(id)!, idle: false,
+        async reload() {
+          h.unlocked();
+          if (++reloads === 1) h.enqueue(task("another"));
+          return "failed";
+        },
+      });
+      return { ...host, evidence };
+    },
+  });
+  await scheduler.schedule("root");
+  await scheduler.schedule("root");
+  assert.deepEqual(h.errors, []);
+  assert.equal(reloads, 1);
+  assert.equal(h.pool.workers[0].state, "retired");
+  assert.deepEqual(h.sent, []);
+});
+
 test("rotation rechecks an idle seat under the Root lock before releasing capacity", async () => {
   const h = new Harness();
   h.enqueue(task("tree", { isolation: "worktree" }));

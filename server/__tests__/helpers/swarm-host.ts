@@ -7,6 +7,7 @@ import { isActiveSwarmClaim, MAX_SWARM_SNAPSHOT_BYTES } from "../../../shared/sw
 import { DEFAULT_TEAM_SETTINGS } from "../../../shared/settings.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { buildSwarmModeTogglePatch, MAX_SWARM_PLAN_BATCH } from "../../../shared/swarm-mode.ts";
+import { initialSwarmDeliveryState, swarmDeliveryKey } from "../../../shared/swarm-runtime-state.ts";
 import type { HostPaseoApi } from "../../paseo-types.ts";
 import { SwarmRuntimeService, type SwarmCaller, type SwarmRuntimeServiceOptions } from "../../swarm-runtime.ts";
 import { SwarmStore, fileName, type SwarmPersistedRootState, SwarmPersistedRootStateSchema } from "../../swarm-store.ts";
@@ -116,7 +117,7 @@ type HostConfig = {
   pageSize?: number;
   timers?: TestContext["mock"]["timers"];
   idleRuntimeCleanup?: boolean;
-  faults?: Partial<Record<Endpoint, { delayMs?: number; failAt?: number[] }>>;
+  faults?: Partial<Record<Endpoint, { delayMs?: number; failAt?: number[]; code?: string }>>;
 };
 
 function checkBoard({ board, workerPool }: SwarmPersistedRootState, versions: Map<string, number>) {
@@ -153,7 +154,7 @@ export async function swarmHost(t: { after(cleanup: () => Promise<void>): void }
     const fault = config.faults?.[name];
     if (fault?.delayMs) await delay(fault.delayMs);
     if (timeouts.delete(name) || fault?.failAt?.includes(call)) {
-      throw Object.assign(new Error(name + " timed out"), { code: "ETIMEDOUT" });
+      throw Object.assign(new Error(name + " failed"), { code: fault?.code ?? "ETIMEDOUT" });
     }
   }
   config.timers?.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
@@ -287,7 +288,9 @@ export async function swarmHost(t: { after(cleanup: () => Promise<void>): void }
         messageId: string; sourceAgentId: string; sourceAgentServerId?: string;
       }) {
         await request("agents.send");
-        if (rows.get(id)?.status === "closed") await loadSession(id, "message");
+        const recipient = rows.get(id);
+        if (recipient?.status === "closed") await loadSession(id, "message");
+        if (recipient && id !== root.id && !lastActivity.has(id)) recipient.status = "running";
         lastActivity.set(id, Date.now());
         notifications.push({ id: messageId, recipient: id });
         if (id === root.id) {
@@ -377,7 +380,7 @@ export async function swarmHost(t: { after(cleanup: () => Promise<void>): void }
       assert.ok(auth.authorized);
       assert.ok(await auth.recordTools?.());
       rows.set(opening.agentId, { ...root, workspaceId, cwd, id: opening.agentId, parentAgentId: root.id, title: input.title,
-        status: "running", model: createdModel(input) ?? root.model,
+        status: "idle", model: createdModel(input) ?? root.model,
         labels: input.labels, metadata: input.metadata });
       return ref(opening.agentId);
     } catch (error) {
@@ -485,6 +488,15 @@ export async function swarmHost(t: { after(cleanup: () => Promise<void>): void }
     await store.ensureLoaded(serverId, root.id);
     success(await board({ action: "read" }));
   }
+  async function seedClosedCursor() {
+    const { board, workerDispatchJobs } = state();
+    const job = workerDispatchJobs![0];
+    const key = swarmDeliveryKey({ ...board, agentId: job.preallocatedAgentId,
+      dispatchId: job.workerId, attempt: job.workerEpoch });
+    success(await store.mutateRoot(serverId, root.id, current => ({
+      deliveryState: { ...current.deliveryState, [key]: { ...initialSwarmDeliveryState(0), pausedReason: "closed" } },
+    })));
+  }
   async function close(actor: Row, reason?: "archive" | "delete") {
     actor.status = "closed";
     if (reason === "archive") actor.archivedAt = new Date().toISOString();
@@ -551,7 +563,9 @@ export async function swarmHost(t: { after(cleanup: () => Promise<void>): void }
     timeline: ref(root.id).timeline, appendTimeline,
     plan, start, snapshot, state, agent, root, board, before, after, pause, complete, consumeWake, pauses,
     sent, alerts, creates, calls, notifications, reload, close, reopen, advance, verify, checkAlert, opens,
-    submit, summary: () => runtime.getWorkspaceBoardSummary(paseo, root.id),
+    submit, enqueue, workspaces, seedClosedCursor, summary: () => runtime.getWorkspaceBoardSummary(paseo, root.id),
+    flushScheduler: () => runtime["scheduler"](paseo, serverId).flush(),
+    setConcurrency(count: number) { settings.swarmMode.targetConcurrency = count; },
     timeoutNext: (name: Endpoint) => timeouts.add(name),
     writes: () => writes, scans: () => scans, forced: () => forced,
   };
