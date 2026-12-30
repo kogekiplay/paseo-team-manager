@@ -1,4 +1,4 @@
-import { useTranslation } from "@getpaseo/plugin/client";
+import { useHosts, useTranslation } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { memo, useCallback } from "react";
 import { Pressable, Text, View } from "react-native";
@@ -62,21 +62,35 @@ const RefreshButton = memo(function RefreshButton({
   );
 });
 
+/** How the app is connected to a host. Undefined if it doesn't tell. */
+function useHostStatus(hostId: string) {
+  const hosts = typeof useHosts === "function" ? useHosts() : [];
+  return hosts.find(({ serverId }) => serverId === hostId)?.status;
+}
+
+interface LiveBadgeProps extends Omit<ActivityPartProps, "theme"> {
+  readonly hostId: string;
+  readonly isLegacyServer: boolean;
+}
+
 /** Follows the connection itself, for the same reason as `RefreshButton`. */
 const LiveBadge = memo(function LiveBadge({
   controller,
+  hostId,
   isLegacyServer,
   styles,
-}: Omit<ActivityPartProps, "theme"> & { readonly isLegacyServer: boolean }) {
+}: LiveBadgeProps) {
   const { t } = useTranslation(swarmMessages);
+  const hostStatus = useHostStatus(hostId);
   const selectBadge = useCallback(
     (snapshot: SwarmActivitySnapshot) =>
       resolveSwarmDashboardLiveBadge({
         ...snapshot,
+        hostStatus,
         directoryRevoked: Boolean(snapshot.directoryRevoked),
         isLegacyServer,
       }),
-    [isLegacyServer],
+    [hostStatus, isLegacyServer],
   );
   const { tone, labelKey } = useSwarmActivity(controller, selectBadge);
   const [pillStyle, textStyle] =
@@ -114,6 +128,7 @@ const RunPosition = memo(function RunPosition({
 });
 
 export interface SwarmDashboardHeaderProps extends ActivityPartProps {
+  readonly hostId: string;
   /** Null without a run. */
   readonly status: WorkspaceSwarmBoardSummary["status"] | null;
   readonly eventCount: number;
@@ -138,6 +153,7 @@ export interface SwarmDashboardHeaderProps extends ActivityPartProps {
 /** The state of the run in numbers, and the tabs. */
 export const SwarmDashboardHeader = memo(function SwarmDashboardHeader({
   controller,
+  hostId,
   status,
   eventCount,
   doneTaskCount,
@@ -276,6 +292,7 @@ export const SwarmDashboardHeader = memo(function SwarmDashboardHeader({
 
         <LiveBadge
           controller={controller}
+          hostId={hostId}
           isLegacyServer={isLegacyServer}
           styles={styles}
         />

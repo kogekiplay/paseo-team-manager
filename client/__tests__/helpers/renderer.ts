@@ -197,6 +197,8 @@ export function createVNode(type: VNode["type"], props: Props): VNode {
   return { type, props, children: [] };
 }
 
+const NO_HOSTS: readonly never[] = [];
+
 export function createRenderer(globals?: Props) {
   const subscriptions = new Set<unknown>();
   const renders = new Map<string, number>();
@@ -292,6 +294,8 @@ export function createRenderer(globals?: Props) {
       };
       return { locale: "en", t };
     },
+    // The app knows no host, which tells a view nothing about its own.
+    useHosts: () => NO_HOSTS,
     useRpc: (def: unknown) => react.useCallback((input: unknown) => state.rpcHandler(def, input), [def]),
     useWorkspaceLayout(_workspaceId: string, selector?: (layout: Props) => unknown) {
       const layout = { panes: [{ tabs: [{ id: "tab-1", active: true }, { id: "tab-narrow", active: true }], activeTabId: "tab-1" }] };

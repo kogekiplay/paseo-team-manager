@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it, type TestContext } from "node:test";
+import type { PluginHostSummary } from "@getpaseo/plugin/client";
 import * as contractsModule from "../../shared/contracts.ts";
 import type {
   SwarmChangesInput,
@@ -383,7 +384,28 @@ function pressButton(root: VChild, label: string): void {
   press(button);
 }
 
+type HostStatus = PluginHostSummary["status"];
+
+/** The hosts of the app, as `useHosts` tells of them. The dashboard belongs to the first. */
+function createHostList({ useSyncExternalStore }: ReturnType<typeof createRenderer>["react"]) {
+  const other: PluginHostSummary = { serverId: "host-2", label: "Other", status: "offline" };
+  const listeners = new Set<() => void>();
+  let hosts: readonly PluginHostSummary[] = [];
+  function setStatus(status: HostStatus | null): void {
+    hosts = status ? [other, { serverId: "host-1", label: "Mine", status }] : [other];
+    for (const listener of listeners) listener();
+  }
+  setStatus("online");
+  const subscribe = (listener: () => void) => {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  };
+  return { setStatus, useHosts: () => useSyncExternalStore(subscribe, () => hosts) };
+}
+
 interface DashboardOptions {
+  /** Whether the app has `useHosts`. */
+  readonly tellsHosts?: boolean;
   readonly locale?: Locale;
   readonly eventCount?: number;
   readonly isReachable?: boolean;
@@ -392,7 +414,7 @@ interface DashboardOptions {
 /** Opens the dashboard and lets it load. */
 async function openDashboard(
   t: TestContext,
-  { locale = "en", isReachable = true, ...hostOptions }: DashboardOptions = {},
+  { locale = "en", isReachable = true, tellsHosts = true, ...hostOptions }: DashboardOptions = {},
 ) {
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: START_MS });
   const host = createHost(hostOptions);
@@ -400,7 +422,9 @@ async function openDashboard(
   const renderer = createRenderer();
   const { useTabState } = renderer.sdk;
   let layoutState = createLayout(TAB_ID);
+  const hostList = createHostList(renderer.react);
   Object.assign(renderer.sdk, {
+    useHosts: tellsHosts ? hostList.useHosts : undefined,
     useRpc: () => host.readTeam,
     // Shows the events next to the board from the start.
     useTabState: (tab: { id: string }, schema: unknown, initial: object) =>
@@ -456,6 +480,26 @@ async function openDashboard(
       await settle();
     },
     readTexts: () => readTexts(view.tree),
+    /** Changes the connection of the app to the host, and tells what that draws again. */
+    setHostStatus(status: HostStatus | null) {
+      renderer.renders.clear();
+      act(() => hostList.setStatus(status));
+      return Object.fromEntries(renderer.renders);
+    },
+    /** What the badge says about the connection, and its color. */
+    readConnection() {
+      const labels = ["Connected", "Syncing", "Reconnecting", "Disconnected", "Stale"]
+        .map((state) => say(`dashboard.live${state}`))
+        .concat(say("dashboard.revokedBadge"));
+      const [badge, ...others] = collectNodesByPredicate(view.tree, (node) =>
+        node.type === "Text" && labels.includes(readTexts(node).join("")),
+      );
+      assert.ok(badge && others.length === 0, "There is not one badge");
+      const { color } = badge.props.style as { color: unknown };
+      const { statusSuccess, statusWarning, statusDanger } = props.theme.colors;
+      const tones = { [statusSuccess]: "good", [statusWarning]: "wait", [statusDanger]: "bad" };
+      return [readTexts(badge).join(""), tones[String(color)]];
+    },
     hasButton: (key: string) => findButton(view.tree, say(key)) !== undefined,
     press: (key: string) => pressButton(view.tree, say(key)),
     /** The texts of the line that tells why the dashboard is out of date. */
@@ -725,6 +769,67 @@ describe("dashboard that cannot get current", () => {
       dashboard.assertCurrent(OLD_TITLE);
     });
   }
+});
+
+describe("dashboard whose host goes away", () => {
+  // Its subscriptions stay open, so nothing but the app knows that the host is gone.
+  for (const [locale, live, reconnecting, disconnected] of [
+    ["en", "Live", "Reconnecting", "Disconnected"],
+    ["zh-CN", "实时", "重连中", "已断开"],
+  ] as const) {
+    it(`says so at once, and says when it is back: ${locale}`, async (t) => {
+      const { dashboard } = await openDashboard(t, { locale });
+      assert.deepEqual(dashboard.readConnection(), [live, "good"]);
+      for (const [status, label, tone] of [
+        ["offline", disconnected, "bad"],
+        ["connecting", reconnecting, "wait"],
+        ["error", disconnected, "bad"],
+        ["online", live, "good"],
+      ] as const) {
+        const renders = dashboard.setHostStatus(status);
+        assert.deepEqual(dashboard.readConnection(), [label, tone], status);
+        assert.deepEqual(renders, { LiveBadge: 1 }, `${status} drew more than the badge`);
+      }
+    });
+  }
+
+  it("goes by its own connection while the host is there or unknown", async (t) => {
+    const { host, dashboard } = await openDashboard(t);
+    // The app has not tried to connect yet, or it no longer lists the host.
+    for (const status of ["idle", null] as const) {
+      dashboard.setHostStatus(status);
+      assert.deepEqual(dashboard.readConnection(), ["Live", "good"], String(status));
+    }
+    dashboard.setHostStatus("online");
+    host.break("disconnected");
+    await dashboard.advance(1_000);
+    assert.deepEqual(dashboard.readConnection(), ["Reconnecting", "wait"]);
+  });
+
+  it("goes by its own connection in an app that does not tell of its hosts", async (t) => {
+    const { dashboard } = await openDashboard(t, { tellsHosts: false });
+    assert.deepEqual(dashboard.readConnection(), ["Live", "good"]);
+  });
+
+  it("asks for no resync that could not work, and still says that it may not show the team", async (t) => {
+    const { host, dashboard } = await openDashboard(t);
+    host.break("behind");
+    host.renameTask(NEW_TITLE);
+    await dashboard.advance(GIVE_UP_MS);
+    assert.deepEqual(dashboard.readConnection(), ["Resync needed", "bad"]);
+    dashboard.setHostStatus("offline");
+    assert.deepEqual(dashboard.readConnection(), ["Disconnected", "bad"]);
+
+    dashboard.setHostStatus("online");
+    host.repair();
+    host.revoke();
+    await dashboard.advance(1_000);
+    dashboard.setHostStatus("offline");
+    assert.deepEqual(dashboard.readConnection(), [
+      dashboard.say("dashboard.revokedBadge"),
+      "bad",
+    ]);
+  });
 });
 
 // ---------------------------------------------------------------------------

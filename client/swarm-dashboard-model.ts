@@ -1,3 +1,4 @@
+import type { PluginHostSummary } from "@getpaseo/plugin/client";
 import type {
   SwarmBriefDecisionInput,
   SwarmChangesInput,
@@ -722,6 +723,8 @@ export type SwarmDashboardSubscriptionStatus =
  * directory subscription status, and revocation state (R2-2-P2-1 / R2-2-P2-3).
  */
 export function resolveSwarmDashboardLiveBadge(input: {
+  /** The app's connection to the host of the dashboard. Undefined if it doesn't tell. */
+  readonly hostStatus?: PluginHostSummary["status"];
   readonly directoryRevoked: boolean;
   readonly needsResync: boolean;
   readonly subscriptionState: SwarmDashboardSubscriptionStatus;
@@ -737,6 +740,13 @@ export function resolveSwarmDashboardLiveBadge(input: {
 }): SwarmDashboardLiveBadgeState {
   if (input.directoryRevoked) {
     return { tone: "danger", labelKey: "dashboard.revokedBadge" };
+  }
+  // The subscriptions stay open when the app loses the host, and look as if all were well.
+  if (input.hostStatus === "offline" || input.hostStatus === "error") {
+    return { tone: "danger", labelKey: "dashboard.liveDisconnected" };
+  }
+  if (input.hostStatus === "connecting") {
+    return { tone: "warning", labelKey: "dashboard.liveReconnecting" };
   }
   if (input.needsResync) {
     return { tone: "danger", labelKey: "dashboard.liveStale" };

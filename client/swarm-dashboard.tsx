@@ -2229,6 +2229,7 @@ export function SwarmDashboardPanel({
       >
         <SwarmDashboardHeader
           controller={controller}
+          hostId={host.id}
           status={board?.status ?? null}
           eventCount={events.length}
           doneTaskCount={headerMetrics.tasks.done}
