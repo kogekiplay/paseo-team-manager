@@ -6,6 +6,7 @@ import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { setImmediate as flush } from "node:timers/promises";
 import type { AgentToolDefinition, PluginHookRequests, PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
 import contribute from "../../index.server.ts";
 import { DesktopQaCoordinator } from "../desktop-qa-lock.ts";
@@ -892,6 +893,14 @@ test("one host contribution coordinates QA across workspaces, turn end, close, a
   assert.equal((await call(c, acquire)).reason, "disposed");
 });
 
+async function waitForCleanup(ready: () => boolean, timeoutMessage: () => string) {
+  const deadline = performance.now() + 10_000;
+  while (!ready()) {
+    if (performance.now() >= deadline) assert.fail(timeoutMessage());
+    await flush();
+  }
+}
+
 test("automatic cleanup is nonblocking, per commander, deduplicated during work and for 30s after completion", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const values = parseTeamSettings({});
@@ -932,13 +941,11 @@ test("automatic cleanup is nonblocking, per commander, deduplicated during work 
   const turn = (parentAgentId: string | null, background = false) => fixture.hooks.get("agent.turn.after")!({
     agent: { id: "child-" + parentAgentId, parentAgentId, background }, turnId: "turn",
   }, { paseo });
-  const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
   const waitArchived = async (count: number) => {
-    const deadline = performance.now() + 10_000;
-    while (archived.length < count) {
-      assert.ok(performance.now() < deadline, `Timed out waiting for ${count} archives, received ${archived.length}`);
-      await flush();
-    }
+    await waitForCleanup(
+      () => archived.length >= count,
+      () => `Timed out waiting for ${count} archives, received ${archived.length}`,
+    );
     await flush();
   };
   await open({ ...interactiveOpen, purpose: "history" });
@@ -1005,12 +1012,12 @@ test("disabling automatic cleanup or unloading while refresh is pending prevents
       }),
     } } as unknown as PaseoApi;
     await fixture.hooks.get("agent.turn.after")!({ agent: { id: "child", parentAgentId: "parent" } }, { paseo });
-    for (let i = 0; i < 1000 && !refreshing; i++) await new Promise<void>(resolve => setImmediate(resolve));
+    await waitForCleanup(() => refreshing, () => "Timed out waiting for the stale agent refresh to start");
     assert.ok(refreshing);
     if (unload) await dispose();
     else fixture.updateSettings({ status: "ready", revision: "2", values: { ...values, autoArchiveStaleSubagents: false } });
     release();
-    await new Promise<void>((resolve) => setImmediate(resolve));
+    await flush();
     assert.equal(archived, false);
     if (!unload) await dispose();
   }
