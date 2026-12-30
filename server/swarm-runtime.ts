@@ -19,6 +19,7 @@ import { computeTeamSyncFingerprint, LABEL_KEYS, METADATA_KEYS, normalizeDirecto
 import {
   currentSwarmSubmissions, isActiveSwarmClaim, swarmPoolWriteFields, writeSwarmPool, type SwarmClaim,
   swarmInputIssues, swarmTaskConflict, swarmVersionConflict, type SwarmFailure,
+  MAX_SWARM_RECENT_POOL_RECEIPTS, MAX_SWARM_SNAPSHOT_BYTES, SWARM_SNAPSHOT_WARNING,
   claimSwarmFilesWithReplay, releaseSwarmFiles, type SwarmClaimReplayCache, sendBackSwarmTask, settleSwarmItem,
   settleSwarmReturnedWorktree, setSwarmBrief, decideSwarmBrief,
   claimSwarmTask, createSwarmBoard, detectSensitiveSwarmSecret, findSwarmOperation, MAX_SWARM_PLAN_OPERATION_DIGESTS, SWARM_SNAPSHOT_RETENTION_MS,
@@ -1432,6 +1433,17 @@ function stagePoolPlan(root: PreparedRoot, state: SwarmRootRuntimeState, actor: 
   });
   const resized = resizePool(state, targets, nowMs, policy.idleRetireMs);
   if (!resized) return invalidField("pool", "请核对角色及 count，减少目标工人数后再调容。");
+  if (!tasks.length) {
+    // Once an earlier scale-only plan may have expired, only an explicit CAS
+    // can distinguish a fresh target from a delayed replay.
+    if (input.expectedVersion === undefined && Object.values(board.poolOperationDigests ?? {})
+      .filter(receipt => !receipt.taskIds).length >= MAX_SWARM_RECENT_POOL_RECEIPTS) {
+      return swarmVersionConflict("poolVersion", pool.poolVersion, board.status);
+    }
+    if (resized.workerPool.poolVersion === pool.poolVersion) {
+      resized.workerPool = { ...resized.workerPool, poolVersion: pool.poolVersion + 1 };
+    }
+  }
   const write = { actor, operationId: input.operationId, nowMs };
   const result = tasks.length ? enqueueSwarmTasks(board, { ...write, tasks }, policy)
     : writeSwarmPool(board, "scale_pool", resizeInput, write, () => ({ ok: true, patch: {} }));
@@ -1929,7 +1941,10 @@ function readBoard(root: PreparedRoot, state: SwarmRootRuntimeState, actor: Swar
     return [{ agentId: member.agentId, roleId: member.roleId, taskId: member.taskId ?? null,
       attempt: member.attempt ?? null, reason }];
   }) : [];
+  const { reconciled, corrupted, ...snapshot } = state;
+  const nearLimit = commander && Buffer.byteLength(JSON.stringify(snapshot)) > MAX_SWARM_SNAPSHOT_BYTES * 0.8;
   return {
+    ...(nearLimit && { snapshotWarning: SWARM_SNAPSHOT_WARNING }),
     ...(pausedMembers.length && { pausedMembers }),
     ...(lead && { remainingHelperSlots: Math.max(0, DEFAULT_LEAD_MAX_HELPERS - helpers) }),
     ...view, runId: board.runId, generation: board.generation, ...position,
@@ -6243,7 +6258,9 @@ export class SwarmRuntimeService {
     }, input);
     if (!prepared.ok) return prepared;
     const { worker, actor, workerEpoch } = prepared;
-    const { workerId, workerVersion } = worker;
+    const { workerId } = worker;
+    // A receipt can expire between the initial lookup and the locked grant.
+    const workerVersion = input.action === "claim_next" ? input.expectedVersion! : worker.workerVersion;
     const scheduler = this.scheduler(paseo, localServerId);
     const turn = this.turns.get(actor.agentId);
     const request = { workerId, actor, workerEpoch, operationId };

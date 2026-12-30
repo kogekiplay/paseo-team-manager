@@ -252,8 +252,10 @@ test("only negotiated changes include pool events, file claim identities and pen
   assert.deepEqual(page.watchdog?.warnings, base.summary.watchdog.warnings);
   assert.partialDeepStrictEqual(page.fileClaims?.[0], { claimId, slotAttempt: 1, path: "src/api.ts" });
   assert.equal(page.events.find(event => event.kind === "file_claimed")?.claimId, claimId);
-  assert.equal(page.events.find(event => event.kind === "participant_changed")?.claimId, claimId);
-  assert.ok(page.events.some(event => event.kind === "worker_changed"));
+  assert.partialDeepStrictEqual(page.events.find(event => event.kind === "claimed"), {
+    claimId, workerId, slotId, ownerAgentId: idle.agentId, taskId: "busy", attempt: 1,
+  });
+  assert.ok(!page.events.some(event => event.kind === "worker_changed" || event.kind === "participant_changed"));
   assert.ok(page.events.every(event => !event.taskId || event.taskId === "busy"));
   assert.deepEqual(page.tasks.map(row => [row.taskId, row.pendingReason]), [
     ["busy", undefined], ["next", "waiting_role_capacity"], ["later", "waiting_role_capacity"],

@@ -6,6 +6,7 @@ import {
   isSafeSwarmPublicId, MAX_SWARM_PLAN_BATCH, sanitizeSwarmHint, sanitizeSwarmReadableMessage, SWARM_TICKET_LABEL_KEY,
 } from "../shared/swarm-plan.ts";
 import { SWARM_METADATA_KEYS } from "../shared/swarm-scope.ts";
+import { SWARM_SNAPSHOT_WARNING } from "../shared/swarm-board.ts";
 import { workspaceDispatchHint } from "./swarm-dispatch.ts";
 import type { SwarmDispatch, SwarmRuntimeFailure, SwarmRuntimeService } from "./swarm-runtime.ts";
 
@@ -134,7 +135,7 @@ const recovery: Record<string, Recovery> = {
   RESERVATION_UNAVAILABLE: ["read", "请 read 核对任务和派发状态，避免重复创建成员。"],
   SNAPSHOT_CORRUPTED: ["no", "请由指挥确认后使用 reset_corrupted，expectedVersion 填 0。"],
   INVALID_SNAPSHOT: ["no", "请停止写入并联系指挥核查当前运行快照。"],
-  SNAPSHOT_TOO_LARGE: ["no", "请减少提交内容，本轮空间不足时由指挥结清后开启新运行。"],
+  SNAPSHOT_TOO_LARGE: ["no", SWARM_SNAPSHOT_WARNING],
   POOL_BUDGET_EXCEEDED: ["no", "请减少本批工人或任务数量后再提交。"],
   WRITER_CONFLICT: ["read", "请先核实运行的写入归属，再 read 核对最新状态。"],
   NOT_RECONCILED: ["same", "运行正在恢复，请稍后原样重试，operationId 不变。"],

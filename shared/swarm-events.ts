@@ -202,17 +202,31 @@ function poolEvents(before: SwarmEventRoot | undefined, current: SwarmEventRoot)
   const pool = current.workerPool;
   if (!pool) return [];
   const drafts: SwarmEventDraft[] = [];
-  if (before?.workerPool?.poolVersion !== pool.poolVersion) drafts.push({ kind: "pool_changed" });
+  const targets = before?.workerPool?.desiredByRole;
+  if (!targets || Object.keys(targets).length !== Object.keys(pool.desiredByRole).length ||
+      Object.entries(pool.desiredByRole).some(([role, count]) => targets[role] !== count)) {
+    drafts.push({ kind: "pool_changed" });
+  }
   const prior = new Map(before?.workerPool?.workers.map(worker => [worker.workerId, worker]));
   const priorJobs = new Map(before?.workerDispatchJobs?.map(job => [job.workerId, job]));
   const jobs = new Map(current.workerDispatchJobs?.map(job => [job.workerId, job]));
   for (const worker of pool.workers) {
     const { workerId, state, assignment } = worker;
-    const agentId = visibleSwarmWorkerAgentId(worker.agentId, jobs.get(workerId));
+    const job = jobs.get(workerId);
+    const agentId = visibleSwarmWorkerAgentId(worker.agentId, job);
     const old = prior.get(workerId);
     prior.delete(workerId);
-    if (old?.state === state && visibleSwarmWorkerAgentId(old.agentId, priorJobs.get(workerId)) === agentId &&
+    const awaiting = job?.phase === "awaiting_authorization" && priorJobs.get(workerId)?.phase !== job.phase;
+    if (!awaiting && old?.state === state && visibleSwarmWorkerAgentId(old.agentId, priorJobs.get(workerId)) === agentId &&
         old.assignment?.taskId === assignment?.taskId && old.assignment?.attempt === assignment?.attempt) continue;
+    // Capacity notifications refresh the live worker projection even at the same
+    // journal cursor. Keep exceptional transitions, including recovery from unknown.
+    if (!awaiting && ((!old && state === "provisioning") ||
+        (old?.state === "provisioning" && state === "opening") ||
+        (old?.state === "opening" && state === "idle") ||
+        (old?.state === "assigned" && state === "working") ||
+        (state === "assigned" && current.board.claims?.some(claim => claim.workerId === workerId &&
+          claim.taskId === assignment?.taskId && claim.taskAttempt === assignment.attempt)))) continue;
     drafts.push({
       kind: "worker_changed", workerId, summary: state,
       ...(agentId && { ownerAgentId: agentId }), ...assignment,
@@ -304,10 +318,28 @@ export function deriveSwarmEvents(
       && draft.claimId === event.claimId && draft.workerId === event.workerId && draft.slotId === event.slotId
       && draft.path === event.path && draft.contractKey === event.contractKey && draft.contractVersion === event.contractVersion
       && draft.messageId === event.messageId && draft.warningKind === event.warningKind && draft.ownerAgentId === event.ownerAgentId);
-    if (index === -1) drafts.push(event);
+    if (index === -1) drafts.push({ ...event });
     else drafts[index] = { ...drafts[index], ...event };
   }
-  return drafts.map(event => ({ ...actor, ...event }));
+  // Legacy clients need claimed. A single exclusive grant can carry its own
+  // seat, except that the activity view pairs submitted + claimed on handoff.
+  const grants = new Map<string, SwarmEventDraft>();
+  const submitted = new Set<string>();
+  for (const event of drafts) {
+    if (event.kind === "claimed" && event.taskId) grants.set(event.taskId, event);
+    if (event.kind === "participant_changed" && event.summary === "submitted" && event.workerId) {
+      submitted.add(event.workerId);
+    }
+  }
+  const merged = drafts.filter(event => {
+    if (event.kind !== "participant_changed" || event.summary !== "claimed" || !event.taskId) return true;
+    const grant = grants.get(event.taskId);
+    if (!grant || grant.ownerAgentId !== event.ownerAgentId) return true;
+    const { workerId, slotId, claimId } = event;
+    Object.assign(grant, { workerId, slotId, claimId });
+    return !!workerId && submitted.has(workerId);
+  });
+  return merged.map(event => ({ ...actor, ...event }));
 }
 
 export function appendSwarmEvents(

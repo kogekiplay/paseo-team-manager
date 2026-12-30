@@ -1,6 +1,6 @@
 import { z } from "zod";
 import {
-  aggregateSwarmPoolTask, currentSwarmSubmissions, hasUnsettledHelpers, MAX_SWARM_MESSAGE_CHARS, MAX_SWARM_TASKS,
+  aggregateSwarmPoolTask, compactedReviewError, currentSwarmSubmissions, hasUnsettledHelpers, MAX_SWARM_MESSAGE_CHARS, MAX_SWARM_TASKS,
   SwarmClaimSchema, SwarmDispatchIdentifierSchema, SwarmFeedbackSchema, swarmPoolWriteFields, swarmTaskConflict,
   swarmVersionConflict, writeSwarmPool,
   type SwarmActor, type SwarmBoard, type SwarmBoardError, type SwarmBoardWriteResult, type SwarmClaim,
@@ -255,6 +255,7 @@ function closeSeats(task: SwarmTask, claims: SwarmClaim[], nowMs: number) {
 
 function complete(task: SwarmTask, ids: string[], evidence: string) {
   task.status = "done";
+  task.lastProgressAtMs = task.updatedAtMs;
   task.settledClaimIds = ids;
   task.evidence = evidence;
   task.settlementSummary = sanitizeSwarmPublicSummary(evidence, MAX_SWARM_PARTICIPATION_SUMMARY_CHARS);
@@ -338,6 +339,15 @@ function archiveLate(board: SwarmBoard, data: Update, revision: number) {
     || previous.roleId !== data.actor.roleId) return { ok: false, code: "UNAUTHORIZED" } as const;
   if (data.claimVersion > previous.version) {
     return { ok: false, code: "VERSION_CONFLICT", retry: "read", hint: "该认领已归档。请 read 核对当前认领，补交旧结果时使用原认领版本。" } as const;
+  }
+  // Once the closing receipt expires, an old terminal CAS could otherwise be
+  // accepted again as a late proposal after a send_back or a slot retry.
+  const expired = previous.status !== "revoked" && data.claimVersion < previous.version &&
+      !Object.values(board.poolOperationDigests ?? {}).some(receipt =>
+        receipt.claimId === data.claimId && receipt.claimVersion === previous.version);
+  if (expired || task.lateProposals.some(item => item.claimId === data.claimId &&
+      item.evidence === (data.evidence ?? null) && item.blocker === (data.blocker ?? null))) {
+    return { ok: false, code: "VERSION_CONFLICT", retry: "no", hint: "这次提交已经处理过，不用重发，请 read 核对任务状态" } as const;
   }
   if (!(data.status === "done" || data.status === "submitted" || data.status === "failed") ||
     (previous.status !== "revoked" && previous.taskAttempt === task.attempt &&
@@ -470,6 +480,8 @@ export function sendBackSwarmPoolTask(board: SwarmBoard, input: z.input<typeof s
     if (task.integrationStatus === "accepted" || task.integrationStatus === "merged") {
       return { ok: false, code: "REVIEW_ALREADY_INTEGRATED" };
     }
+    const compacted = compactedReviewError(task);
+    if (compacted) return compacted;
     if (hasUnsettledHelpers(board, task)) return { ok: false, code: "ACTIVE_HELPERS" };
     const dependentTaskIds = board.tasks.filter(t => t.dependsOn.includes(task.taskId)
       && (t.status !== "pending" || t.attempt > 1 || t.participations?.length)).map(t => t.taskId);

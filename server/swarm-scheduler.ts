@@ -325,6 +325,13 @@ function applyWorkers(root: SwarmSchedulerRoot, draft: Draft, input: Request) {
   const released = new Set(draft.receipt?.revokedClaimIds);
   if ("claimId" in input && !draft.receipt?.lateProposal) released.add(input.claimId);
   const workers = [...workerPool.workers];
+  // A negative pull also consumes its CAS token. After receipt eviction it must
+  // not silently claim work which appeared later.
+  if (!("claimId" in input) && !draft.claim) {
+    const index = workers.findIndex(worker => worker.workerId === input.workerId);
+    const worker = workers[index];
+    workers[index] = { ...worker, workerVersion: worker.workerVersion + 1 };
+  }
   for (const claim of board.claims ?? []) {
     if (!released.has(claim.claimId)) continue;
     const index = workers.findIndex(w => w.workerId === claim.workerId);

@@ -1,5 +1,8 @@
 import { createHash } from "node:crypto";
-import { MAX_SWARM_SNAPSHOT_BYTES, sanitizeSwarmText } from "../shared/swarm-board.ts";
+import {
+  compactSwarmBoard, compactSwarmSettlement, MAX_SWARM_SNAPSHOT_BYTES, pruneSwarmPoolReceipts,
+  sanitizeSwarmText, swarmSettlementReserve, SWARM_SNAPSHOT_SOFT_BYTES, type SwarmBoard,
+} from "../shared/swarm-board.ts";
 import { isSafeSwarmPublicText, sanitizeSwarmPublicSummary } from "../shared/swarm-plan.ts";
 import {
   MAX_SWARM_EVENTS, MAX_SWARM_EVENT_BYTES, MAX_SWARM_EVENT_SUMMARY_CHARS,
@@ -24,7 +27,7 @@ export interface JournalRoot {
   serverId: string;
   rootCommanderId: string;
   runGeneration: number;
-  board: { runId: string; revision: number };
+  board: SwarmBoard | { runId: string; revision: number };
   journal?: SwarmJournal;
 }
 export type DeriveSwarmEvents<T extends JournalRoot> =
@@ -78,11 +81,36 @@ export type JournalCommit<T extends JournalRoot> =
   | { ok: true; state: T & { journal: SwarmJournal } }
   | { ok: false; code: "SNAPSHOT_TOO_LARGE" };
 
-export function fitSwarmSnapshot<T extends JournalRoot>(root: T, journal: SwarmJournal): JournalCommit<T> {
-  const overhead = bytes({ ...root, journal: null }) - 4;
-  const trimmed = trimJournal(journal, Math.min(MAX_SWARM_EVENT_BYTES, MAX_SWARM_SNAPSHOT_BYTES - overhead));
+export function fitSwarmSnapshot<T extends JournalRoot>(
+  root: T, journal: SwarmJournal, previous?: JournalRoot | null,
+): JournalCommit<T> {
+  let board = root.board;
+  if ("tasks" in board && board.poolOperationDigests) board = pruneSwarmPoolReceipts(board);
+  const overhead = () => bytes({ ...root, board, journal: null }) - 4;
+  let room = MAX_SWARM_SNAPSHOT_BYTES - overhead();
+  if ("tasks" in board && room < MAX_SWARM_SNAPSHOT_BYTES - SWARM_SNAPSHOT_SOFT_BYTES + MAX_SWARM_EVENT_BYTES) {
+    const compact = compactSwarmBoard(board, MAX_SWARM_SNAPSHOT_BYTES - room + bytes(journal));
+    if (compact !== board) {
+      board = compact;
+      room = MAX_SWARM_SNAPSHOT_BYTES - overhead();
+    }
+    let reserve = swarmSettlementReserve(compact);
+    const minimum = bytes({ ...journal, events: [], evictedThroughSeq: journal.seq });
+    if (room < minimum + reserve && previous && "tasks" in previous.board) {
+      const settled = compactSwarmSettlement(previous.board, compact);
+      if (settled !== compact) {
+        board = settled;
+        room = MAX_SWARM_SNAPSHOT_BYTES - overhead();
+        // Older snapshots could fill the space now reserved for outstanding
+        // workers. Allow a net release to drain them within the hard limit.
+        if (swarmSettlementReserve(previous.board) > reserve) reserve = Math.min(reserve, Math.max(0, room - minimum));
+      }
+    }
+    room -= reserve;
+  }
+  const trimmed = trimJournal(journal, Math.min(MAX_SWARM_EVENT_BYTES, room));
   if (!trimmed) return { ok: false, code: "SNAPSHOT_TOO_LARGE" };
-  return { ok: true, state: { ...root, journal: trimmed } };
+  return { ok: true, state: { ...root, board, journal: trimmed } };
 }
 
 function projectEventIds(draft: SwarmEventDraft) {
@@ -109,7 +137,7 @@ export function prepareSwarmJournalCommit<T extends JournalRoot>(
     && previous.board.runId === candidate.board.runId ? previous : null;
   const drafts = derive ? derive(prior, candidate, context) : context.explicitEvents ?? [];
   const journal = appendSwarmEvents(readSwarmJournal(prior), candidate.board.revision, context.atMs, drafts.map(projectEventIds));
-  return fitSwarmSnapshot(candidate, journal);
+  return fitSwarmSnapshot(candidate, journal, prior);
 }
 
 export interface JournalWarning {

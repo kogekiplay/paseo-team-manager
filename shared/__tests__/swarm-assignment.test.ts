@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  claimSwarmFiles, createSwarmBoard, MAX_SWARM_SNAPSHOT_BYTES, parseSwarmBoardSnapshot, readSwarmBoardView,
+  claimSwarmFiles, compactSwarmBoard, createSwarmBoard, MAX_SWARM_SNAPSHOT_BYTES, parseSwarmBoardSnapshot, readSwarmBoardView,
+  SWARM_SNAPSHOT_PRESSURE_BYTES, SWARM_SNAPSHOT_SOFT_BYTES,
   releaseSwarmFiles, resolveSwarmItem, serializeSwarmBoardSnapshot, SwarmBoardSnapshotSchema, SwarmTaskSchema,
   type SwarmActor, type SwarmBoard, type SwarmBoardError,
 } from "../swarm-board.ts";
 import { MAX_SWARM_PARTICIPATION_SUMMARY_CHARS, resolveSwarmPoolPolicy } from "../swarm-mode.ts";
+import { deriveSwarmEvents } from "../swarm-events.ts";
 import type { PoolWorker } from "../swarm-worker-pool.ts";
 import { enqueueSwarmTasks, reprioritizeSwarmTask } from "../swarm-task-pool.ts";
 import {
@@ -190,6 +192,10 @@ test("done plus next replaces locks, releases dependencies and replays the same 
   assert.deepEqual(result.board.tasks.map(t => t.status), ["done", "claimed"]);
   assert.equal(result.next?.taskId, "two");
   assert.deepEqual(result.board.claims, [result.next]);
+  const events = deriveSwarmEvents({ board: first.board, reservations: [] }, { board: result.board, reservations: [] }, { atMs: 5 });
+  assert.deepEqual(events.filter(row => row.kind === "participant_changed").map(row => [row.taskId, row.summary]),
+    [["one", "submitted"], ["two", "claimed"]]);
+  assert.equal(events.find(row => row.kind === "claimed")?.claimId, result.next?.claimId);
   const replay = success(updateSwarmClaim(restart(result.board), input, a));
   assert.equal(replay.replayed, true);
   assert.deepEqual(replay.next, result.next);
@@ -312,6 +318,9 @@ test("quorum revokes open seats and archives their late evidence without changin
   const after = restart(success(updateSwarmClaim(done, late, b)).board);
   assert.equal(after.tasks[0].evidence, "accepted");
   assert.equal(after.tasks[0].lateProposals[0].evidence, "late");
+  assert.partialDeepStrictEqual(updateSwarmClaim(after, { ...late, operationId: "duplicate" }, b), {
+    code: "VERSION_CONFLICT", retry: "no", hint: "这次提交已经处理过，不用重发，请 read 核对任务状态",
+  });
   assert.equal(after.tasks[0].version, done.tasks[0].version);
   assert.equal(updateSwarmClaim(done, { ...late, actor: a.actor }, a).ok, false);
 });
@@ -350,6 +359,10 @@ test("slot send_back keeps peers, whole send_back advances the task attempt, bot
   const newer = submit(retried.board, c, "new");
   assert.deepEqual(newer.tasks[0].settledClaimIds, [second.claim.claimId, retried.claim.claimId]);
   const whole = success(sendBackSwarmPoolTask(done, input)).board;
+  const expired = restart({ ...whole, poolOperationDigests: {} });
+  assert.partialDeepStrictEqual(updateSwarmClaim(expired, {
+    ...command("expired", a.actor), claimId: first.claim.claimId, claimVersion: 1, status: "done", evidence: "old",
+  }, a), { code: "VERSION_CONFLICT", retry: "no", hint: "这次提交已经处理过，不用重发，请 read 核对任务状态" });
   assert.equal(whole.tasks[0].attempt, 2);
   assert.ok(whole.tasks[0].slots?.every(s => s.claimId === null));
   for (const board of [newer, whole]) {
@@ -372,6 +385,95 @@ test("failed seats retain attempt history, retry twice then fail an unreachable 
   }
   assert.equal(board.tasks[0].status, "failed");
   assert.equal(board.tasks[0].participations?.length, 3);
+});
+
+test("compaction starts with integrated tasks, defers pending review, preserves retries and blocks incomplete redispatch", () => {
+  const goal = "复核目标".repeat(250);
+  const evidence = "验证结果".repeat(225);
+  const specs = ["pending-review", "old", "new", "accepted", "failed", "live", "waiting"]
+    .map(id => ({ ...task(id), goal }));
+  let board = queue(specs);
+  for (let index = 0; index < 4; index++) board = submit(take(board, a).board, a, evidence);
+  const failed = take(board, a);
+  board = success(updateSwarmClaim(failed.board, {
+    ...command("failed", a.actor), claimId: failed.claim.claimId, claimVersion: 1, status: "failed", blocker: "retry",
+  }, a)).board;
+  board = take(board, a).board;
+  const original = structuredClone(restart(board));
+  original.tasks[0].integrationStatus = "pending_review";
+  original.tasks[3].integrationStatus = "accepted";
+  assert.equal(compactSwarmBoard(original, SWARM_SNAPSHOT_SOFT_BYTES), original);
+  const first = compactSwarmBoard(original, SWARM_SNAPSHOT_SOFT_BYTES + 1);
+  assert.deepEqual(first.tasks.filter(row => row.goal !== goal).map(row => row.taskId), ["accepted"]);
+  const second = restart(compactSwarmBoard(first, SWARM_SNAPSHOT_SOFT_BYTES + 1));
+  const old = second.tasks[1];
+  assert.equal(old.goal, goal.slice(0, 600) + "\n…[Swarm 已精简]");
+  assert.equal(old.evidence, evidence.slice(0, 600) + "\n…[Swarm 已精简]");
+  assert.equal(second.tasks[0].goal, goal);
+  assert.equal(second.tasks[2].goal, goal);
+  assert.equal(original.tasks[1].goal, goal);
+  assert.deepEqual(old.settledClaimIds, original.tasks[1].settledClaimIds);
+  const denied = sendBackSwarmPoolTask(second, {
+    ...command("return"), taskId: old.taskId, taskVersion: old.version, attempt: 1, feedback: "check",
+  });
+  assert.ok(!denied.ok && denied.code === "REVIEW_NOT_ALLOWED" && denied.hint?.includes("新建任务"));
+  const integrated = success(resolveSwarmItem(second, {
+    ...command("verify"), resolution: { kind: "set_integration_status", taskId: old.taskId,
+      expectedVersion: old.version, integrationStatus: "pending_review" },
+  }));
+  const medium = restart(compactSwarmBoard(integrated.board, SWARM_SNAPSHOT_PRESSURE_BYTES));
+  assert.equal(medium.tasks[1].goal, old.goal);
+  assert.equal(compactSwarmBoard(medium, SWARM_SNAPSHOT_PRESSURE_BYTES), medium);
+  const finalFirst = compactSwarmBoard(medium, SWARM_SNAPSHOT_PRESSURE_BYTES + 1);
+  assert.equal(finalFirst.tasks[3].goal, goal.slice(0, 96) + "\n…[Swarm 已精简]");
+  assert.equal(finalFirst.tasks[2].goal, goal.slice(0, 600) + "\n…[Swarm 已精简]");
+  const shortened = compactSwarmBoard(finalFirst, SWARM_SNAPSHOT_PRESSURE_BYTES + 1);
+  assert.equal(shortened.tasks[2].goal, goal.slice(0, 96) + "\n…[Swarm 已精简]");
+  assert.deepEqual(shortened.tasks[0], original.tasks[0]);
+  const oldestReview = compactSwarmBoard(shortened, SWARM_SNAPSHOT_PRESSURE_BYTES + 1);
+  assert.equal(oldestReview.tasks[0].goal, goal.slice(0, 96) + "\n…[Swarm 已精简]");
+  assert.equal(oldestReview.tasks[1].goal, old.goal);
+  const nextReview = compactSwarmBoard(oldestReview, SWARM_SNAPSHOT_PRESSURE_BYTES + 1);
+  assert.equal(nextReview.tasks[1].goal, goal.slice(0, 96) + "\n…[Swarm 已精简]");
+  const full = restart(compactSwarmBoard(integrated.board, MAX_SWARM_SNAPSHOT_BYTES));
+  assert.deepEqual(full.tasks.slice(4), original.tasks.slice(4));
+  assert.deepEqual(full.claims, original.claims);
+  const retry = success(resolveSwarmItem(full, {
+    ...command("retry"), resolution: { kind: "reassign_task", taskId: "failed", expectedVersion: full.tasks[4].version,
+      ownerExited: true },
+  }));
+  assert.equal(retry.board.tasks[4].goal, goal);
+});
+
+test("135 pending tasks leave a worktree review intact until the deep compaction threshold", () => {
+  const goal = "保留原始任务说明".repeat(300);
+  const evidence = "已验证原始结果".repeat(180);
+  const first = take(queue([{ ...task("review"), isolation: "worktree", goal }]), a, { verifiedWorktree: true });
+  const completed = submit(first.board, a, evidence);
+  const review = completed.tasks[0];
+  assert.equal(review.integrationStatus, "pending_review");
+  const sendBack = { ...command("return-review"), taskId: review.taskId, taskVersion: review.version,
+    attempt: review.attempt, feedback: "请复核" };
+  function addPending(board: SwarmBoard, count: number) {
+    const batch = Array.from({ length: count }, (_, i) => ({
+      ...task("pending-" + (board.tasks.length + i)), goal: "验".repeat(4000),
+    }));
+    return queue(batch, board, "enqueue-" + board.tasks.length);
+  }
+  let board = completed;
+  for (const count of [32, 32, 32, 32, 7]) board = addPending(board, count);
+  const size = Buffer.byteLength(JSON.stringify(board));
+  assert.ok(size > SWARM_SNAPSHOT_SOFT_BYTES && size < SWARM_SNAPSHOT_PRESSURE_BYTES);
+  const saved = restart(board);
+  assert.deepEqual(saved.tasks[0], review);
+  assert.equal(success(sendBackSwarmPoolTask(saved, sendBack)).board.tasks[0].goal, goal);
+  const over = restart(addPending(saved, 16));
+  assert.ok(Buffer.byteLength(JSON.stringify(over)) > SWARM_SNAPSHOT_PRESSURE_BYTES);
+  assert.match(over.tasks[0].goal, /已精简/);
+  assert.match(over.tasks[0].evidence!, /已精简/);
+  assert.deepEqual(sendBackSwarmPoolTask(over, sendBack), {
+    ok: false, code: "REVIEW_NOT_ALLOWED", retry: "no", hint: "这个任务的说明已精简，请新建任务并写全目标。",
+  });
 });
 
 test("UTF-8 budget is checked before publication, leaving the input board intact", () => {

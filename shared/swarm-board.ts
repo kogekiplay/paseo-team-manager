@@ -33,6 +33,11 @@ export const SWARM_SNAPSHOT_RETENTION_MS = 24 * 60 * 60 * 1000;
 export const MAX_SWARM_OPERATION_RECEIPTS = 1024;
 export const MAX_SWARM_POST_DIGESTS = 4096;
 export const MAX_SWARM_PLAN_OPERATION_DIGESTS = 1024;
+// One retry per worker at 128 seats, about 40 KiB at 320 bytes per receipt.
+export const MAX_SWARM_RECENT_POOL_RECEIPTS = 128;
+export const SWARM_SNAPSHOT_SOFT_BYTES = 1536 * 1024;
+export const SWARM_SNAPSHOT_PRESSURE_BYTES = Math.floor(MAX_SWARM_SNAPSHOT_BYTES * 0.9);
+export const SWARM_SNAPSHOT_WARNING = "本次运行的记录快满了，请先让已认领的工人提交结果，结束本次运行后再新开一次。";
 
 export const SwarmRunStatusSchema = z.enum(["active", "draining", "completed"]);
 export const SwarmTaskStatusSchema = z.enum(["pending", "claimed", "in_progress", "blocked", "done", "failed"]);
@@ -611,6 +616,117 @@ export function createSwarmBoard(input: z.input<typeof createInput>): SwarmBoard
 }
 
 const encoder = new TextEncoder();
+const shortened = "\n…[Swarm 已精简]";
+
+function excerpt(text: string, limit: number) {
+  if (text.length <= limit + shortened.length) return text;
+  return sanitizeSwarmText(text, limit).trimEnd() + shortened;
+}
+
+export function compactedReviewError(task: SwarmTask): SwarmBoardError | undefined {
+  if (task.goal.endsWith(shortened) || task.evidence?.endsWith(shortened) ||
+      currentSwarmSubmissions(task).some(entry => entry.summary.endsWith(shortened))) {
+    return { ok: false, code: "REVIEW_NOT_ALLOWED", retry: "no", hint: "这个任务的说明已精简，请新建任务并写全目标。" };
+  }
+}
+
+function compactTask(task: SwarmTask, limit: number) {
+  const goal = excerpt(task.goal, limit);
+  const evidence = task.evidence && excerpt(task.evidence, limit);
+  const progressNote = task.progressNote && excerpt(task.progressNote, limit);
+  const summaryLimit = Math.min(limit, 64);
+  const trimSeats = task.participations?.some(entry => entry.summary.length > summaryLimit + shortened.length);
+  if (goal === task.goal && evidence === task.evidence && progressNote === task.progressNote &&
+      !trimSeats && !task.settlementSummary) return task;
+  // Keep seat identities, versions, settlement and origin references. The
+  // settlement summary is derived from evidence on every completion path.
+  const { settlementSummary, participations, ...rest } = task;
+  return {
+    ...rest, goal, evidence, progressNote,
+    ...(participations && { participations: trimSeats ? participations.map(entry =>
+      ({ ...entry, summary: excerpt(entry.summary, summaryLimit) })) : participations }),
+  };
+}
+
+// Measure changes by row so a batch crossing the threshold serializes the
+// whole board only once. The store supplies the full envelope and journal size.
+export function compactSwarmBoard(board: SwarmBoard, size: number): SwarmBoard {
+  if (size <= SWARM_SNAPSHOT_SOFT_BYTES) return board;
+  // Match the downstream checks in sendBackSwarmTask and sendBackSwarmPoolTask.
+  const started = new Set(board.tasks.filter(task => task.claimMode
+    ? task.status !== "pending" || task.attempt > 1 || task.participations?.length
+    : live(task) || task.status === "done" || (task.status === "failed" && task.ownerAgentId) ||
+      task.previousOwnerAgentIds.some(Boolean)).flatMap(task => task.dependsOn));
+  const final: number[] = [];
+  const review: number[] = [];
+  const pendingReview: number[] = [];
+  for (const [index, task] of board.tasks.entries()) {
+    if (task.dropped) final.push(index);
+    if (task.status !== "done") continue;
+    if (task.integrationStatus === "accepted" || task.integrationStatus === "merged" || started.has(task.taskId)) final.push(index);
+    else if (task.integrationStatus === "pending_review") pendingReview.push(index);
+    else review.push(index);
+  }
+  const tasks = board.tasks.slice();
+  const finishedAt = (task: SwarmTask) => task.status === "done" ? task.lastProgressAtMs ?? task.updatedAtMs : task.updatedAtMs;
+  const oldest = (a: number, b: number) => finishedAt(tasks[a]) - finishedAt(tasks[b]);
+  const ordered = [...final.sort(oldest), ...review.sort(oldest)];
+  // At 128 simultaneous claims the settlement reserve is 256 KiB, slightly
+  // larger than the normal 10% margin. Do not spend that space on past reports.
+  const pressure = Math.min(SWARM_SNAPSHOT_PRESSURE_BYTES, MAX_SWARM_SNAPSHOT_BYTES - swarmSettlementReserve(board));
+  const passes = [
+    { limit: 600, target: SWARM_SNAPSHOT_SOFT_BYTES, indices: ordered },
+    // Shortening even a seat summary can disable send_back. Exhaust the other
+    // completed tasks before touching a review that can still be returned.
+    { limit: 96, target: pressure, indices: [...ordered, ...pendingReview.sort(oldest)] },
+  ];
+  let changed = false;
+  for (const { limit, target, indices } of passes) {
+    if (size <= target) break;
+    for (const index of indices) {
+      const task = tasks[index];
+      const next = compactTask(task, limit);
+      if (next === task) continue;
+      size -= encoder.encode(JSON.stringify(task)).length - encoder.encode(JSON.stringify(next)).length;
+      tasks[index] = next;
+      changed = true;
+      if (size <= target) return { ...board, tasks };
+    }
+  }
+  return changed ? { ...board, tasks } : board;
+}
+
+// Reserve room for an archived seat, its receipt and a bounded terminal report.
+// A retryable failed task must retain its original goal for reassignment.
+export function swarmSettlementReserve(board: SwarmBoard) {
+  const active = board.claims?.length ?? board.tasks.filter(live).length;
+  return Math.min(MAX_SWARM_SNAPSHOT_BYTES - SWARM_SNAPSHOT_SOFT_BYTES, active * 2048);
+}
+
+export function compactSwarmSettlement(previous: SwarmBoard, board: SwarmBoard): SwarmBoard {
+  const active = new Set(board.claims?.map(claim => claim.claimId));
+  const closing = new Set(previous.claims?.filter(claim => !active.has(claim.claimId)).map(claim => claim.taskId));
+  if (!board.poolProtocol) {
+    const outstanding = new Set(previous.tasks.filter(live).map(task => task.taskId));
+    for (const task of board.tasks) {
+      if (outstanding.has(task.taskId) && (task.status === "done" || task.status === "failed")) closing.add(task.taskId);
+    }
+  }
+  if (!closing.size) return board;
+  const tasks = board.tasks.map(task => {
+    if (!closing.has(task.taskId)) return task;
+    const short = compactTask(task, 64);
+    return { ...short, goal: task.goal, blocker: task.blocker && excerpt(task.blocker, 64) };
+  });
+  // The durable post and plan indexes already cover these replay cache entries.
+  const posts = new Set(board.postOperationDigests?.map(item => JSON.stringify([item.agentId, item.operationId])));
+  const operationReceipts = board.operationReceipts.filter(item => {
+    const key = JSON.stringify([item.agentId, item.operationId]);
+    return !board.planOperationDigests?.[key] && !posts.has(key);
+  });
+  return { ...board, tasks, operationReceipts };
+}
+
 function oversized(json: string) {
   return json.length > MAX_SWARM_SNAPSHOT_BYTES || encoder.encode(json).byteLength > MAX_SWARM_SNAPSHOT_BYTES;
 }
@@ -685,6 +801,27 @@ export function findSwarmOperation(board: SwarmBoard, agentId: string, operation
   return { agentId, operationId, fingerprint, revision, plan: { taskIds, ticketIds, branchNames, recordedAtMs } };
 }
 
+// A creation receipt is bounded by the tasks it created. Older messages without
+// recipientBindings need the original claim or done+next revision for addressedTo.
+export function pruneSwarmPoolReceipts(board: SwarmBoard) {
+  const entries = Object.entries(board.poolOperationDigests ?? {});
+  const recent = entries.filter(([, receipt]) => !receipt.taskIds);
+  if (recent.length <= MAX_SWARM_RECENT_POOL_RECEIPTS) return board;
+  recent.sort(([, a], [, b]) => a.revision - b.revision);
+  const active = new Map(board.claims?.map(claim => [claim.claimId, claim]));
+  const poolOperationDigests = { ...board.poolOperationDigests };
+  for (const [key, receipt] of recent.slice(0, -MAX_SWARM_RECENT_POOL_RECEIPTS)) {
+    const claim = active.get(receipt.nextClaimId ?? receipt.claimId ?? "");
+    if (claim && claim.agentId === receipt.agentId &&
+        (receipt.nextClaimId || (claim.taskId === receipt.taskId && claim.taskAttempt === receipt.attempt))) {
+      active.delete(claim.claimId);
+      continue;
+    }
+    delete poolOperationDigests[key];
+  }
+  return { ...board, poolOperationDigests };
+}
+
 const writeFields = { actor: SwarmActorSchema, operationId: id, nowMs: nonnegative };
 export const swarmPoolWriteFields = { ...writeFields, operationId: SwarmDispatchIdentifierSchema };
 type WriteInput = { actor: SwarmActor; operationId: string; nowMs: number };
@@ -739,7 +876,7 @@ function write<T extends WriteInput & WriteContext>(
   const revision = change.result?.deduplicated ? board.revision : board.revision + 1;
   const receipt = { agentId: actor.agentId, operationId, fingerprint: digest, revision, ...change.result };
   const poolWrite = change.patch.poolProtocol !== undefined;
-  const next = {
+  let next: SwarmBoard = {
     ...board, ...change.patch, revision, updatedAtMs: change.result?.deduplicated ? board.updatedAtMs : updatedAtMs,
     operationReceipts: poolWrite ? board.operationReceipts : [...board.operationReceipts, receipt].slice(-MAX_SWARM_OPERATION_RECEIPTS),
   };
@@ -758,7 +895,13 @@ function write<T extends WriteInput & WriteContext>(
     };
   }
   if (action === "post") next.postOperationDigests = [...board.postOperationDigests ?? [], receipt];
-  if (oversized(JSON.stringify(next))) return failure("SNAPSHOT_TOO_LARGE");
+  if (next.poolOperationDigests) next = pruneSwarmPoolReceipts(next);
+  const bytes = encoder.encode(JSON.stringify(next)).length;
+  next = compactSwarmBoard(next, bytes);
+  if (bytes > MAX_SWARM_SNAPSHOT_BYTES && oversized(JSON.stringify(next))) {
+    next = compactSwarmSettlement(board, next);
+    if (oversized(JSON.stringify(next))) return failure("SNAPSHOT_TOO_LARGE");
+  }
   if (next.poolProtocol && !SwarmBoardSnapshotSchema.safeParse(next).success) return failure("INVALID_SNAPSHOT");
   return { ok: true, board: immutable(next), receipt, replayed: false };
 }
@@ -1326,6 +1469,8 @@ export function sendBackSwarmTask(
     const reviewedBy = actor.agentId;
     if (task.status !== "done" || !returnedBy || returnedBy === reviewedBy) return failure("REVIEW_NOT_ALLOWED");
     if (task.integrationStatus === "accepted" || task.integrationStatus === "merged") return failure("REVIEW_ALREADY_INTEGRATED");
+    const compacted = compactedReviewError(task);
+    if (compacted) return compacted;
     if (hasUnsettledHelpers(board, task)) return failure("ACTIVE_HELPERS");
     const dependentTaskIds = board.tasks.filter(item => item.dependsOn.includes(taskId)
       && (live(item) || item.status === "done" || (item.status === "failed" && !!item.ownerAgentId)

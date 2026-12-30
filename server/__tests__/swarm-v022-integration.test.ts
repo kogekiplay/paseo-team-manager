@@ -9,7 +9,9 @@ import { computeTeamSyncFingerprint, DEFAULT_TEAM_SETTINGS, PARENT_AGENT_ID_LABE
 import {
   buildSwarmModeTogglePatch, computeSwarmGeneration, computeSwarmPoolPolicyGeneration, resolveSwarmModeState,
 } from "../../shared/swarm-mode.ts";
-import { SwarmFailureSchema, type SwarmClaim } from "../../shared/swarm-board.ts";
+import { enqueueSwarmTasks, reprioritizeSwarmTask } from "../../shared/swarm-task-pool.ts";
+import type { SwarmUpdatesEvent } from "../../shared/contracts.ts";
+import { MAX_SWARM_RECENT_POOL_RECEIPTS, SwarmFailureSchema, type SwarmClaim } from "../../shared/swarm-board.ts";
 import type { HostPaseoApi } from "../paseo-types.ts";
 import { resolveSwarmWorkerBinding } from "../hooks.ts";
 import { digest, SWARM_WORKSPACE_RECEIPT_KEY } from "../swarm-dispatch-recovery.ts";
@@ -1695,6 +1697,83 @@ test("the MCP plan entry defaults to a pool and preserves prior evidence when th
   assert.ok("next" in finished && finished.next === null);
   assert.deepEqual(f.state().board.tasks.map(row => row.status), ["done", "pending"]);
   assert.equal(f.state().board.tasks[0].evidence, "verified shared");
+});
+
+test("a same-cursor capacity update refreshes dashboard worker counts on opening to idle", async t => {
+  const f = await fixture(t);
+  const updates: { state: string; event: SwarmUpdatesEvent }[] = [];
+  const stop = f.runtime.subscribeUpdates(scope, event => {
+    const worker = f.state()?.workerPool?.workers[0];
+    if (worker && event.reason === "capacity") updates.push({ state: worker.state, event });
+  });
+  t.after(stop);
+  await f.plan({ operationId: "warm", pool: pool(1) });
+  const opening = updates.find(update => update.state === "opening")?.event;
+  const idle = updates.find(update => update.state === "idle")?.event;
+  assert.ok(opening && idle);
+  assert.equal(idle.eventSeq, opening.eventSeq);
+  assert.equal(idle.revision, opening.revision);
+  assert.ok(idle.changedSections?.includes("capacity"));
+  const { runId, generation } = f.state().board;
+  const page = await f.runtime.changes(f.paseo, {
+    workspaceId: scope.workspaceId, rootCommanderId: f.root.id, runId, generation, afterSeq: opening.eventSeq!,
+    dashboardVersion: 1, poolProjectionVersion: 1,
+  });
+  assert.deepEqual(page?.events, []);
+  assert.deepEqual(page?.workerSummaries?.map(worker => worker.state), ["idle"]);
+});
+
+test("only the commander sees the snapshot warning and expired empty pulls cannot acquire new tasks", async t => {
+  const f = await fixture(t);
+  await f.plan({ operationId: "warm", pool: pool(1) });
+  const input = { action: "claim_next", operationId: "empty", expectedVersion: f.worker().workerVersion };
+  const empty = success(await f.board(input, f.agent()));
+  assert.equal(empty.status, "EMPTY");
+  assert.ok(!("snapshotWarning" in success(await f.board({ action: "read" }))));
+  const state = f.state();
+  const actor = { serverId: scope.serverId, rootCommanderId: f.root.id, runId: state.board.runId, generation: state.board.generation,
+    agentId: f.root.id, roleId: "commander", bound: true };
+  let board = state.board;
+  for (let i = 0; i < 5; i++) {
+    board = success(enqueueSwarmTasks(board, {
+      actor, operationId: "add-" + i, nowMs: Date.now(),
+      tasks: Array.from({ length: 28 }, (_, index) => ({ ...task(i + "-" + index), goal: "验".repeat(4000) })),
+    })).board;
+  }
+  const poolOperationDigests = { ...board.poolOperationDigests };
+  delete poolOperationDigests[JSON.stringify([f.agent().id, input.operationId])];
+  success(await f.runtime["store"].saveState(state, { board: { ...board, poolOperationDigests } }));
+  const read = success(await f.board({ action: "read", taskId: "0-0" }));
+  assert.ok("snapshotWarning" in read && read.snapshotWarning?.includes("快满"));
+  assert.ok(!("snapshotWarning" in success(await f.board({ action: "read" }, f.agent()))));
+  assert.partialDeepStrictEqual(await f.board(input, f.agent()), { ok: false, code: "VERSION_CONFLICT" });
+  assert.equal(f.state().board.claims?.length ?? 0, 0);
+});
+
+test("scale-only retries require a fresh pool version after receipt eviction, including unchanged targets", async t => {
+  const f = await fixture(t);
+  const resize = { operationId: "warm", pool: pool(1) };
+  await f.plan(resize);
+  const noop = { ...resize, operationId: "same", expectedVersion: f.state().workerPool!.poolVersion };
+  await f.plan(noop);
+  await f.plan({ operationId: "queue", pool: [], tasks: [task("waiting")] });
+  const state = f.state();
+  let board = state.board;
+  const actor = { serverId: scope.serverId, rootCommanderId: f.root.id, runId: board.runId, generation: board.generation,
+    agentId: f.root.id, roleId: "commander", bound: true };
+  for (let i = 0; i < MAX_SWARM_RECENT_POOL_RECEIPTS; i++) {
+    board = success(reprioritizeSwarmTask(board, { actor, operationId: "rank-" + i, nowMs: Date.now(),
+      taskId: "waiting", taskVersion: board.tasks[0].version, priority: i % 10 })).board;
+  }
+  success(await f.runtime["store"].saveState(state, { board }));
+  for (const input of [resize, noop]) {
+    const result = await f.runtime.planDispatch(f.paseo, f.root, input);
+    assert.partialDeepStrictEqual(result, {
+      ok: false, code: "VERSION_CONFLICT", retry: "read",
+      expected: { name: "poolVersion", current: f.state().workerPool!.poolVersion },
+    });
+  }
+  await f.plan({ ...resize, operationId: "fresh", expectedVersion: f.state().workerPool!.poolVersion });
 });
 
 test("an enqueue-only plan and scale-only plan preserve target CAS and operation fingerprints", async t => {

@@ -69,15 +69,19 @@ export function testSwarmEvents(kit: SwarmTestKit) {
     };
     const created = { ...base, workerPool: pool };
     const started = appendSwarmEvents(journal, deriveSwarmEvents(base, created, timing), timing);
-    assert.deepEqual(started.events.map(event => event.kind), ["pool_changed", "worker_changed"]);
+    assert.deepEqual(started.events.map(event => event.kind), ["pool_changed"]);
     assert.ok(!JSON.stringify(started.events).includes("private-workspace"));
     const opened = { ...base, workerPool: { ...pool, poolVersion: 2, workers: [
       { ...pool.workers[0], workerVersion: 2, agentId: "w1", state: "opening" as const },
     ] } };
     const changed = deriveSwarmEvents(created, opened, timing);
-    assert.partialDeepStrictEqual(changed.find(event => event.kind === "worker_changed"), {
-      workerId: "one", ownerAgentId: "w1", summary: "opening",
-    });
+    assert.deepEqual(changed, []);
+    const lost = { ...base, workerPool: { ...pool, poolVersion: 3, workers: [
+      { ...opened.workerPool.workers[0], workerVersion: 3, state: "unknown" as const },
+    ] } };
+    assert.deepEqual(deriveSwarmEvents(opened, lost, timing), [
+      { kind: "worker_changed", workerId: "one", ownerAgentId: "w1", summary: "unknown" },
+    ]);
     assert.deepEqual(deriveSwarmEvents(opened, structuredClone(opened), timing), []);
     assert.equal(SwarmEventSchema.safeParse({ ...timing, seq: 1, kind: "worker_changed" }).success, false);
     assert.equal(SwarmEventSchema.safeParse({ ...timing, seq: 1, kind: "participant_changed", taskId: "T" }).success, false);

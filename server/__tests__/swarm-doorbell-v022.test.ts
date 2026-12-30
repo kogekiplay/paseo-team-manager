@@ -4,7 +4,8 @@ import { PLUGIN_ID } from "../../shared/settings.ts";
 import { buildSwarmWorkerMarkers } from "../../shared/swarm-scope.ts";
 import { claimSwarmPoolTask, updateSwarmClaim } from "../../shared/swarm-assignment.ts";
 import {
-  SWARM_SNAPSHOT_RETENTION_MS, claimSwarmTask, createSwarmBoard, parseSwarmBoardSnapshot, postSwarmMessage, registerSwarmTasks,
+  MAX_SWARM_RECENT_POOL_RECEIPTS, SWARM_SNAPSHOT_RETENTION_MS, claimSwarmTask, createSwarmBoard, parseSwarmBoardSnapshot,
+  postSwarmMessage, registerSwarmTasks,
   resolveSwarmItem, serializeSwarmBoardSnapshot, type SwarmBoardError,
 } from "../../shared/swarm-board.ts";
 import { appendSwarmEvents, readSwarmJournal } from "../../shared/swarm-events.ts";
@@ -872,6 +873,39 @@ test("toTaskId freezes all seats and rejects a successor with the same host agen
   const later = computeSwarmWakeRoutes({ ...post, messageId: message.messageId });
   assert.ok(later.ok);
   assert.deepEqual(later.routes.map(item => item.targetAgentId), ["b"]);
+});
+
+test("legacy recipients keep their assignment proof through pool receipt eviction and restart", () => {
+  const root = pool();
+  root.board = ok(postSwarmMessage(root.board, {
+    actor: commander, operationId: "post", kind: "mention", nowMs: 5, summary: "instructions", body: "private",
+    toRoleIds: ["backend"],
+  }, ["a", "b"])).board;
+  const actor = { ...commander, agentId: "a", roleId: "backend" };
+  const worker = root.workerPool!.workers[0];
+  const claimId = root.board.claims![0].claimId;
+  const progress = (version: number) => ({
+    actor, operationId: "progress-" + version, claimId, claimVersion: version,
+    nowMs: 10 + version, status: "in_progress" as const,
+  });
+  const context = { worker, workerEpoch: 7 };
+  for (let version = 1; version <= MAX_SWARM_RECENT_POOL_RECEIPTS + 5; version++) {
+    root.board = ok(updateSwarmClaim(root.board, progress(version), context)).board;
+  }
+  root.board = ok(parseSwarmBoardSnapshot(ok(serializeSwarmBoardSnapshot(root.board)).json)).board;
+  assert.equal(Object.keys(root.board.poolOperationDigests!).length, MAX_SWARM_RECENT_POOL_RECEIPTS + 3);
+  assert.equal(projectVisibleSwarmMessages(root, "a").length, 1);
+  assert.equal(projectVisibleSwarmMessages(root, "b").length, 1);
+  assert.deepEqual(updateSwarmClaim(root.board, progress(1), context), {
+    ok: false, code: "VERSION_CONFLICT", retry: "read", currentStatus: "in_progress",
+    expected: { name: "claimVersion", current: MAX_SWARM_RECENT_POOL_RECEIPTS + 6 },
+  });
+  const replay = ok(enqueueSwarmTasks(root.board, {
+    actor: commander, operationId: "enqueue", nowMs: 300,
+    tasks: [{ ...spec, claimMode: "collaborative", maxParticipants: 2, settlement: "quorum", quorum: 2 }],
+  }));
+  assert.equal(replay.replayed, true);
+  assert.equal(replay.board.tasks.length, 1);
 });
 
 test("snapshots with only agent IDs need a matching claim receipt predating the private message", () => {
