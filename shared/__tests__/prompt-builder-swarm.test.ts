@@ -18,10 +18,52 @@ const nowMs = 1_800_000_000_000;
 const opened = buildSwarmModeTogglePatch(undefined, true, { nowMs, concurrencyMode: "target", targetConcurrency: 128 });
 const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
 
-test("omitted, disabled and expired Swarm keep the v0.19.1 Commander and backend prompt bytes", () => {
+test("review governance gives every Commander the final decision in every mode", () => {
+  for (const preset of [...createDefaultPresets(), { ...commander.preset, id: "custom", members: [] }]) {
+    for (const swarmMode of [undefined, resolveSwarmModeState({ ...opened, enabled: false }, nowMs),
+      resolveSwarmModeState(opened, opened.expiresAt!), resolveSwarmModeState({ ...opened, poolEnabled: false }, nowMs),
+      resolveSwarmModeState(opened, nowMs)]) {
+      const prompt = buildCommanderPrompt({ preset, swarmMode });
+      const rules = prompt.split("### 调度与协作")[1];
+      assert.match(rules, /审查官.*顾问.*举证.*建议.*无否决权/);
+      assert.match(rules, /阻断.*返工提案.*指挥.*独立.*真实运行路径.*宿主事实.*产品意图.*最终裁决/);
+      assert.match(rules, /驳回.*不可达.*极低概率竞态.*误伤正常使用.*过度校验/);
+      assert.match(rules, /严宽.*产品目标.*异构复核.*请示用户.*勿盲从单一模型/);
+      if (swarmMode?.active && swarmMode.configured.poolEnabled !== false) {
+        assert.match(rules, /^8\. .*propose_tasks.*审查阻断.*核实真实路径.*approve_task.*reject_task.*禁照单全收/m);
+      } else {
+        assert.doesNotMatch(rules, /propose_tasks|approve_task|reject_task/);
+      }
+      if (!swarmMode?.active) assert.doesNotMatch(prompt, /swarm|claim_next|claimMode|post_tasks/i);
+    }
+  }
+});
+
+test("review governance keeps every built-in active role and its final line within budget", () => {
+  for (const preset of createDefaultPresets()) {
+    for (const member of preset.members) {
+      for (const [roleKind, allowLeadSpawn, limit] of [
+        ["lead", true, 62], ["lead", false, 50], ["worker", false, 50], ["helper", false, 48],
+      ] as const) {
+        for (const dispatchStyle of ["balanced", "aggressive"] as const) {
+          const prompt = buildSubagentRolePrompt({ ...commander, preset, member, cwd: backend.cwd,
+            swarmContext: { active: true, roleKind, maxDepth: 2, allowLeadSpawn, dispatchStyle } });
+          const label = [preset.id, member.roleId, roleKind, dispatchStyle].join("/");
+          assert.ok(prompt.includes(member.rolePrompt) && prompt.includes(member.responsibilities), label);
+          assert.ok(prompt.length <= 590, label + " grew to " + prompt.length);
+          const last = prompt.split("\n").at(-1)!;
+          assert.match(last, /team_swarm_board/);
+          assert.ok(last.length <= limit, label + " final line grew to " + last.length);
+        }
+      }
+    }
+  }
+});
+
+test("omitted, disabled and expired Swarm keep the review governance Commander and backend prompt bytes", () => {
   const base = buildCommanderPrompt(commander);
-  assert.equal(base.length, 1839);
-  assert.equal(sha256(base), "0b9fd6354278a11ae0f5bc33b29d76ec9e26ab40bfb91adcba719357714f9820");
+  assert.equal(base.length, 1956);
+  assert.equal(sha256(base), "84001f725ff5edaaa767c424a7b1bb81fcc0df5f6faf8680c08d6185949b4bc7");
   for (const swarmMode of [
     resolveSwarmModeState({ ...opened, enabled: false, maxDepth: 1 }, nowMs),
     resolveSwarmModeState({ ...opened, enabled: false, enforceSwarmDispatch: false }, nowMs),
@@ -43,8 +85,8 @@ test("omitted, disabled and expired Swarm keep the v0.19.1 Commander and backend
 
 test("explicitly disabled Swarm preserves the fullstack and modeling prompt bundles byte for byte", () => {
   const golden = [
-    { bytes: 10403, hash: "eff69b50c0ce3e05962fc7788236c26d095957afff23ef4cfe3064c929b672ff" },
-    { bytes: 11969, hash: "22e21f3fe14f12c56947d678a92578c480e51f962adf6211c1a2345a764ede38" },
+    { bytes: 10931, hash: "c2559bce0591fe068d870c166843f5d8a5fd7d6dc4198e60a5099c3badf76d1d" },
+    { bytes: 12319, hash: "b3e4d08f4e6def82cbfe246e596e96f21e151546566d7e58bca657619bbfa774" },
   ];
   const swarmMode = resolveSwarmModeState({ ...opened, enabled: false, providers: ["codex"] }, nowMs);
   const swarmContext = { active: false, roleKind: "lead", maxDepth: 2, allowLeadSpawn: true } as const;
@@ -137,12 +179,12 @@ type SwarmContext = NonNullable<Parameters<typeof buildSubagentRolePrompt>[0]["s
 function activeBackend(context: Omit<SwarmContext, "active">, lineBudget: number) {
   const prompt = buildSubagentRolePrompt({ ...backend, swarmContext: { active: true, ...context } });
   const lines = prompt.split("\n");
-  assert.equal(lines.length, buildSubagentRolePrompt(backend).split("\n").length + 1);
+  assert.equal(lines.length, 9);
   assert.ok(prompt.length <= 590, "backend prompt grew to " + prompt.length);
   assert.match(prompt, /动态写先claim_files.*共同任务各交证据/);
-  assert.match(prompt, /跨模块接口发黑板contract.*mention\(@toTaskId\/@toRoleId\).*非决策阻塞不绕指挥中转/);
-  assert.match(prompt, /下游复核\/缺口按授权用post_tasks.*越界propose_tasks.*空闲时claim_next/);
-  assert.match(prompt, /done附evidence及next=true.*有新单续做.*无单或待决策结束本轮.*勿反向订阅/);
+  assert.match(prompt, /接口发contract.*联调mention\(@toTaskId\/@toRoleId\)直连.*仅决策找指挥/);
+  assert.match(prompt, /复核\/补缺按授权post_tasks.*越界propose_tasks.*闲时claim_next/);
+  assert.match(prompt, /done附evidence及next=true.*续单即做.*无单或待决策结束本轮.*勿反向订阅/);
   const last = lines.at(-1)!;
   assert.match(last, /^- .*team_swarm_board/);
   assert.ok(last.length <= lineBudget, "collaboration line grew to " + last.length);
@@ -153,9 +195,9 @@ test("an authorized Lead ends its dispatch turn before waiting for all Helper ca
   const lead = activeBackend({ roleKind: "lead", maxDepth: 2, allowLeadSpawn: true }, 62);
   const aggressive = activeBackend({ roleKind: "lead", maxDepth: 2, allowLeadSpawn: true, dispatchStyle: "aggressive" }, 62);
   assert.match(aggressive, /主动拆细，优先fanout/);
-  assert.match(lead, /直派≤8个Helper.*先结束本轮等回调.*收齐后再汇总并提交父任务.*免回执/);
+  assert.match(lead, /直派≤8个Helper.*结束本轮等回调.*收齐汇总提交父任务.*免回执/);
   assert.doesNotMatch(lead, /等其收尾后汇报并结束本轮/);
-  assert.match(lead, /team_swarm_board同步任务\/契约.*用team_swarm_plan.*直派勿重复创建或订阅。$/);
+  assert.match(lead, /team_swarm_board同步任务\/契约.*team_swarm_plan.*直派勿重复创建或订阅。$/);
 });
 
 test("workers and Leads without delegation permission can post tasks but cannot dispatch agents", () => {

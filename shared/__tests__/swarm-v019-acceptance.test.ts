@@ -31,7 +31,7 @@ export function testV019Acceptance(kit: SwarmTestKit) {
   const assert: SwarmTestKit["assert"] = kit.assert;
 
   test("v0.19 and v0.20 dispatch policies preserve the old wire shape, effective window and immutable v9 rollback", () => {
-    assert.equal(SETTINGS_VERSION, 9);
+    assert.equal(SETTINGS_VERSION, 10);
     const legacy = SwarmModeSettingsSchema.parse({ enabled: true, activatedAt: 1, expiresAt: 100 });
     const before = resolveSwarmModeState(legacy, 2);
     const summary = SwarmModeSummarySchema.parse(toSwarmModeSummary(before));

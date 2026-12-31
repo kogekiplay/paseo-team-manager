@@ -813,8 +813,8 @@ regression("A25 A26 independent claim watchdog and idle worker scheduling", "./s
 regression("A26 Stall calls triggerScheduler before sending a Commander reminder", "./swarm-v022-integration", [
   "fanout + pool and Stall trigger scheduling",
 ]);
-regression("A27 four inactive prompt digests, two sync fingerprints and SETTINGS_VERSION 9", "../../shared/__tests__/swarm-v022-baseline", [
-  "inactive Swarm preserves", "settings v9 keeps",
+regression("A27 four inactive prompt digests, two sync fingerprints and SETTINGS_VERSION 10", "../../shared/__tests__/swarm-v022-baseline", [
+  "inactive Swarm preserves", "settings v10 keeps",
 ]);
 
 test("A28 both MCP tools stay inline below 4096 UTF-8 bytes in both zod/v4-mini drafts", t => {

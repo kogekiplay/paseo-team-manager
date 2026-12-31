@@ -42,9 +42,9 @@ const policy = DesktopQaDeciderPolicySchema.parse({
   fallbackEnabled: true, fallbackProviders: [gemini, gemini], authorizedProviders: [gemini, gemini],
 });
 
-test("v9 settings normalize nested deciders, merge consent independently and round-trip through old projections", () => {
+test("v10 settings normalize nested deciders, merge consent independently and round-trip through old projections", () => {
   const base = parseTeamSettings({});
-  assert.equal(SETTINGS_VERSION, 9);
+  assert.equal(SETTINGS_VERSION, 10);
   assert.equal("desktopQADeciderPolicy" in base, false);
   assert.equal(Object.keys(resolveDesktopQaSettings(base)).length, 21);
   assert.deepEqual(resolveDesktopQaDeciderPolicy(base), {

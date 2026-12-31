@@ -14,8 +14,8 @@ const key = METADATA_KEYS.managedTitle;
 const agentId = "commander";
 const record = { version: 1, agentId, managedTitle: "会话标题", updatedAt: "2026-12-19T00:00:00Z" };
 
-test("Commander renaming defaults off in v9 and never changes team or member sync fingerprints", () => {
-  assert.equal(SETTINGS_VERSION, 9);
+test("Commander renaming defaults off in v10 and never changes team or member sync fingerprints", () => {
+  assert.equal(SETTINGS_VERSION, 10);
   assert.equal(DEFAULT_TEAM_SETTINGS.allowCommanderSessionRename, false);
   assert.equal(teamSettingsSchema.safeParse({ allowCommanderSessionRename: "true" }).success, false);
   const enabled = parseTeamSettings({ ...DEFAULT_TEAM_SETTINGS, allowCommanderSessionRename: true });

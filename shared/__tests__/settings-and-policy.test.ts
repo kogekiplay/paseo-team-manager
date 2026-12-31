@@ -255,7 +255,7 @@ test("session overrides inherit defaults from the exact provider/model pair", ()
 test("the host setting defines the full default team and independent snapshots", () => {
   assert.equal(teamSettings.id, "team");
   assert.equal(teamSettings.scope, "host");
-  assert.equal(teamSettings.version, 9);
+  assert.equal(teamSettings.version, 10);
   assert.equal(teamSettings.migrate, migrateTeamSettings);
   assert.deepEqual(parseTeamSettings({}), DEFAULT_TEAM_SETTINGS);
   const { defaultPresetId, presets: [preset], ...settings } = DEFAULT_TEAM_SETTINGS;
@@ -707,7 +707,7 @@ test("only parent labels identify children and role resolution prefers explicit 
   assert.equal(resolveSubagentRoleId({ metadata: { [METADATA_KEYS.roleId]: false }, title }), "frontend");
 });
 
-test("v1–v9 custom teams preserve model pools, modes, capacity and workspace/session overrides with Freefall off", () => {
+test("v1–v10 custom teams preserve model pools, modes, capacity and workspace/session overrides with Freefall off", () => {
   const member = TeamMemberSchema.parse({
     id: "my-id", roleId: "my-tester", name: "Custom", provider: "local", model: "preferred",
     modeId: "explicit", maxConcurrency: 5, features: { trace: true }, rolePrompt: "Custom instructions",
@@ -721,11 +721,11 @@ test("v1–v9 custom teams preserve model pools, modes, capacity and workspace/s
   const { enableFreefallMcp, desktopQA, ...raw } = saved;
   const overrides = { "my-tester": { provider: "other", model: "fallback", baseFingerprint: computeMemberConfigFingerprint(member) } };
   const metadata = { [METADATA_KEYS.memberOverrides]: overrides };
-  assert.equal(teamSettings.version, 9);
+  assert.equal(teamSettings.version, 10);
   assert.equal(enableFreefallMcp, false);
   assert.equal(desktopQA.enabled, false);
-  for (let version = 1; version <= 9; version++) {
-    const settings = parseTeamSettings(migrateTeamSettings(structuredClone(version === 9 ? saved : raw), version));
+  for (let version = 1; version <= 10; version++) {
+    const settings = parseTeamSettings(migrateTeamSettings(structuredClone(version >= 9 ? saved : raw), version));
     assert.deepEqual(settings, saved, "v" + version);
     const effective = resolveEffectiveTeamConfig({ settings, homeDir, workspaceId: "project-A", metadata });
     assert.deepEqual(effective.sessionMemberOverrides, overrides);

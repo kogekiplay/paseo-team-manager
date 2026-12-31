@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import {
   DEFAULT_TEAM_SETTINGS, LABEL_KEYS, PARENT_AGENT_ID_LABEL, SETTINGS_VERSION, computeMemberConfigFingerprint, computeTeamSyncFingerprint,
-  createDefaultPresets, downgradeTeamSettingsV019ToV018, parseTeamSettings,
+  createDefaultPresets, downgradeTeamSettingsV019ToV018, downgradeTeamSettingsV10ToV9, parseTeamSettings,
 } from "../../shared/settings.ts";
 import { resolveEffectiveTeamConfig } from "../../shared/policy.ts";
 import { applyAgentOpenBefore } from "../hooks.ts";
@@ -2204,8 +2204,8 @@ test("offline projection refuses a live run and strips v0.19 state after complet
   assert.equal(autoDispatch, true);
   assert.equal(peerWake, true);
   assert.equal(enforceSwarmDispatch, true);
-  const projected = downgradeTeamSettingsV019ToV018(original);
-  assert.deepEqual(projected, { version: 9, values: { ...f.settings, swarmMode: legacy } });
+  const projected = downgradeTeamSettingsV019ToV018(downgradeTeamSettingsV10ToV9(original));
+  assert.deepEqual(projected, { version: 9, values: downgradeTeamSettingsV10ToV9({ ...f.settings, swarmMode: legacy }) });
   assert.deepEqual(downgradeTeamSettingsV019ToV018(projected), projected);
 });
 
@@ -2258,7 +2258,7 @@ test("manual MCP wire carries just the one-time ticket, with goals available fro
   assert.equal(f.state().reservations.length, 3);
 });
 
-test("disabled Swarm and Desktop QA preserve all six v9 golden hashes", () => {
+test("disabled Swarm and Desktop QA preserve all six v10 golden hashes", () => {
   const hash = (value: string) => createHash("sha256").update(value).digest("hex");
   const swarmMode = resolveSwarmModeState(buildSwarmModeTogglePatch(undefined, false));
   const settings = parseTeamSettings({});
@@ -2267,21 +2267,21 @@ test("disabled Swarm and Desktop QA preserve all six v9 golden hashes", () => {
   const commander = buildCommanderPrompt({ ...options, swarmMode });
   const backend = buildSubagentRolePrompt({ ...options, cwd: "/tmp/dev/projects/paseo-team-manager",
     member: preset.members.find(member => member.roleId === "backend")! });
-  assert.equal(commander.length, 1839);
+  assert.equal(commander.length, 1956);
   assert.equal(backend.length, 436);
   const bundles = createDefaultPresets().map(preset => JSON.stringify([
     buildCommanderPrompt({ ...options, preset, swarmMode }),
     ...preset.members.map(member => buildSubagentRolePrompt({ ...options, preset, member })),
   ]));
-  assert.deepEqual(bundles.map(bundle => Buffer.byteLength(bundle)), [10403, 11969]);
+  assert.deepEqual(bundles.map(bundle => Buffer.byteLength(bundle)), [10931, 12319]);
   assert.deepEqual([computeTeamSyncFingerprint(settings), computeMemberConfigFingerprint(settings.presets[0].members[0]),
     commander, backend, ...bundles].map(hash), [
     "bc4cb5cfc5f5f87872e884115d3b82d65d3cfc549a79ea6b7aa442ca735f9391",
     "4cd4b66b2a112c85b65c18c58a0f34680d79c391289c8d08904991ee39c92202",
-    "0b9fd6354278a11ae0f5bc33b29d76ec9e26ab40bfb91adcba719357714f9820",
+    "84001f725ff5edaaa767c424a7b1bb81fcc0df5f6faf8680c08d6185949b4bc7",
     "e79f5e0f58ab66e9eada2b575296eff0a1d610b061a1c450106ae00efba10a67",
-    "eff69b50c0ce3e05962fc7788236c26d095957afff23ef4cfe3064c929b672ff",
-    "22e21f3fe14f12c56947d678a92578c480e51f962adf6211c1a2345a764ede38",
+    "c2559bce0591fe068d870c166843f5d8a5fd7d6dc4198e60a5099c3badf76d1d",
+    "b3e4d08f4e6def82cbfe246e596e96f21e151546566d7e58bca657619bbfa774",
   ]);
 });
 

@@ -105,8 +105,8 @@ test("the DevOps pool adds exactly 117 characters to the single-model Commander 
     const single = defaultCommander({ astraSupportsMax, withHelium: false }).prompt;
     const dual = defaultCommander({ astraSupportsMax }).prompt;
     assert.match(single, /未用可选字段省略勿传null/);
-    assert.equal(single.length, astraSupportsMax ? 2159 : 2100);
-    assert.ok(single.length <= (astraSupportsMax ? 2160 : 2100), `Commander prompt grew to ${single.length} characters`);
+    assert.equal(single.length, astraSupportsMax ? 2276 : 2217);
+    assert.ok(single.length <= (astraSupportsMax ? 2280 : 2220), `Commander prompt grew to ${single.length} characters`);
     assert.match(single, /运维与部署.*codex\/gpt-6\.3-astra.*"thinkingOptionId":"medium"/);
     assert.equal(dual.length - single.length, 117, `DevOps pool added ${dual.length - single.length} characters`);
     assert.match(dual, /运维与部署.*antigravity\/gemini-helium.*"thinkingOptionId":"high".*\n  .*\n  - 候选 2：.*codex\/gpt-6\.3-astra.*"thinkingOptionId":"medium".*"service_tier":"default"/);
@@ -441,7 +441,7 @@ test("the commander shares discovery guidance across core roles when the catalog
   for (const caller of ["antigravity", undefined]) {
     const { resolved } = resolvePresetMembers(preset, [], caller);
     const prompt = buildCommanderPrompt({ preset, resolvedMembers: resolved, cwd, workspaceId });
-    assert.equal(prompt.length, caller ? 1778 : 1759);
+    assert.equal(prompt.length, caller ? 1895 : 1876);
     assert.ok(prompt.length <= 1900, `Discovery prompt grew to ${prompt.length} characters`);
     const [core] = prompt.split("### 按需角色");
     assert.equal(core.match(/list_providers \/ list_models/g)?.length, 1);
@@ -554,16 +554,16 @@ test("the child reports completion through Paseo and never subscribes to the par
   assert.match(prompt, /不反向订阅。阶段汇报后同轮禁接长任务，需决策或可能改向先结束本轮。无新任务的确认或收尾不回复。/);
 });
 
-test("disabled Swarm and Freefall produce consistent v0.19.1 prompt bytes across all host platforms", () => {
-  const hashes = ["eff69b50c0ce3e05962fc7788236c26d095957afff23ef4cfe3064c929b672ff",
-    "22e21f3fe14f12c56947d678a92578c480e51f962adf6211c1a2345a764ede38"];
+test("disabled Swarm and Freefall produce consistent review governance prompt bytes across all host platforms", () => {
+  const hashes = ["c2559bce0591fe068d870c166843f5d8a5fd7d6dc4198e60a5099c3badf76d1d",
+    "b3e4d08f4e6def82cbfe246e596e96f21e151546566d7e58bca657619bbfa774"];
   for (const [index, preset] of createDefaultPresets().entries()) {
     for (const hostPlatform of ["darwin", "win32", "linux", "other"] as const) {
       const args = { preset, hostPlatform, desktopQA: DEFAULT_DESKTOP_QA_SETTINGS, enableFreefallMcp: true };
       const commander = buildCommanderPrompt(args);
       const prompts = [commander, ...preset.members.map((member) => buildSubagentRolePrompt({ ...args, member }))];
       const serialized = JSON.stringify(prompts);
-      assert.equal(Buffer.byteLength(serialized), [10403, 11969][index]);
+      assert.equal(Buffer.byteLength(serialized), [10931, 12319][index]);
       assert.equal(createHash("sha256").update(serialized).digest("hex"), hashes[index], hostPlatform);
     }
   }

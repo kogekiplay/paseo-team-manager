@@ -422,8 +422,8 @@ test("override only uses ready selectable catalog models and can fall back to a 
   }
 });
 
-test("v9 omits unused Swarm settings and preserves both v0.14.0 fingerprints and built-in capacities", () => {
-  assert.equal(SETTINGS_VERSION, 9);
+test("v10 omits unused Swarm settings and preserves both v0.14.0 fingerprints and built-in capacities", () => {
+  assert.equal(SETTINGS_VERSION, 10);
   assert.equal(MAX_MEMBER_CONCURRENCY, 128);
   const initial = parseTeamSettings({});
   assert.ok(!Object.hasOwn(initial, "swarmMode"));
@@ -840,15 +840,15 @@ test("Swarm instructions preserve the global text and describe both scoped polic
     dispatch + "到期或关闭自动恢复原模型与常规上限，不中断运行中子智能体。");
 });
 
-test("inactive Commander prompts share v0.19.1 bytes and active prompts describe the total cap and lock rules", () => {
+test("inactive Commander prompts share the same bytes and active prompts describe the total cap and lock rules", () => {
   const [preset] = parseTeamSettings({}).presets;
   const opened = buildSwarmModeTogglePatch(undefined, true, { nowMs, concurrencyMode: "target", targetConcurrency: 128 });
   for (const swarmMode of [undefined, resolveSwarmModeState(), resolveSwarmModeState(opened, nowMs + 24 * hour),
     resolveSwarmModeState({ ...DEFAULT_SWARM_MODE_SETTINGS, maxDepth: 1 }),
     resolveSwarmModeState(overrideSettings, nowMs + 2 * hour), resolveSwarmModeState(buildSwarmModeTogglePatch(overrideSettings, false))]) {
     const prompt = buildCommanderPrompt({ preset, hostPlatform: "darwin", swarmMode });
-    assert.equal(prompt.length, 1839);
-    assert.equal(sha256(prompt), "0b9fd6354278a11ae0f5bc33b29d76ec9e26ab40bfb91adcba719357714f9820");
+    assert.equal(prompt.length, 1956);
+    assert.equal(sha256(prompt), "84001f725ff5edaaa767c424a7b1bb81fcc0df5f6faf8680c08d6185949b4bc7");
   }
   const prompt = buildCommanderPrompt({
     preset: { ...preset, commanderExtraInstructions: "extra" }, hostPlatform: "darwin",

@@ -31,8 +31,8 @@ const overrides: ResolvedSwarmPoolPolicy = {
   maxPostingDepth: 0, maxParticipants: 2, idleRetireMs: 30_000, maxConsecutiveClaims: 1,
 };
 
-test("v9 leaves legacy preferences absent and resolves the pool protocol and quotas independently", () => {
-  assert.equal(SETTINGS_VERSION, 9);
+test("v10 leaves legacy preferences absent and resolves the pool protocol and quotas independently", () => {
+  assert.equal(SETTINGS_VERSION, 10);
   assert.equal(SWARM_POOL_PROTOCOL_VERSION, 1);
   assert.deepEqual(SwarmWorkerPostingModeSchema.options, ["off", "propose", "scoped"]);
   assert.deepEqual(SwarmCrossProviderPolicySchema.options, ["same-provider", "verified", "approved-profiles"]);

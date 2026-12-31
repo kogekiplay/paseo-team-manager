@@ -52,8 +52,8 @@ const opened = buildSwarmModeTogglePatch(undefined, true, {
 const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
 const bytes = (data: unknown) => Buffer.byteLength(JSON.stringify(data));
 
-test("v9 keeps dispatchStyle optional, validates it on the wire and preserves every window on edits", () => {
-  assert.equal(SETTINGS_VERSION, 9);
+test("v10 keeps dispatchStyle optional, validates it on the wire and preserves every window on edits", () => {
+  assert.equal(SETTINGS_VERSION, 10);
   assert.deepEqual(SWARM_DISPATCH_STYLES, ["balanced", "aggressive"]);
   assert.equal(DEFAULT_SWARM_DISPATCH_STYLE, "balanced");
   const legacy = SwarmModeSettingsSchema.parse({});
@@ -167,8 +167,8 @@ test("dispatch style travels on the two RPC envelopes while the strict v0.20 sum
 
 test("omitted, disabled, exactly expired and past windows preserve both bundles and every role on four hosts", () => {
   const hashes = [
-    "eff69b50c0ce3e05962fc7788236c26d095957afff23ef4cfe3064c929b672ff",
-    "22e21f3fe14f12c56947d678a92578c480e51f962adf6211c1a2345a764ede38",
+    "c2559bce0591fe068d870c166843f5d8a5fd7d6dc4198e60a5099c3badf76d1d",
+    "b3e4d08f4e6def82cbfe246e596e96f21e151546566d7e58bca657619bbfa774",
   ];
   const inactive = [
     resolveSwarmModeState(buildSwarmModeTogglePatch(opened, false), nowMs),
@@ -183,7 +183,7 @@ test("omitted, disabled, exactly expired and past windows preserve both bundles 
       if (hostPlatform === "darwin") {
         assert.equal(sha256(JSON.stringify([commander, ...roles])), hashes[index]);
         if (index === 0) {
-          assert.equal(sha256(commander), "0b9fd6354278a11ae0f5bc33b29d76ec9e26ab40bfb91adcba719357714f9820");
+          assert.equal(sha256(commander), "84001f725ff5edaaa767c424a7b1bb81fcc0df5f6faf8680c08d6185949b4bc7");
           assert.equal(sha256(buildSubagentRolePrompt({ ...options, member: backend, cwd })),
             "e79f5e0f58ab66e9eada2b575296eff0a1d610b061a1c450106ae00efba10a67");
         }
@@ -282,7 +282,7 @@ test("only a bound, capable depth-two Lead receives style-specific delegation gu
         assert.match(prompt("aggressive"), /主动拆细，优先fanout/);
         for (const style of SWARM_DISPATCH_STYLES) {
           const text = prompt(style);
-          assert.match(text, /直派≤8个Helper.*非空dispatches.*先结束本轮等回调.*收齐后再汇总并提交父任务/);
+          assert.match(text, /直派≤8个Helper.*仅手动执行非空dispatches.*结束本轮等回调.*收齐汇总提交父任务/);
           assert.ok(text.length <= 590 && text.split("\n").at(-1)!.length <= 62);
         }
       }

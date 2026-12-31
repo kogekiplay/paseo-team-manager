@@ -1204,7 +1204,7 @@ for (const mode of ["off", "unscoped", "scoped"]) {
   });
 }
 
-test("Swarm off immediately uses the loading snapshot after warm invalidation and preserves the v0.19.1 commander prompt bytes", async t => {
+test("Swarm off immediately uses the loading snapshot after warm invalidation and preserves the review governance prompt bytes", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const f = setupSessionTitleEntry();
   t.after(f.dispose);
@@ -1231,8 +1231,8 @@ test("Swarm off immediately uses the loading snapshot after warm invalidation an
   assert.equal(settled.mock.callCount(), 1);
   const prompt = await pending;
   assert.doesNotMatch(prompt, /codex\/auto\/gpt-6.2-sol|service_tier/);
-  // Captured with the v0.19.1 idle-agent rename rule and the warm-to-loading snapshots above.
-  assert.equal(createHash("sha256").update(prompt).digest("hex"), "97dc874956855953af853d02394c31e84c980391327bf1f9a69de3ec54ac3971");
+  // Captured with the review governance rule and the warm-to-loading snapshots above.
+  assert.equal(createHash("sha256").update(prompt).digest("hex"), "47b8804984e665766ea75053d3f62556ea45f32cbda406f006f48a440bb7a123");
 });
 
 test("disabling Swarm during a blocked catalog recheck restores the original commander prompt bytes", async t => {

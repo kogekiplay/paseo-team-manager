@@ -15,11 +15,11 @@ const nowMs = 1_800_000_000_000;
 const opened = buildSwarmModeTogglePatch(undefined, true, { nowMs, dispatchStyle: "aggressive" });
 const disabled = buildSwarmModeTogglePatch(opened, false);
 
-test("inactive Swarm preserves v0.21.2 commander, backend and both preset prompt bundles", () => {
+test("inactive Swarm preserves commander, backend and both preset prompt bundles", () => {
   const presets = createDefaultPresets();
   const bundleHashes = [
-    "eff69b50c0ce3e05962fc7788236c26d095957afff23ef4cfe3064c929b672ff",
-    "22e21f3fe14f12c56947d678a92578c480e51f962adf6211c1a2345a764ede38",
+    "c2559bce0591fe068d870c166843f5d8a5fd7d6dc4198e60a5099c3badf76d1d",
+    "b3e4d08f4e6def82cbfe246e596e96f21e151546566d7e58bca657619bbfa774",
   ];
   assert.equal(presets.length, bundleHashes.length);
   const swarmContext = { active: false, roleKind: "worker", maxDepth: 2, allowLeadSpawn: true } as const;
@@ -32,7 +32,7 @@ test("inactive Swarm preserves v0.21.2 commander, backend and both preset prompt
 
   for (const swarmMode of [undefined, resolveSwarmModeState(disabled, nowMs), resolveSwarmModeState(opened, opened.expiresAt!)]) {
     assert.equal(sha256(buildCommanderPrompt({ ...options, swarmMode })),
-      "0b9fd6354278a11ae0f5bc33b29d76ec9e26ab40bfb91adcba719357714f9820");
+      "84001f725ff5edaaa767c424a7b1bb81fcc0df5f6faf8680c08d6185949b4bc7");
     for (const [index, preset] of presets.entries()) {
       const prompts = [
         buildCommanderPrompt({ ...options, preset, swarmMode }),
@@ -43,8 +43,8 @@ test("inactive Swarm preserves v0.21.2 commander, backend and both preset prompt
   }
 });
 
-test("settings v9 keeps v0.21.2 team and backend sync fingerprints across Swarm toggles", () => {
-  assert.equal(SETTINGS_VERSION, 9);
+test("settings v10 keeps v0.21.2 team and backend sync fingerprints across Swarm toggles", () => {
+  assert.equal(SETTINGS_VERSION, 10);
   for (const swarmMode of [undefined, disabled, opened]) {
     const settings = parseTeamSettings({ swarmMode });
     const backend = settings.presets[0].members.find(member => member.roleId === "backend");
