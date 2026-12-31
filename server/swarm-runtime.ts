@@ -83,7 +83,7 @@ import {
 } from "./swarm-dispatch-recovery.ts";
 import { evaluateSwarmLaunchPolicy, verifySpawnedAgentAgainstPolicy,
   type SwarmLaunchDecision, type SwarmLaunchPolicyInput } from "./swarm-launch-policy.ts";
-import { settleSwarmTask, sendBackSwarmPoolTask, updateSwarmClaim } from "../shared/swarm-assignment.ts";
+import { reachedSwarmClaimLimit, settleSwarmTask, sendBackSwarmPoolTask, updateSwarmClaim } from "../shared/swarm-assignment.ts";
 import {
   approveSwarmTask, cancelSwarmTask, enqueueSwarmTasks, postSwarmTasks, proposeSwarmTasks, rejectSwarmTask,
   rankSwarmPoolTasks, reprioritizeSwarmTask, splitSwarmTask,
@@ -5439,6 +5439,9 @@ export class SwarmRuntimeService {
     const evidence = new Map<string, SwarmWorkerEvidence>();
     const pull = this.pullScope.getStore();
     const members = routingContext(context, state).members;
+    // Shortened task slugs can coincide. Break ties among ready seats in dispatch order.
+    const namedSeats = worktrees.size ? rankSwarmWorkerSeats(board, this.now()).filter(({ task }) =>
+      task.isolation === "worktree" && !task.workspaceId && !task.branchName) : [];
     await mapLaunchChecks(members, async member => {
       const { workerId, agentId, workspaceId, roleId } = member;
       if (!workerId || !workspaceId) return;
@@ -5477,13 +5480,19 @@ export class SwarmRuntimeService {
       const desired = workerPool.desiredByRole[roleId] ?? 0;
       const actor = { serverId, rootCommanderId: rootId, runId: board.runId, generation: board.generation,
         agentId, roleId, bound: true };
+      const verifiedWorktree = worktrees.has(workspaceId);
+      const firstWorktreeClaim = verifiedWorktree && job.branchName && worker.state === "idle" &&
+        !reachedSwarmClaimLimit(board, workerId, job.workerEpoch, 1);
+      const preferredTaskId = firstWorktreeClaim ? namedSeats.find(seat =>
+        seat.roleId === roleId && seat.parentAgentId === worker.parentAgentId &&
+        workerBranchName(seat.task.taskId, roleId, workerId) === job.branchName)?.task.taskId : undefined;
       evidence.set(workerId, {
         actor, idle: worker.state === "idle" && (pull?.workerId === workerId ||
           live.status === "idle" && !live.nextTurnPending && !live.pendingPermissionsCount && !!desired),
         ...(sleeping && allowed && desired && !pull && {
           reload: expected => queueCommanderWrite(agentId, hold => this.reloadWorker(paseo, context, expected, agentId, hold)),
         }),
-        verifiedWorktree: worktrees.has(workspaceId),
+        verifiedWorktree, preferredTaskId,
         verifiedTaskIds: new Set(allowed && desired ? board.tasks.map(task => task.taskId) : []),
       });
     });

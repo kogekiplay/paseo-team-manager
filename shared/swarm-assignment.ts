@@ -64,6 +64,7 @@ export interface SwarmAssignmentContext extends Omit<SwarmClaimContext, "workspa
   workerEpoch: number;
   policy?: ResolvedSwarmPoolPolicy;
   verifiedWorktree?: boolean;
+  preferredTaskId?: string;
   allowHandoff?: boolean;
   requiresVerification?: (task: SwarmTask) => boolean;
 }
@@ -181,7 +182,12 @@ function take(board: SwarmBoard, data: WorkerKey, context: SwarmAssignmentContex
     if (current.version !== taskVersion) return { ok: false, code: "VERSION_CONFLICT" } as const;
   }
   let issue: SwarmBoardError | undefined;
-  for (const candidate of rankSwarmPoolTasks(board, nowMs, taskId ? undefined : actor.roleId)) {
+  const candidates = rankSwarmPoolTasks(board, nowMs, taskId ? undefined : actor.roleId);
+  if (!taskId && !handoff && context.preferredTaskId) {
+    const preferred = ({ task }: SwarmPoolCandidate) => Number(task.taskId === context.preferredTaskId);
+    candidates.sort((a, b) => preferred(b) - preferred(a));
+  }
+  for (const candidate of candidates) {
     const { task, slot } = candidate;
     if ((taskId && task.taskId !== taskId) || (slotId && slot?.slotId !== slotId)) continue;
     const error = eligibility(board, candidate, context);

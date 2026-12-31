@@ -40,6 +40,7 @@ export interface SwarmWorkerEvidence {
   reload?: (expected: SwarmSchedulerRoot) => Promise<"rescan" | "failed" | "stale">;
   verifiedTaskIds: ReadonlySet<string>;
   verifiedWorktree?: boolean;
+  preferredTaskId?: string;
 }
 
 export interface SwarmSchedulerHost extends SwarmSchedulerRoot {
@@ -297,6 +298,7 @@ function prepare(
   const context: SwarmAssignmentContext = {
     ...workerWorkspace(host, worker), workerEpoch, policy, caseInsensitive: host.caseInsensitive,
     ...locked,
+    preferredTaskId: proof.preferredTaskId,
     requiresVerification: task => !proof.verifiedTaskIds.has(task.taskId)
       || !sameTarget(target?.task ?? host.board.tasks.find(t => t.taskId === task.taskId), task),
   };
@@ -506,15 +508,21 @@ export class SwarmPoolScheduler {
     // Only a seat filled by this pass can advance the task version covered by its proof.
     // Changes to other tasks/workers in a concurrent commit still require a new host read.
     const assigned = new Map<string, SwarmTask>();
-    for (const candidate of rankSwarmPoolTasks(host.board, this.now())) {
+    const ready = rankSwarmPoolTasks(host.board, this.now());
+    const preferredIds = new Set(idle.map(worker => host.evidence.get(worker.workerId)!.preferredTaskId));
+    const preferred = ready.filter(({ task }) => preferredIds.has(task.taskId));
+    // Try matching worktrees first. Every unfilled seat stays in the ordinary priority pass.
+    for (const [index, candidate] of [...preferred, ...ready].entries()) {
       if (this.disposed || !idle.length) break;
+      const preferredOnly = index < preferred.length;
       const task = assigned.get(candidate.task.taskId) ?? candidate.task;
       const slot = task.slots?.find(s => s.slotId === candidate.slot?.slotId);
-      if (slot?.claimId) continue;
+      if (slot?.claimId || (!slot && assigned.has(task.taskId))) continue;
       const target = { ...candidate, task, slot };
       for (const worker of idle) {
         if ((slot?.roleId ?? task.roleId) !== worker.roleId) continue;
         const proof = host.evidence.get(worker.workerId)!;
+        if ((proof.preferredTaskId === task.taskId) !== preferredOnly) continue;
         const workerEpoch = host.workerEpochs.get(worker.workerId);
         if (!workerEpoch || !proof.verifiedTaskIds.has(task.taskId)) continue;
         const input = { actor: proof.actor, workerId: worker.workerId, workerEpoch, operationId: "assign-" + randomUUID() };
@@ -548,7 +556,7 @@ export class SwarmPoolScheduler {
           throw new Error(result.code);
         }
         snapshot = { ...snapshot, board: result.board, workerPool: result.workerPool };
-        if (slot) assigned.set(task.taskId, result.board.tasks.find(t => t.taskId === task.taskId)!);
+        if (slot || preferredOnly) assigned.set(task.taskId, result.board.tasks.find(t => t.taskId === task.taskId)!);
         busy = measureSwarmBusyCapacity(occupancy(snapshot));
         idle = idle.filter(row => row !== worker && hasRoom(busy, row));
         break;
