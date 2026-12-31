@@ -582,6 +582,101 @@ const readablePathCases = [
   "http://localhost:3000/!/tmp/a", "GET /api/v1/users", "POST /v2/users",
 ];
 
+test("literal prose reaches the manual first prompt, worker read and review handoff", async t => {
+  const { dispatch, createAgent, board } = await setup(t);
+  const taskId = "literal";
+  const notes = {
+    title: "TypeError: 调查 /updates", goal: "KeyError: 'key'\n\tat run (/tmp/app.ts:1:2)",
+    acceptance: ["stack: 捕获上游错误"], decisions: ["读取 process.env.MODE"],
+    forbidden: ["diff --git a/app.ts b/app.ts"], blueprintRefs: ["env: /tmp/plan.md"],
+  };
+  const brief = "DbError: 检查数据源";
+  const briefAcceptance = ["stackTrace: /tmp/stack"];
+  const briefNonGoals = ["忽略 providerOptions: legacy"];
+  const spec = { ...task, ...notes, taskId };
+  const first = await dispatch(commander, {
+    operationId: "start", tasks: [spec], brief, briefAcceptance, briefNonGoals,
+  });
+  const prompt = first.dispatches[0].createAgentParams.initialPrompt;
+  for (const line of [brief, ...Object.values(notes).flat()]) assert.ok(prompt.includes(line), prompt);
+  const worker = await createAgent(commander, first.dispatches[0], "worker");
+  const read = { action: "read", taskId };
+  assert.partialDeepStrictEqual(await board(worker, read), {
+    tasks: [notes], brief: { goal: brief, acceptance: briefAcceptance, nonGoals: briefNonGoals },
+  });
+  await board(worker, { action: "claim", operationId: "take", taskId, expectedVersion: 1 });
+  const update = { action: "update", taskId };
+  const progressNote = "stack: /tmp/trace\n\tTypeError: missing";
+  await board(worker, { ...update, operationId: "working", expectedVersion: 2, status: "in_progress", summary: progressNote });
+  const blocker = "env: missing /tmp/setup";
+  await board(worker, { ...update, operationId: "block", expectedVersion: 3, status: "blocked", blocker });
+  const summary = "providerOptions: 调试说明";
+  const body = "diff --git a/app b/app\n+console.log(process.env.MODE)";
+  const post = { action: "post", taskId, expectedVersion: 4 };
+  await board(worker, { ...post, operationId: "info", messageKind: "finding", body, summary });
+  const contract = { title: "KeyError: /tmp/contract", body: "DbError: ".padEnd(1600, "字") };
+  await board(worker, { ...post, operationId: "spec", messageKind: "contract", contractKey: "schema",
+    contractValue: contract.body, summary: contract.title });
+  assert.partialDeepStrictEqual(await board(commander, read), {
+    tasks: [{ ...notes, blocker, progressNote }], contracts: [contract], messages: [{ body, summary }, { kind: "contract" }],
+  });
+  await board(worker, { ...update, operationId: "resume", expectedVersion: 4, status: "in_progress" });
+  const evidence = "TypeError: 已解决，见 /tmp/output".padEnd(1500, "。");
+  await board(worker, { ...update, operationId: "done", expectedVersion: 5, status: "done", evidence });
+  assert.partialDeepStrictEqual(await board(commander, { ...read, includeCompleted: true }), { tasks: [{ evidence }] });
+  const feedback = "KeyError: 重查 /tmp/trace\n\tstack: 第三行";
+  await board(commander, { action: "send_back", taskId, attempt: 1, expectedVersion: 6, operationId: "return", feedback });
+  assert.partialDeepStrictEqual(await board(commander, read), { tasks: [{ feedback }] });
+  const retry = await dispatch(commander, { operationId: "retry", tasks: [spec] });
+  assert.ok(retry.dispatches[0].createAgentParams.initialPrompt.includes(feedback));
+});
+
+test("sensitive prose is rejected by field before storage and benign controls are removed once", async t => {
+  const { planTool, boardTool, failure, dispatch, board, options, runtime } = await setup(t);
+  const secret = "non\u202ece=fixture";
+  function check(result: Awaited<ReturnType<typeof failure>>, field: string) {
+    assert.equal(result.code, "SENSITIVE_CONTENT_REJECTED");
+    assert.ok("issues" in result && result.issues);
+    assert.equal(result.issues[0].field, field);
+    assert.match(result.issues[0].reason, /一次性随机数/);
+    assert.doesNotMatch(JSON.stringify(result), /fixture/);
+  }
+  for (const [path, fields] of [
+    ["title", { title: secret }], ["goal", { goal: secret }], ["acceptance.0", { acceptance: [secret] }],
+    ["forbidden.0", { forbidden: [secret] }], ["decisions.0", { decisions: [secret] }],
+    ["blueprintRefs.0", { blueprintRefs: [secret] }], ["slots.0.goal", { claimMode: "collaborative", slots: [{ goal: secret }, {}] }],
+  ] as const) {
+    check(await failure(planTool, { ...plan, tasks: [{ ...task, ...fields }] }), "tasks.0." + path);
+  }
+  const base = { operationId: "write", taskId: "one", expectedVersion: 1 };
+  for (const [field, input] of [
+    ["brief", { action: "set_brief", brief: secret }],
+    ["briefAcceptance.0", { action: "set_brief", brief: "Review", briefAcceptance: [secret] }],
+    ["feedback", { action: "send_back", attempt: 1, feedback: secret }],
+    ["evidence", { action: "update", status: "done", evidence: secret }],
+    ["blocker", { action: "update", status: "blocked", blocker: secret }],
+    ["summary", { action: "update", status: "in_progress", summary: secret }],
+    ["body", { action: "post", messageKind: "finding", body: secret }],
+    ["contractValue", { action: "post", messageKind: "contract", contractKey: "schema", contractValue: secret }],
+  ] as const) {
+    check(await failure(boardTool, { ...base, ...input }), field);
+  }
+  const invalid = await failure(planTool, { ...plan, tasks: [{ ...task, acceptance: ["a\x00b"] }] });
+  assert.ok("issues" in invalid && invalid.issues);
+  assert.equal(invalid.issues[0].field, "tasks.0.acceptance.0");
+  assert.match(invalid.issues[0].reason, /控制字符/);
+  assert.deepEqual(await readdir(options.directory), []);
+  const raw = "Type\u202eError:\x00 /tmp/a\ud800\n\tok";
+  const clean = "TypeError: /tmp/a\n\tok";
+  await dispatch(commander, { ...plan, tasks: [{ ...task, taskId: "one", goal: raw }], brief: raw });
+  await board(commander, { ...base, action: "post", messageKind: "finding", body: raw });
+  const stored = runtime.getRootRunSnapshot("local", commander.id)!.board;
+  assert.equal(stored.messages[0].body, clean);
+  assert.equal(stored.tasks[0].goal, clean);
+  assert.partialDeepStrictEqual(await board(commander, { action: "read", taskId: "one" }),
+    { brief: { goal: clean }, tasks: [{ goal: clean }], messages: [{ body: clean }] });
+});
+
 test("automatic handoffs preserve paths regardless of punctuation, quoting or trailing text", async t => {
   const { execute, planTool, board } = await setup(t);
   const notes = {
@@ -597,11 +692,10 @@ test("automatic handoffs preserve paths regardless of punctuation, quoting or tr
   assert.partialDeepStrictEqual(await board(commander, { action: "read", taskId: index.tasks[0].taskId }), { tasks: [notes] });
 });
 
-test("independent Dashboard summaries keep private diagnostics and prompt data out of path-bearing text", async t => {
+test("independent Dashboard summaries exclude prompt data in path-bearing text", async t => {
   const { dispatch, board, runtime, paseo } = await setup(t);
   let { revision } = await dispatch(commander, plan);
-  const summaries = ["stackTrace: /tmp/log", 'createNonce: "abc" /updates', "initialPrompt: see /api",
-    "systemPrompt: /tmp/data", "handoff: /tmp/data", "contractValue: /tmp/data", "ptm_swarm /api"];
+  const summaries = ["initialPrompt: see /api", "systemPrompt: /tmp/data", "handoff: /tmp/data", "contractValue: /tmp/data"];
   for (const summary of summaries) {
     const posted = await board(commander, {
       action: "post", operationId: "private-" + revision, expectedVersion: revision,
@@ -613,7 +707,7 @@ test("independent Dashboard summaries keep private diagnostics and prompt data o
   assert.deepEqual(snapshot?.summary?.recentMessages.map(message => message.body), summaries.map(() => "[REDACTED]"));
 });
 
-test("board post and read preserve paths and redact diagnostics in both body and summary", async t => {
+test("board post and read preserve paths and user-authored diagnostics", async t => {
   const { dispatch, board } = await setup(t);
   let { revision } = await dispatch(commander, plan);
   const instructions = [
@@ -629,15 +723,14 @@ test("board post and read preserve paths and redact diagnostics in both body and
     "请参考 C:\\dev\\spec.md，禁止修改 /Users/alice/worktree", "src/app.ts", "src/界面/app.ts",
     "src/(group)/app.ts", "nonce binding /tmp/private",
   ];
-  const diagnostics = ["diff --git a/file b/file", "at run (/tmp/app.ts:1:2)", "stackTrace: /tmp/log", 'createNonce: "abc"'];
-  for (const body of [...instructions, ...diagnostics]) {
+  const expected = [...instructions, "diff --git a/file b/file", "at run (/tmp/app.ts:1:2)", "stackTrace: /tmp/log"];
+  for (const body of expected) {
     const posted = await board(commander, {
       action: "post", operationId: "post-" + revision, expectedVersion: revision,
       messageKind: "finding", body, summary: body,
     });
     revision = posted.revision;
   }
-  const expected = [...instructions, ...diagnostics.map(() => "[REDACTED]")];
   const payload = await board(commander, { action: "read", limit: expected.length });
   assert.ok("messages" in payload);
   assert.deepEqual(payload.messages.map(message => message.body), expected);
@@ -816,17 +909,17 @@ test("all board write fields reject URL userinfo before touching the run", async
   const { runtime, paseo, options } = await setup(t);
   const text = "https:alice@example.com/a";
   const base = { operationId: "userinfo", expectedVersion: 1 };
-  for (const data of [
-    { action: "set_brief", brief: text },
-    { action: "set_brief", brief: "Review", briefNonGoals: [text] },
-    { action: "send_back", taskId: "one", attempt: 1, feedback: text },
-    { action: "update", taskId: "one", status: "done", evidence: text },
-    { action: "resolve", taskId: "one", resolution: "unblock_task", summary: text },
-    { action: "post", messageKind: "contract", contractKey: "key", contractValue: text },
-    { action: "post", messageKind: "mention", toRoleId: text, body: "Hi" },
-  ]) {
+  for (const [field, data] of [
+    ["brief", { action: "set_brief", brief: text }],
+    ["briefNonGoals.0", { action: "set_brief", brief: "Review", briefNonGoals: [text] }],
+    ["feedback", { action: "send_back", taskId: "one", attempt: 1, feedback: text }],
+    ["evidence", { action: "update", taskId: "one", status: "done", evidence: text }],
+    ["summary", { action: "resolve", taskId: "one", resolution: "unblock_task", summary: text }],
+    ["contractValue", { action: "post", messageKind: "contract", contractKey: "key", contractValue: text }],
+    ["toRoleId", { action: "post", messageKind: "mention", toRoleId: text, body: "Hi" }],
+  ] as const) {
     assert.deepEqual(await runtime.executeBoardAction(paseo, commander, { ...base, ...data }),
-      { ok: false, code: "SENSITIVE_CONTENT_REJECTED" });
+      { ok: false, code: "SENSITIVE_CONTENT_REJECTED", issues: [{ field, reason: "链接中疑似带有账号或密码，请移除后重新提交。" }] });
   }
   assert.deepEqual(await readdir(options.directory), []);
 });
@@ -838,7 +931,9 @@ test("a fanout template cannot assemble userinfo from separately valid inputs", 
       roleId: "backend", count: 1, titlePrefix: "Test", goalTemplate: "Open https:{scope}", targets: ["alice@example.com/a"],
     },
   });
-  assert.deepEqual(result, { ok: false, code: "SENSITIVE_CONTENT_REJECTED" });
+  assert.deepEqual(result, { ok: false, code: "SENSITIVE_CONTENT_REJECTED", issues: [
+    { field: "fanout.goalTemplate", reason: "链接中疑似带有账号或密码，请移除后重新提交。" },
+  ] });
 });
 
 test("panel, Dashboard and both board channels preserve task and Brief paths", async t => {
@@ -938,7 +1033,7 @@ test("secrets, diagnostics and paths in non-prose fields redact the complete val
   const sentinels = ["\x00", "\x01", "\x02", "\x03", "\x020\x03"];
   const secrets = [
     "sk-example", "Bearer example", "api_key=example", "ptm_swarm=example", "nonce=example",
-    'createNonce: "abc"', "swarm-create-nonce = example", "stackTrace: example", "process.env", "ticketDigest",
+    'createNonce: "abc"', "swarm-create-nonce = example",
     "Authorization: Basic example", "password=example", "-----BEGIN PRIVATE KEY-----\nexample",
   ];
   const strict = ["taskId", "roleId", "agentId", "workspaceId", "branchName", "unknown"];
@@ -946,15 +1041,15 @@ test("secrets, diagnostics and paths in non-prose fields redact the complete val
     ok: true, revision: 1, status: "active", messages: [],
     acceptance: sentinels.map(marker => "GET /api/v1 " + marker),
     forbidden: secrets.map(secret => "Read /Users/alice/a " + secret + " only"),
-    tasks: strict.map(key => ({ [key]: "unsafe C:\\Users\\alice\\secret" })),
+    tasks: strict.map(key => ({ [key]: "unsafe C:\\Users\\alice\\secret", hint: "TypeError: internal" })),
     writePaths: ["/tmp/secret"], body: "Bearer abc /Users/alice/a",
     handoff: { summary: "Ref /tmp/output", taskId: "/tmp/secret", ticket: "hidden" },
   }));
   const result = await execute(boardTool, { action: "read" });
   assert.deepEqual(result.structuredContent, {
     ok: true, revision: 1, status: "active", messages: [],
-    acceptance: sentinels.map(() => "[REDACTED]"),
-    forbidden: secrets.map(() => "[REDACTED]"), tasks: strict.map(key => ({ [key]: "[REDACTED]" })),
+    acceptance: [...Array(4).fill("GET /api/v1 "), "GET /api/v1 0"],
+    forbidden: secrets.map(() => "[REDACTED]"), tasks: strict.map(key => ({ [key]: "[REDACTED]", hint: "[REDACTED]" })),
     writePaths: ["[REDACTED]"], body: "[REDACTED]",
     handoff: { summary: "Ref /tmp/output", taskId: "[REDACTED]" },
   });
@@ -1146,7 +1241,7 @@ test("MCP inputs and shared contracts keep Unicode and control checks out of JSO
     }
     return sizes;
   }
-  // v0.22.0 wire sizes in bytes, input and output for each draft.
+  // Wire sizes in bytes, input and output for each draft.
   assert.deepEqual(tools.map(tool => [
     tool.name, check(tool.name, tool.input, "draft-7"), check(tool.name, tool.input, "draft-2020-12"),
   ]), [
@@ -1154,7 +1249,7 @@ test("MCP inputs and shared contracts keep Unicode and control checks out of JSO
     ["team_update_member_model", [560, 560], [565, 565]],
     ["team_rename_session", [190, 190], [195, 195]],
     ["team_desktop_qa_lock", [15944, 15944], [15949, 15949]],
-    ["team_swarm_board", [3861, 3861], [3866, 3866]],
+    ["team_swarm_board", [3648, 3648], [3653, 3653]],
     ["team_swarm_plan", [3994, 3994], [3999, 3999]],
   ]);
   for (const [name, schema] of Object.entries({ ...contracts, BusinessProgressRecordSchema, SwarmReservationTicketSchema })) {

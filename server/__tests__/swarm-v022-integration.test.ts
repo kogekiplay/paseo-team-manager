@@ -71,7 +71,7 @@ async function fixture(t: TestContext, maxWorkerPosts = 16, renameWorkerTitle?: 
   let runtime = new SwarmRuntimeService({ ...options, store });
   const state = () => store.getState(serverId, root.id)!;
   const queue = new Map<string, { id: string; recipient: string; text: string }>();
-  const workerMessages: { agentId: string; messageId: string }[] = [];
+  const workerMessages: { agentId: string; messageId: string; text: string }[] = [];
   const afterCreate = t.mock.fn((_request: Parameters<SwarmRuntimeService["authorizeCreateBefore"]>[1]) => {});
   const withdrawals: string[] = [];
   const failures: unknown[] = [];
@@ -97,7 +97,7 @@ async function fixture(t: TestContext, maxWorkerPosts = 16, renameWorkerTitle?: 
       async send(text: string, { messageId }: { messageId: string }) {
         assert.equal(store.isRootLockHeld(), false);
         if (id === root.id) queue.set(messageId, { id: messageId, recipient: id, text });
-        else workerMessages.push({ agentId: id, messageId });
+        else workerMessages.push({ agentId: id, messageId, text });
       },
     };
   }
@@ -1425,15 +1425,38 @@ test("an idle turn rotates a resident onto an existing read-only worktree withou
   assert.equal(f.state().board.claims?.[0]?.workspaceId, "tree");
 });
 
+test("resident workers read literal prose for a collaborative slot, including notes after reload", async t => {
+  const f = await fixture(t);
+  const notes = {
+    title: "TypeError: /tmp/trace".padEnd(240, "。"), goal: "diff --git a/file b/file\n\t+process.env.MODE",
+    acceptance: ["KeyError: ok"], decisions: ["env: test"], forbidden: ["stack: /tmp/log"], blueprintRefs: ["/tmp/plan"],
+  };
+  const slots = [{ goal: "DbError: 查看 /tmp/log" }, { goal: "stack: 查看 /tmp/stack" }];
+  const spec = { ...task("shared"), ...notes, claimMode: "collaborative", slots };
+  await f.plan({ operationId: "launch", pool: pool(1), tasks: [spec] });
+  assert.match(f.workerMessages[0].text, /team_swarm_board\(action:"read"\)/);
+  assert.doesNotMatch(f.workerMessages[0].text, /\[REDACTED\]/);
+  const { taskId, claimId } = await f.pull();
+  const agent = { ...f.agent(), parentAgentId: f.root.id, title: null, background: false, metadata: {} };
+  await f.restart();
+  const tool = createSwarmBoardTool(f.runtime);
+  const result = await tool.execute({ action: "read", taskId }, {
+    agent, paseo: f.paseo, notifications, signal: new AbortController().signal,
+  });
+  assert.deepEqual(JSON.parse(result.text!.split("\n\n")[1]), result.structuredContent);
+  assert.partialDeepStrictEqual(result.structuredContent, { ok: true, claimId, tasks: [{ ...notes, slots }] });
+});
+
 test("send_back replaces a sole worker and automatically assigns the second attempt", async t => {
   const f = await fixture(t);
-  await f.plan({ operationId: "launch", pool: pool(1), tasks: [task("review")] });
+  const acceptance = ["TypeError: check /tmp/report"];
+  await f.plan({ operationId: "launch", pool: pool(1), tasks: [{ ...task("review"), acceptance }] });
   const first = await f.pull();
   await f.done(first);
   f.agent().status = "idle";
   const scheduler = f.runtime["scheduler"](f.paseo, scope.serverId);
   await scheduler.flush(rootKey);
-  const feedback = "Check the missing case";
+  const feedback = "Check the missing case /tmp/report\nstack: failure";
   success(await f.board({
     action: "send_back", taskId: first.taskId, attempt: first.taskAttempt, feedback,
     operationId: "return", expectedVersion: f.state().board.tasks[0].version,
@@ -1456,6 +1479,7 @@ test("send_back replaces a sole worker and automatically assigns the second atte
   assert.notEqual(claim.agentId, first.agentId);
   assert.equal(claim.agentId, replacement.id);
   assert.equal(tasks[0].feedback, feedback);
+  assert.partialDeepStrictEqual(await f.board({ action: "read" }, replacement), { tasks: [{ feedback, acceptance }] });
 });
 
 test("a capped single seat replaces on main while an earlier worktree task waits for its prerequisite", async t => {
@@ -2436,7 +2460,8 @@ for (const action of ["approve_authorization", "reject_authorization", "shrink",
       assert.notEqual(next.preallocatedAgentId, old.id);
       assert.equal(f.worker().agentId, next.preallocatedAgentId);
       assert.equal(lease.agentId, next.preallocatedAgentId);
-      assert.deepEqual(f.workerMessages, [{ agentId: next.preallocatedAgentId, messageId: next.initialMessageId }]);
+      assert.equal(f.workerMessages.length, 1);
+      assert.partialDeepStrictEqual(f.workerMessages, [{ agentId: next.preallocatedAgentId, messageId: next.initialMessageId }]);
       assert.equal((await f.board({ action: "claim_next", expectedVersion: f.worker().workerVersion,
         operationId: "obsolete" }, old)).ok, false);
       assert.equal((await f.plan(plan)).authoritativeCapacity?.totalRunning, 1);

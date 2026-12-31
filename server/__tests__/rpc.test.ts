@@ -3058,8 +3058,9 @@ test("partial changes merge unchanged owners, explicitly remove empty titles and
   const { values, runtime, root, paseo } = await swarmRpcFixture(t);
   const handlers = registeredHandlers(undefined, undefined, () => values, undefined, runtime);
   const query = { workspaceId: root.workspaceId, rootCommanderId: root.id, runId: "run", generation: 1, afterSeq: 1 };
-  const owners = ["cached", "historical", "foreign", "sensitive", "cleared", "redacted", "invalid"];
-  const rows = new Map(["sensitive", "cleared", "redacted", "invalid"].map(id => [id, { id, title: "   " }]));
+  const cleared = ["cleared", "diagnostic", "invalid", "redacted", "sensitive"];
+  const owners = ["cached", "historical", "foreign", ...cleared];
+  const rows = new Map(cleared.map(id => [id, { id, title: "   " }]));
   rows.set(root.id, { id: root.id, title: "Commander" });
   t.mock.method(runtime, "changes", async (_host: unknown, _input: unknown, signal: AbortSignal,
     onAgents: (directory: typeof rows, serverId: string, summary: object) => void) => {
@@ -3073,6 +3074,7 @@ test("partial changes merge unchanged owners, explicitly remove empty titles and
   rows.get("sensitive")!.title = "apiKey=example";
   rows.get("redacted")!.title = "[REDACTED]";
   rows.get("invalid")!.title = "bad\u001btitle";
+  rows.get("diagnostic")!.title = "TypeError: private host error";
   const reads: string[] = [];
   t.mock.method(paseo.agents, "ref", (id: string) => ({
     address: { serverId: id === "foreign" ? "other" : "local" }, current: () => null,
@@ -3092,7 +3094,7 @@ test("partial changes merge unchanged owners, explicitly remove empty titles and
   for (let i = 0; i < 2; i++) {
     const response = getSwarmChangesRpc.output.parse(await handlers.get(getSwarmChangesRpc.name)!(query, { paseo }));
     assert.equal(response.agentTitlesAuthoritative, false);
-    assert.deepEqual(response.removedAgentTitleIds, ["cleared", "invalid", "redacted", "sensitive"]);
+    assert.deepEqual(response.removedAgentTitleIds, cleared);
     for (const id of response.removedAgentTitleIds!) assert.equal(runtime.cachedAgentTitle("local", id), undefined);
     assert.deepEqual(response.agentTitles, expected);
   }

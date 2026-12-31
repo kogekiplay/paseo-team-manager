@@ -12,8 +12,7 @@ import {
   resolveSwarmPoolPolicy, type ResolvedSwarmPoolPolicy,
 } from "./swarm-mode.ts";
 import {
-  detectSensitiveSwarmSecret, detectSensitiveSwarmUrlUserinfo, hasSwarmBatchConflict, sanitizeSwarmPublicSummary,
-  swarmWritePathsConflict, type SwarmConflictTask,
+  hasSwarmBatchConflict, rejectSensitiveSwarmText, sanitizeSwarmReadableMessage, swarmWritePathsConflict, type SwarmConflictTask,
 } from "./swarm-plan.ts";
 import { matchesSwarmRunScope } from "./swarm-scope.ts";
 import { managedPoolTask, propagateSwarmFailure, rankSwarmPoolTasks, type SwarmPoolCandidate } from "./swarm-task-pool.ts";
@@ -24,8 +23,7 @@ export type Claim = SwarmClaim;
 
 const id = SwarmDispatchIdentifierSchema;
 const positive = z.int().positive();
-const text = z.string().trim().min(1).max(MAX_SWARM_MESSAGE_CHARS)
-  .refine(s => !detectSensitiveSwarmSecret(s) && !detectSensitiveSwarmUrlUserinfo(s), "SENSITIVE_CONTENT_REJECTED");
+const text = z.string().trim().min(1).max(MAX_SWARM_MESSAGE_CHARS).superRefine(rejectSensitiveSwarmText);
 const target = { taskId: id, taskVersion: positive };
 const claimTarget = { claimId: id, claimVersion: positive };
 const workerKey = { workerId: id, workerEpoch: positive };
@@ -51,7 +49,7 @@ const updateInput = z.strictObject({
 const revokeInput = z.strictObject({ ...swarmPoolWriteFields, ...claimTarget, reason: text });
 const settleInput = z.strictObject({
   ...swarmPoolWriteFields, ...target, settledClaimIds: z.array(id).min(1).max(DEFAULT_SWARM_MAX_PARTICIPANTS),
-  settlementSummary: text.max(MAX_SWARM_PARTICIPATION_SUMMARY_CHARS),
+  settlementSummary: text,
 });
 const sendBackInput = z.strictObject({
   ...swarmPoolWriteFields, ...target, attempt: positive, slotId: id.optional(), feedback: SwarmFeedbackSchema,
@@ -231,9 +229,13 @@ export function claimSwarmPoolTask(board: SwarmBoard, input: Request<z.input<typ
   return { ...result, claim: result.board.claims?.find(c => c.claimId === result.receipt.claimId) ?? null };
 }
 
+function participationSummary(text: string) {
+  return sanitizeSwarmReadableMessage(text, MAX_SWARM_PARTICIPATION_SUMMARY_CHARS);
+}
+
 function archive(task: SwarmTask, claim: Terminal, nowMs: number) {
   const { claimId, taskAttempt, slotId, slotAttempt, workerId, workerEpoch, agentId, roleId, workspaceId, version, status } = claim;
-  const summary = sanitizeSwarmPublicSummary(claim.evidence ?? claim.blocker ?? status, MAX_SWARM_PARTICIPATION_SUMMARY_CHARS);
+  const summary = participationSummary(claim.evidence ?? claim.blocker ?? status);
   const entry: SwarmParticipation = {
     claimId, taskAttempt, slotId, slotAttempt, workerId, workerEpoch, agentId, roleId, workspaceId,
     version, status, summary, updatedAtMs: nowMs,
@@ -258,7 +260,7 @@ function complete(task: SwarmTask, ids: string[], evidence: string) {
   task.lastProgressAtMs = task.updatedAtMs;
   task.settledClaimIds = ids;
   task.evidence = evidence;
-  task.settlementSummary = sanitizeSwarmPublicSummary(evidence, MAX_SWARM_PARTICIPATION_SUMMARY_CHARS);
+  task.settlementSummary = participationSummary(evidence);
   task.blocker = null;
   task.waitingOn = [];
   task.integrationStatus = task.isolation === "worktree" ? "pending_review" : "none";
@@ -279,6 +281,7 @@ function finish(task: SwarmTask, terminal: Terminal, remaining: SwarmClaim[]) {
     else {
       task.status = "failed";
       task.blocker = terminal.blocker ?? terminal.evidence ?? "CLAIM_FAILED";
+      task.evidence = terminal.evidence;
       task.waitingOn = [];
     }
     return task;
@@ -293,7 +296,7 @@ function finish(task: SwarmTask, terminal: Terminal, remaining: SwarmClaim[]) {
   const required = task.settlement === "all" ? task.slots.length : task.quorum ?? 1;
   if (valid.length >= required && task.settlement !== "review") {
     const evidence = valid.map(p => p.summary).join(" | ");
-    complete(task, valid.map(p => p.claimId), sanitizeSwarmPublicSummary(evidence, MAX_SWARM_PARTICIPATION_SUMMARY_CHARS));
+    complete(task, valid.map(p => p.claimId), participationSummary(evidence));
     return task;
   }
   if (valid.length + active.length + task.slots.filter(s => !s.claimId).length < required) {

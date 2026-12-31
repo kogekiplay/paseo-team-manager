@@ -166,7 +166,7 @@ export function isSafeSwarmPublicText(text: string): boolean {
   return !/nonce/i.test(text) && isSafeSwarmPublicId(text);
 }
 
-function containsPrivateDiagnostic(line: string) {
+export function containsPrivateDiagnostic(line: string) {
   return /\b(?:ptm_swarm|ticketDigest|providerOptions|sdkOptions|process\.env|stackTrace|diff --git)\b/i.test(line) ||
     /\b\w*Error:|(?:^|\s)at \S+ \(.+:\d+:\d+\)|\b(?:stack|env|ticket|toolInput|rawInput|rawError)["']?\s*[:=]/i.test(line);
 }
@@ -203,30 +203,42 @@ function validHttpHost(candidate: string) {
   }
 }
 
-// Same-host collaborators need literal routes and paths. Public IDs, events
-// and hints have their own stricter policy.
-export function redactSwarmReadableText(text: string, _inlinePaths?: boolean) {
-  if (/[\x00-\x03]/u.test(text) || detectSensitiveSwarmSecret(text) || detectSensitiveSwarmUrlUserinfo(text) ||
-      /(?:createNonce|swarm-create-nonce|nonce)["']?\s*[:=]/iu.test(text)) {
-    return "[REDACTED]";
+// Agents and people write this text for each other: paths, routes, error output and patches
+// stay literal. Public IDs, events and hints have their own stricter policy.
+const hiddenCharacters = /(?![\t\n\r])[\p{Cc}\p{Cs}\p{Bidi_Control}]/gu;
+
+export function stripSwarmControls(text: string) {
+  return text.replace(hiddenCharacters, "");
+}
+
+// Writes are refused for the same reasons that would hide the text from its readers.
+// Removing a control can complete a secret, or join it to the word before, so check both forms.
+export function sensitiveSwarmTextReason(text: string): string | undefined {
+  for (const form of new Set([text, stripSwarmControls(text)])) {
+    if (detectSensitiveSwarmSecret(form)) return "疑似包含密钥、密码或令牌，请移除后重新提交。";
+    if (detectSensitiveSwarmUrlUserinfo(form)) return "链接中疑似带有账号或密码，请移除后重新提交。";
+    if (/nonce["']?\s*[:=]/iu.test(form)) return "疑似包含一次性随机数的赋值，请改写后重新提交。";
   }
-  return text;
+}
+
+export function redactSwarmReadableText(text: string) {
+  if (sensitiveSwarmTextReason(text)) return "[REDACTED]";
+  const readable = stripSwarmControls(text);
+  // Older records can consist of nothing but controls. Output schemas refuse an empty field.
+  return readable.trim() || !text.trim() ? readable : "[REDACTED]";
 }
 
 export function sanitizeSwarmReadableMessage(text: string, maxChars: number) {
-  // Validate the complete input, including URL authorities split by controls.
-  // Use a single line for diagnostic checks but preserve message formatting.
-  const line = text.replace(/[\r\n\t]+/g, " ");
-  if (/[\p{Cc}\p{Cs}\p{Bidi_Control}]/iu.test(line) || containsPrivateDiagnostic(line) ||
-      redactSwarmReadableText(text) === "[REDACTED]") return "[REDACTED]";
-  return limitSwarmText(text, maxChars);
+  const readable = redactSwarmReadableText(text);
+  if (readable === "[REDACTED]" || readable.length <= maxChars) return readable;
+  // Half an address or option can look like a credential.
+  return redactSwarmReadableText(limitSwarmText(readable, maxChars));
 }
 
 export function sanitizeSwarmReadableSummary(text: string) {
-  const line = sanitizeSwarmReadableMessage(text, text.length).replace(/[\r\n\t]+/g, " ").trim();
+  const line = redactSwarmReadableText(text).replace(/[\r\n\t]+/g, " ").trim();
   // Flattening a line break can join an HTTP authority to a following address.
-  const summary = sanitizeSwarmText(line, 300).trimEnd();
-  return summary && !detectSensitiveSwarmUrlUserinfo(summary) ? summary : "[REDACTED]";
+  return sanitizeSwarmReadableMessage(line, 300).trimEnd() || "[REDACTED]";
 }
 
 export function sanitizeSwarmHint(text: string): string | undefined {
@@ -245,11 +257,17 @@ export function serializeSwarmPlanRequest(request: Readonly<Record<string, unkno
   });
 }
 
-// Validate repeated string bounds at runtime to keep both MCP JSON Schema drafts below 4 KiB.
-function safePlanText(value: string) {
-  return !detectSensitiveSwarmSecret(value) && !detectSensitiveSwarmUrlUserinfo(value);
+export function rejectSensitiveSwarmText(value: string, ctx: z.RefinementCtx<string>) {
+  const message = sensitiveSwarmTextReason(value);
+  if (message) ctx.addIssue({ code: "custom", message, params: { code: "SENSITIVE_CONTENT_REJECTED" } });
 }
 
+export function isSensitiveSwarmIssue(issue: z.core.$ZodIssue) {
+  return issue.code === "custom" &&
+    (issue.message === "SENSITIVE_CONTENT_REJECTED" || issue.params?.code === "SENSITIVE_CONTENT_REJECTED");
+}
+
+// Validate repeated string bounds at runtime to keep both MCP JSON Schema drafts below 4 KiB.
 function planText(max: number, schema = z.string().trim(), field = "") {
   return schema.superRefine((value, ctx) => {
     if (value.length > max) {
@@ -257,19 +275,24 @@ function planText(max: number, schema = z.string().trim(), field = "") {
     } else if (!value.trim()) {
       ctx.addIssue({ code: "custom", message: `${field}请填写非空文本。` });
     }
-  }).refine(safePlanText, "SENSITIVE_CONTENT_REJECTED");
+  });
 }
+
+const planLabel = (max: number, schema = z.string().trim()) => planText(max, schema.superRefine(rejectSensitiveSwarmText));
+// Store prose exactly as its readers will see it.
+const prose = z.string().superRefine(rejectSensitiveSwarmText).overwrite(stripSwarmControls);
+const planProse = (max: number, field = "") => planText(max, prose.trim(), field);
 
 export function swarmMessageText(field: string) {
-  return planText(SWARM_HANDOFF_MAX_CHARS, z.string().trim(), field + " ");
+  return planProse(SWARM_HANDOFF_MAX_CHARS, field + " ");
 }
 
-const planRole = TeamMemberSchema.shape.roleId.refine(safePlanText, "SENSITIVE_CONTENT_REJECTED");
-const planId = planText(256).superRefine(refineSwarmId);
-const exactPlanId = planText(256, z.string()).superRefine(refineSwarmId);
-const planGoal = planText(MAX_SWARM_CONTRACT_CHARS);
-const planNotes = z.array(planText(SWARM_HANDOFF_MAX_CHARS, z.string()
-  .refine(value => !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\ud800-\udfff\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u.test(value))
+const planRole = TeamMemberSchema.shape.roleId.superRefine(rejectSensitiveSwarmText);
+const planId = planLabel(256).superRefine(refineSwarmId);
+const exactPlanId = planLabel(256, z.string()).superRefine(refineSwarmId);
+const planGoal = planProse(MAX_SWARM_CONTRACT_CHARS);
+const planNotes = z.array(planLabel(SWARM_HANDOFF_MAX_CHARS, z.string()
+  .refine(value => stripSwarmControls(value) === value, "包含不可见的控制字符，请移除后重新提交。")
   .trim())).max(64).optional();
 
 export const SwarmPoolTargetSchema = z.strictObject({
@@ -291,11 +314,11 @@ const poolFields = z.object({
   expectedVersion: z.int().nonnegative().optional(),
 });
 
-const planWritePath = z.codec(planText(1024), z.string(), {
+const planWritePath = z.codec(planLabel(1024), z.string(), {
   decode(value, ctx) {
     try {
       const path = normalizeSwarmWritePath(value, false);
-      if (path === path.trim() && safePlanText(path)) return path;
+      if (path === path.trim() && !sensitiveSwarmTextReason(path)) return path;
     } catch {
       // Never include the submitted path in a public error.
     }
@@ -410,7 +433,7 @@ function planScopes(min: 0 | 1) {
       if (!values.length) return [];
       try {
         const scopes = normalizeSwarmClaimScopes(values);
-        if (scopes.every(safePlanText)) return scopes;
+        if (!scopes.some(sensitiveSwarmTextReason)) return scopes;
       } catch {
         // Keep malformed host paths out of validation messages.
       }
@@ -422,6 +445,11 @@ function planScopes(min: 0 | 1) {
 }
 
 const planIds = z.array(planId).max(64).optional();
+// Contract keys are public IDs. One that readers cannot see also fails the dashboard's schema.
+export const swarmContractKeyInput = planId.refine(isSafeSwarmPublicId, {
+  message: "契约键不能是路径或以斜杠开头，请改用名称。",
+  when: payload => !payload.issues.length,
+});
 const commonPlanFields = {
   roleId: planRole,
   parentTaskId: planId.optional(),
@@ -430,9 +458,9 @@ const commonPlanFields = {
   baseBranch: planId.optional(),
   allowLeadSpawn: z.boolean().optional(),
   dependsOn: planIds,
-  writePaths: z.array(planText(1024)).max(MAX_PLAN_WRITE_PATHS).optional(),
-  resources: z.array(planText(256)).max(64).optional(),
-  contractRefs: planIds,
+  writePaths: z.array(planLabel(1024)).max(MAX_PLAN_WRITE_PATHS).optional(),
+  resources: z.array(planProse(256)).max(64).optional(),
+  contractRefs: z.array(swarmContractKeyInput).max(64).optional(),
   acceptance: planNotes,
 };
 
@@ -457,25 +485,25 @@ const planFanout = z.strictObject({
   ...commonPlanFields,
   claimScopes: planScopes(1),
   count: planBatchSize,
-  titlePrefix: planText(160),
+  titlePrefix: planProse(160),
   goalTemplate: planGoal,
-  targets: z.array(planText(1024)).min(1).max(MAX_SWARM_PLAN_BATCH),
+  targets: z.array(planProse(1024)).min(1).max(MAX_SWARM_PLAN_BATCH),
 }).refine(fanout => fanout.count === fanout.targets.length, {
   path: ["count"], message: "fanout.count 必须等于 targets 的项数。",
 });
-const briefItems = z.array(planText(300, z.string())).min(1).max(8).optional();
+const briefItems = z.array(planText(300, prose)).min(1).max(8).optional();
 
 // Keep the MCP envelope flat. Internal expansion uses slices and baseRef instead of targets and baseBranch.
 export const SwarmPlanRequestSchema = z.strictObject({
   ...poolFields.shape,
-  operationId: z.string().trim().min(1).max(256).refine(safePlanText, "SENSITIVE_CONTENT_REJECTED").superRefine(refineSwarmId),
+  operationId: z.string().trim().min(1).max(256).superRefine(rejectSensitiveSwarmText).superRefine(refineSwarmId),
   runId: exactPlanId.optional(),
   generation: z.int().positive().optional(),
   goal: planGoal.optional(),
   autoDispatch: z.boolean().optional(),
   newRun: z.boolean().optional(),
   resetCorrupted: z.boolean().optional(),
-  brief: planText(1000, z.string()).optional(),
+  brief: planText(1000, prose).optional(),
   briefApproval: z.enum(["auto", "required"]).optional(),
   briefAcceptance: briefItems,
   briefNonGoals: briefItems,

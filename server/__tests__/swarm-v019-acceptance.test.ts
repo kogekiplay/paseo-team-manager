@@ -2432,7 +2432,7 @@ test("turn failure and task failure consume one persisted parent escalation per 
   assert.equal(f.state().pendingNotifications?.some(item => !item.needsResync && item.wakeReason === "blocker") ?? false, false);
 });
 
-test("dashboard, changes and board preserve local paths and redact private diagnostics", async t => {
+test("dashboard, changes and board preserve user-authored paths and diagnostics", async t => {
   const f = await fixture(t);
   const { runId, generation } = await f.plan([task("api")]);
   for (const [i, body] of ["/Users/local/private", "providerOptions: debug", "rawError: detail"].entries()) {
@@ -2444,7 +2444,7 @@ test("dashboard, changes and board preserve local paths and redact private diagn
   const board = await f.board({ action: "read" });
   assert.ok("messages" in board);
   for (const view of [snapshot?.summary.recentMessages, changes?.recentMessages, board.messages]) {
-    assert.deepEqual(view?.map(message => message.body), ["/Users/local/private", "[REDACTED]", "[REDACTED]"]);
+    assert.deepEqual(view?.map(message => message.body), ["/Users/local/private", "providerOptions: debug", "rawError: detail"]);
   }
   assert.ok(board.messages.every(message => !("summary" in message)));
 });

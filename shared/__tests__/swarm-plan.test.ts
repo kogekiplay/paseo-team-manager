@@ -6,7 +6,7 @@ import { buildSwarmModeTogglePatch, resolveSwarmModeState } from "../swarm-mode.
 import {
   analyzeSwarmBatchConflicts, buildSwarmContextHandoff, buildSwarmNativeDispatchSpec, DEFAULT_LEAD_MAX_HELPERS,
   detectSensitiveSwarmSecret, detectSensitiveSwarmUrlUserinfo, isSafeSwarmPublicId, redactSwarmReadableText,
-  sanitizeSwarmPublicSummary, sanitizeSwarmReadableMessage,
+  sanitizeSwarmPublicSummary, sanitizeSwarmReadableMessage, sanitizeSwarmReadableSummary, sensitiveSwarmTextReason,
   expandSwarmPlanInput, formatSwarmAgentTitle, isSwarmMemberDispatchable, MAX_AGENT_TITLE_CHARS, MAX_SWARM_PLAN_BATCH, normalizeSwarmWritePath,
   serializeSwarmPlanRequest, SWARM_HANDOFF_MAX_CHARS, swarmWritePathsConflict, validateSwarmTaskDag,
   type ExpandedSwarmTask, type SwarmNativeDispatchInput, type SwarmPlanInput, type SwarmPlanTaskSpec,
@@ -224,7 +224,6 @@ test("same-host board text keeps routes and local paths while public identifiers
       assert.equal(sanitizeSwarmPublicSummary(prefix + path), "[REDACTED]");
       const instruction = prefix + path + " now";
       assert.equal(redactSwarmReadableText(instruction), instruction);
-      assert.equal(redactSwarmReadableText(instruction, false), instruction);
       assert.equal(sanitizeSwarmReadableMessage(instruction, 300), instruction);
     }
   }
@@ -246,26 +245,68 @@ test("same-host board text keeps routes and local paths while public identifiers
   }
 });
 
-test("readable text detects secrets before truncation and message projections also guard diagnostics", () => {
+test("readable text detects secrets before truncation and keeps error output, stacks and patches", () => {
   const prefix = "打开 /updates";
   for (const secret of [
     "api_key=example", "Bearer example", "Authorization: Basic example", "password=example", "ptm_swarm=example",
     "-----BEGIN PRIVATE KEY-----\nexample", "https://user:pass@example.test", "https://user@example.test",
-    'createNonce: "abc"', "nonce=example", "swarm-create-nonce = example", "\x00", "\x01", "\x02", "\x03",
+    'createNonce: "abc"', "nonce=example", "swarm-create-nonce = example",
   ]) {
     const text = prefix + "\n" + secret;
     assert.equal(redactSwarmReadableText(text), "[REDACTED]", secret);
     assert.equal(sanitizeSwarmReadableMessage(text, prefix.length), "[REDACTED]", secret);
   }
   for (const diagnostic of [
-    "stackTrace", "process.env", "ticketDigest", "ptm_swarm", "diff --git a/src b/src",
-    "at run (/tmp/app.ts:1:2)", "\x04", "\u202e", "\ud800",
+    "TypeError: x is not a function", "stack: 第 3 层", "env: production", "process.env.HOME", "stackTrace", "ticketDigest",
+    "ptm_swarm", "diff --git a/src b/src", "at run (/tmp/app.ts:1:2)",
   ]) {
-    const text = prefix + "\t" + diagnostic;
-    assert.equal(sanitizeSwarmReadableMessage(text, prefix.length), "[REDACTED]", diagnostic);
+    const text = prefix + "\n\t" + diagnostic;
+    assert.equal(redactSwarmReadableText(text), text);
+    assert.equal(sanitizeSwarmReadableMessage(text, text.length), text);
+    assert.equal(sanitizeSwarmReadableSummary(text), prefix + " " + diagnostic);
+    // Events, notifications and hints keep the strict policy.
+    assert.equal(sanitizeSwarmPublicSummary(diagnostic), "[REDACTED]", diagnostic);
   }
   assert.equal(sanitizeSwarmReadableMessage(prefix + "🧪", prefix.length + 1), prefix);
   assert.equal(sanitizeSwarmReadableMessage(prefix + "🧪", prefix.length + 2), prefix + "🧪");
+});
+
+test("hidden characters are removed, and a secret is found with or without them", () => {
+  const hidden = ["\x00", "\x03", "\x04", "\x0b", "\x1b", "\x7f", "\x85", "\u061c", "\u200f", "\u202e", "\u2066", "\ud800", "\udfff"];
+  for (const char of hidden) {
+    assert.equal(redactSwarmReadableText("打开" + char + " /updates\r\n\t下一行🚀" + char), "打开 /updates\r\n\t下一行🚀");
+    assert.equal(sensitiveSwarmTextReason("打开" + char + " /updates"), undefined);
+    for (const split of ["pass" + char + "word=example", "api_" + char + "key: example", "Bea" + char + "rer example",
+      "non" + char + "ce=example", "https:" + char + "//name:" + "word@example.test"]) {
+      assert.equal(redactSwarmReadableText("前文 " + split), "[REDACTED]", JSON.stringify(split));
+      assert.equal(sanitizeSwarmReadableMessage("x".repeat(400) + " " + split, 300), "[REDACTED]", JSON.stringify(split));
+    }
+  }
+  // Without the control, each of these joins the word before it and stops looking like a secret.
+  for (const text of ["x\x00AKIAEXAMPLE", "abc\x0b-u name:word", "x\x00sk-example"]) {
+    assert.equal(redactSwarmReadableText(text), "[REDACTED]", JSON.stringify(text));
+  }
+  // An older record can hold nothing but controls. Its readers still need a non-empty field.
+  for (const text of ["\x00", "\x01 \x02", "\u202e\n"]) assert.equal(redactSwarmReadableText(text), "[REDACTED]");
+  for (const text of ["", " \n"]) assert.equal(redactSwarmReadableText(text), text);
+});
+
+test("readable text and summaries stay the same when a reader checks them again", () => {
+  const long = "请检查 /updates，然后核对 TypeError: x。".repeat(20);
+  for (const text of [
+    "打开 /updates", "  两端空格  ", "第一行\n\t第二行\r\n", long, "x".repeat(299) + "🧪🧪", "x".repeat(299) + " 后文", "",
+    // Truncation can leave half an address, and a flattened line can join one.
+    "x".repeat(270) + " https://example.test:8443 contact ops@example.test", "https://example.test\nops@example.test",
+    "x".repeat(290) + " https://example.test/docs?to=ops@example.test", "password=example", "\x00\x01",
+  ]) {
+    const message = sanitizeSwarmReadableMessage(text, 300);
+    assert.equal(sanitizeSwarmReadableMessage(message, 300), message, JSON.stringify(text));
+    assert.equal(redactSwarmReadableText(message), message);
+    assert.ok(message.length <= 300);
+    const summary = sanitizeSwarmReadableSummary(text);
+    assert.equal(sanitizeSwarmReadableSummary(summary), summary, JSON.stringify(text));
+    assert.ok(summary && summary.length <= 300 && !/[\r\n\t]/.test(summary));
+  }
 });
 
 const work = { roleId: "backend", title: "校验依赖", goal: "拒绝环和缺失依赖" };

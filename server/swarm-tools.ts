@@ -3,7 +3,7 @@ import {
   swarmBoardV022InputSchema, swarmPlanV022InputSchema, type SwarmBoardV022Input, type SwarmFailure, type SwarmPlanV022Input,
 } from "../shared/contracts.ts";
 import {
-  isSafeSwarmPublicId, MAX_SWARM_PLAN_BATCH, sanitizeSwarmHint, sanitizeSwarmReadableMessage, SWARM_TICKET_LABEL_KEY,
+  containsPrivateDiagnostic, isSafeSwarmPublicId, MAX_SWARM_PLAN_BATCH, redactSwarmReadableText, sanitizeSwarmHint, SWARM_TICKET_LABEL_KEY,
 } from "../shared/swarm-plan.ts";
 import { SWARM_METADATA_KEYS } from "../shared/swarm-scope.ts";
 import { SWARM_SNAPSHOT_WARNING } from "../shared/swarm-board.ts";
@@ -23,10 +23,11 @@ const privateFields = new Set([
   "dispatchJobs", "manualBindings", "pendingNotifications", "deliveryState", "ticketDigest", "configDigest",
   "reservations", "operationReceipts", "planOperationDigests", "postOperationDigests",
 ]);
+// Agents and people wrote these fields. Readers get the text the write accepted.
 const readableFields = new Set([
   "goal", "title", "body", "summary", "evidence", "blocker", "progressNote", "handoff", "initialPrompt",
   "decisions", "acceptance", "forbidden", "blueprintRefs", "feedback", "brief", "nonGoals", "waitingOn",
-  "briefAcceptance", "briefNonGoals", "blockerSummary",
+  "briefAcceptance", "briefNonGoals", "blockerSummary", "resources", "settlementSummary",
 ]);
 
 function publicWireValue(dispatches: readonly SwarmDispatch[]) {
@@ -43,9 +44,12 @@ function publicWireValue(dispatches: readonly SwarmDispatch[]) {
       return items;
     }
     if (typeof value !== "string") return value;
-    const readable = readableFields.has(key) || readableArrays.has(this);
-    if (!readable && !isSafeSwarmPublicId(value.replace(/[\r\n\t]+/g, " "))) return "[REDACTED]";
-    return sanitizeSwarmReadableMessage(value, value.length);
+    if (!readableFields.has(key) && !readableArrays.has(this)) {
+      // IDs, states and hints can carry a raw host error.
+      const line = value.replace(/[\r\n\t]+/g, " ");
+      if (!isSafeSwarmPublicId(line) || containsPrivateDiagnostic(line)) return "[REDACTED]";
+    }
+    return redactSwarmReadableText(value);
   };
 }
 

@@ -264,16 +264,17 @@ testV019Acceptance(kit);
 testProjectTeam(kit);
 testTeamPlanning(kit);
 
-test("drop_task settles one unclaimed task and redacts secrets without closing the run", () => {
+test("drop_task rejects secrets and preserves the reason when settling one unclaimed task", () => {
   const before = register([spec(), spec("still-ready")]);
-  const drop = { kind: "drop_task" as const, ...target, attempt: 1, blocker: "password=private" };
+  const drop = { kind: "drop_task" as const, ...target, attempt: 1, blocker: "TypeError: see /tmp/details" };
+  expectCode(resolve(before, { ...drop, blocker: "password=private" }), "SENSITIVE_CONTENT_REJECTED");
   expectCode(resolve(before, drop, worker), "UNAUTHORIZED");
   expectCode(resolve(before, { ...drop, expectedVersion: 2 }), "VERSION_CONFLICT");
   const result = success(resolve(before, drop));
   const board = restore(result.board);
   assert.equal(result.receipt.dropped, true);
   assert.equal(board.status, "active");
-  assert.partialDeepStrictEqual(board.tasks[0], { status: "failed", ownerAgentId: null, blocker: "[REDACTED]", version: 2 });
+  assert.partialDeepStrictEqual(board.tasks[0], { status: "failed", ownerAgentId: null, blocker: drop.blocker, version: 2 });
   assert.equal(board.tasks[1].status, "pending");
   assert.ok(!JSON.stringify(board).includes("private"));
   expectCode(resolve(board, { ...drop, expectedVersion: 2 }), "INVALID_TRANSITION");
