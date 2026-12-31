@@ -2504,7 +2504,7 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
     assert.ok(enMaxDepthHint.includes("{{count}}"));
     assert.ok(zhMaxDepthHint.includes("{{count}}"));
     assert.equal(enMaxDepthHint.includes("up to 3 Helpers"), false);
-    assert.equal(zhMaxDepthHint.includes("最多 3 个 Helper"), false);
+    assert.equal(zhMaxDepthHint.includes("3 个助手"), false);
     assert.equal(enMaxDepthHint.includes("—"), false);
     assert.equal(singleBraceRe.test(enMaxDepthHint), false);
     assert.equal(singleBraceRe.test(zhMaxDepthHint), false);
@@ -2546,7 +2546,7 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
         tMain("zh-CN", "settings.swarm.maxDepthHint", {
           count: DEFAULT_LEAD_MAX_HELPERS,
         }),
-        `允许直属 Lead 同时派发最多 ${DEFAULT_LEAD_MAX_HELPERS} 个 Helper，两级共享团队总并发池。`,
+        `每个小组长最多同时派 ${DEFAULT_LEAD_MAX_HELPERS} 个助手，都算进团队总并发。`,
       );
       assert.equal(
         tMain("en", "settings.swarm.maxDepthHint", {
