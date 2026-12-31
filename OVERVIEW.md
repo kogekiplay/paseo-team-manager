@@ -129,3 +129,14 @@ If macOS assigns an APFS volume a new device number after a restart, Swarm verif
 
 - Changing team mode or selecting **Reload** can wake a dormant, unarchived session whose process has closed. The reload button is available, and a successful reload clears the pending status.
 - The Swarm Dashboard shows an empty board or the existing run snapshot while the workspace's top-level Commander is dormant, without reporting that the board is unavailable.
+
+## v0.23.0 Swarm recovery and task handoffs
+
+- After a failed or interrupted turn, Swarm resumes automatic coordination and delivers pending alerts and completion notices when the next turn succeeds. If you stopped the session yourself or a turn failed to start, open that session and send a message to continue.
+- Swarm recognizes a renamed model by the aliases Paseo provides. If the primary model, matching versions and your alternatives are all unavailable, Swarm names the affected role and asks you to refresh the model list or choose another model.
+- Worktrees created by Swarm show the current task title. The title follows the worker’s next assignment unless you’ve renamed the worktree yourself.
+- The **Members** tab explains why a worker needs approval and what to do next. If you changed settings while the worker was waiting, review them and select **Allow** to check permissions again.
+- Workers can start while workspace setup runs in the background. If setup needs your approval or a branch is missing, the notice tells you what to approve or which branch to check.
+- The Commander gets a shorter task list, and workers can look up results from prerequisite tasks directly. Error messages explain what went wrong and whether to retry.
+- To make room for new results during long runs, Swarm shortens and marks long passages in completed tasks. If you need to revise a shortened task, create a new one with the full instructions.
+- The dashboard groups stopped workers under **Stopped workers**. When you return to the app, it reconnects as needed and offers **Retry** with an explanation if updates still fail.

@@ -25,7 +25,7 @@ During cold recovery, Swarm checks host records outside locks. It accepts only `
 - **Workspace policy**: Global settings, workspace or directory overrides, per-session metadata, and excluded directories determine whether team coordination applies.
 - **Optional session renaming** — [Let a Commander update its own title](#commander-session-titles) when you switch tasks. A manual rename pauses automatic changes.
 
-In v0.5.8 the Commander prompt lists shared labels and title formats once. Roles with identical primary model settings can refer to the first matching role and keep their own candidates. If several Core roles need model discovery, the prompt groups them by status and target provider and gives one `list_providers / list_models` instruction per group. A host substitution still shows the affected role's reason and replacement parameters. If a saved model is unavailable and neither the host nor the caller provides a fallback, the Commander prompt and roster creation parameters ask for a new provider and model and omit the saved settings.
+In v0.5.8 the Commander prompt lists shared labels and title formats once. Roles with identical primary model settings can refer to the first matching role and keep their own candidates. If several Core roles need model discovery, the prompt groups them by status and target provider and gives one `list_providers / list_models` instruction per group. A host substitution still shows the affected role's reason and replacement parameters. Outside Swarm, if a saved model is unavailable and neither the host nor the caller provides a fallback, the Commander prompt and roster creation parameters ask for a new provider and model and omit the saved settings.
 
 Before dispatch, the Commander checks `team_get_roster` for each role's full creation parameters, available slots and sync plan. Its structured output now uses `presetId`, `presetName` and one `members` list. The timeline can also read older results with `preset` or `resolvedMembers`.
 
@@ -342,7 +342,11 @@ An explicitly configured role can save up to six models. It stores its primary i
 
 The Advisor gives independent, read-only second opinions on architecture, trade-offs, and root causes. Its automatic pool lists the newest Codex Astra first with `max` thinking and `service_tier: "default"` when supported, then Carbon with `high` thinking when supported. The Advisor's preferred pool can still use Astra 6.2 and older on a legacy host. A host with one preferred model uses it alone. A host with neither chooses a regular catalog model without a fallback warning.
 
+For each saved slot, the plugin first looks for a selectable model with the exact ID, then a unique alias from the same provider. An alias uses the model’s current ID and display name, keeps supported options and counts as an exact match. If two models share an alias, the plugin continues with the usual family matching.
+
 An unavailable versioned manual slot can use the highest selectable model in the same family from its configured provider. Direct and `auto/` routes can substitute for one another, and custom routes prefer their own prefix before either standard route. For example, `codex/auto/gpt-6.2-astra` can resolve to `codex/gpt-6.3-astra`, and an older host can resolve in the other direction. Each replacement clears the saved permission mode, retains a supported thinking option, and validates features using the replacement model's catalog controls when available. If multiple slots resolve to the same provider and model, the exact slot wins, followed by the first replacement in pool order. A retained replacement produces a `fallback-host` warning with the affected model IDs.
+
+If a role loses all its configured choices, including candidates and same-family matches, Swarm checks the host catalog again before dispatch. If the model is still missing, a new plan returns `UNRESOLVED_MODEL` with the affected roles and models. Existing tasks stay queued and the Commander gets an alert. Refresh the model list or choose another model for the role. An explicit [provider override](#capacity-and-provider-scope) can still select a model from the providers you chose.
 
 In the role editor, large host catalogs open in a dedicated model picker modal backed by a scrollable `FlatList` with live search by display name or full model ID. Multi-model pool slots already using a same-provider model are marked as occupied to prevent duplicate entries, re-selecting the current model keeps existing thinking and feature settings intact, and offline or empty catalogs fall back cleanly to manual text input.
 
@@ -388,7 +392,9 @@ Use `claimMode: "collaborative"` when two to eight workers should contribute to 
 
 The default 3A policy, `workerPosting: "scoped"`, lets workers use `post_tasks` for follow-up work within the source claim’s scope. They can use `propose_tasks` for review. Quota usage survives worker rotation and restarts. Swarm checks dependencies and explicit waits together, including when a worker posts work and asks to wait for it, so a task cannot wait on a chain that leads back to itself.
 
-Swarm proactively withdraws stale reminders via the host’s `queue.withdraw`, including after a cold restart, archive, `drop_task` or a board read that settles the reminder. Reopening a dropped task by its original title with no explicit `taskId` allocates a fresh ID, and retries reuse that ID. Snapshot writers publish ownership with one atomic rename and enforce UTF-8 limits of 512 KiB for private state and 2 MiB for the full snapshot.
+Swarm withdraws stale reminders after events such as an archive or `drop_task`. A board read while the Commander is busy preserves a queued failure alert. Reopening a dropped task by its original title with no explicit `taskId` allocates a fresh ID, and retries reuse that ID.
+
+The full run snapshot has a 2 MiB limit, including up to 512 KiB of private state. As the snapshot grows, Swarm shortens long goals, progress notes and evidence on finished tasks. It marks excerpts with `[Swarm 已精简]` and reserves space for workers to finish. If a Commander sees `snapshotWarning` on a board read, collect outstanding results and finish the run before starting a new one.
 
 #### Swarm stability in v0.22.2
 
@@ -396,12 +402,14 @@ Swarm proactively withdraws stale reminders via the host’s `queue.withdraw`, i
 - Swarm derives `workspaceManage` from the Paseo host’s `tools` and `disabledTools` at session open. With the required host permissions, automatic dispatch can create an isolated worktree using those fields alone.
 - Deterministic dispatch failures stop retrying for the same `(root, role, revision, poolVersion)` and surface a specific error code. The dashboard shows an `agentId` only for workers with a created session.
 - On restart, Swarm reads and verifies the active snapshot directly so a transient `status: "closed"` no longer triggers a false `SWARM_LAUNCH_MISMATCH` for a resident worker.
-- Explicit scale-down immediately retires idle workers and workers awaiting authorization whose sessions have yet to be created, freeing their slots. Uncreated workers awaiting authorization no longer block closeout or a new round. Swarm rotates idle workers to serve tasks in existing worktrees.
+- Scaling down frees slots held by idle workers and workers awaiting authorization with no assignment or message in flight. Swarm rotates idle workers to serve tasks in existing worktrees.
 - If a claim holder has exited, use `cancel_task` to cancel the task or `reassign_task` for a pool task. Both actions clear the corresponding `workerPool` binding.
 
 #### Resident worker titles in v0.22.3
 
 Swarm creates each resident worker with a readable session title based on a pending task for its role. If there is no usable task title, it uses a role-based label, with seat numbers for additional workers. These titles replace raw worker UUIDs. Once a worker claims a task, Swarm updates the session title asynchronously to show the current task.
+
+Swarm also names the worktrees it creates. When a resident worker claims another task, the worktree title follows that task. Swarm keeps the last task title while the worker is idle and preserves manual renames. For resident workers, generated branch names include the task ID when possible and a short worker ID. Set `branchName` to choose your own.
 
 #### macOS APFS restart recovery in v0.22.3
 
@@ -479,11 +487,13 @@ Review the Brief in `/team dashboard` and confirm or cancel it. The Root remembe
 
 #### Plan and dispatch a batch
 
-Dashboard polling and read-only board queries can refresh the directory without interrupting a plan. Even the first plan counts pending wakeups seen by a newer dashboard read. When a concurrent write, binding or session closure invalidates a scan, the server can rescan up to three times and recheck dispatch permissions each time. If `team_swarm_plan` returns `VERSION_CONFLICT`, check the selected run and team settings. Reuse the original `operationId` when retrying the same batch with identical parameters in that run.
+Dashboard and board reads can refresh the directory without interrupting a plan. Even the first plan counts pending wakeups seen by a newer dashboard read. When a concurrent write, binding or session closure invalidates a scan, the server can rescan up to three times and recheck dispatch permissions each time. If planning fails, follow the [retry guidance](#coordinate-through-the-shared-board) in the response.
 
 Call `team_swarm_plan` with an `operationId` and either `tasks` or `fanout` for **1–32 tasks per call**. An optional top-level `goal` precedes each task’s own instructions. Each explicit task needs `roleId`, `title` and `goal`. Give tasks a `taskId` to reference them in `dependsOn`. For repeated work, set `fanout.count` to the number of distinct `targets` and use `{scope}` or `{index}` in the template.
 
 For the v0.22 worker-pool path, include `pool: [{ roleId, count }]` to set resident worker targets. The plan validates the task graph and constraints, then enqueues the batch. The scheduler reserves write paths as claims are granted.
+
+Paseo runs workspace setup in the background. A verified workspace can accept a session while setup is running or even if a setup script failed. If setup is blocked because the source needs approval, approve it in Paseo before trying again. For `BASE_BRANCH_NOT_FOUND`, specify an existing `baseBranch` or omit it to use the default. For `UNKNOWN_BRANCH`, check both the requested branch and its base.
 
 Each task can carry up to 64 notes per field in `blueprintRefs`, `decisions`, `acceptance` and `forbidden`, with up to 1,500 characters per note. Private handoff notes accept absolute references and technical terms such as `nonce`. The planner trims each note and rejects blank entries, NUL, bidirectional text controls and credentials. Public summaries and events omit the notes, and MCP responses redact absolute paths.
 
@@ -546,14 +556,24 @@ Both Swarm tools return the same public JSON in `structuredContent` and after th
 
 #### Coordinate through the shared board
 
-Use `team_swarm_board` with `action: "read"` to see visible tasks, contracts and messages. The default page contains up to 40 revisions, with a maximum `limit` of 256. Use `taskId` to filter before pagination, including completed or failed tasks you can access. `totalMessages` counts all retained messages in that view. When `hasOlderMessages` is true, `omittedOlderMessages` gives the earlier count. Each page keeps messages and contracts from the same revision together. Contracts can outlive their proposal messages in the 256-message ring.
+Use `team_swarm_board` with `action: "read"` to see tasks, contracts and messages. The Root gets a compact index of open tasks, plus any paused members and pending worker approvals. Add `includeCompleted: true` for completed and failed tasks. Pass a `taskId` for the details of one visible task, even after it finishes.
+
+A worker reading its own task sees the results, branches and relevant messages from direct dependencies. If a result is marked `evidenceTruncated`, read that dependency by `taskId` for its full saved evidence. Directed messages still respect their original audience.
+
+The default page includes up to 40 revisions and targets 16 KiB for messages and contracts. An explicit `limit` selects up to 256 revisions by count. Each page keeps messages and contracts from the same revision together. `totalMessages` counts retained messages in that view. When `hasOlderMessages` is true, check `omittedOlderMessages` and `omittedOlderContracts`. Contracts can outlive their proposals in the 256-message history.
 
 Set `beforeRevision` to `firstReturnedRevision` to fetch the preceding page, including any older contracts. A backward page sets `nextRevision` to the last revision it returned. An empty backward page sets `firstReturnedRevision` to `null` and `nextRevision` to `0`. To read forward, pass `nextRevision` as `sinceRevision`. Choose one cursor per request. With neither cursor, the page contains the latest revisions. If `sinceRevision` predates the message ring, `needsResync` is true and the page still starts with the earliest retained revisions after that cursor. Keep paging forward with `nextRevision` to read retained contracts and messages in order. Refresh the current view to account for missing messages.
 
-On a `read` or `events` version conflict, call `read` with `runId` and `generation` omitted to locate the current run. Each write takes an `operationId` for retries and an `expectedVersion` for compare-and-swap (CAS). After a write conflict, read the current state and submit the revised operation with a new ID.
+When a Swarm tool returns an error, check `hint` and any field-level `issues`. The `retry` field tells the caller how to proceed.
 
-- Members `claim` their ready task using `taskId` and its version, then `update` it to `in_progress`. Report a blocker or `waitingOn` for `blocked` and provide `evidence` for `done`. Each successful transition returns the next `taskVersion`.
-- Use `post` for findings, mentions, blockers, evidence or a versioned contract (`messageKind: "contract"`, `contractKey`, `contractValue`). The board rejects sensitive content and keeps a redacted ring of 256 messages. The Root or an authorized Lead can `resolve` a contract, unblock or reassign work, and record worktree integration. Accept a proposal with its contract version. Use the task version for updates and the board revision to settle a returned worktree.
+- `same` means repeat the original request with the same `operationId`.
+- `read` means check the latest state first. For a stale version, use the current version and a new `operationId` if the change is still needed. To find the current run, omit `runId` and `generation` from the read.
+- `no` means stop retrying that request and address the reported problem.
+
+Board writes use an `operationId`. For `post`, only contracts require `expectedVersion`. Other board writes require the version for the object being changed.
+
+- Resident workers use `claim_next` with the worker version. Use `claimId` and the claim version for `update`, `post_tasks` and `propose_tasks`. In a legacy run, use `claim` and `update` with the task ID and task version. Report a blocker or `waitingOn` for `blocked` and provide `evidence` for `done`.
+- Use `post` for findings, mentions, blockers, evidence or a versioned contract (`messageKind: "contract"`, `contractKey`, `contractValue`). The board rejects sensitive content and keeps a redacted ring of 256 messages. The Root or an authorized Lead can `resolve` a contract, unblock or reassign work, and record worktree integration. Accept a proposal with its contract version. Use the board revision to settle a returned worktree.
 - Only the Root can `complete_run` with the current board revision after owners finish, or `reset_corrupted` with `expectedVersion: 0` to start fresh after a corrupt snapshot. When the service removes an eligible completed snapshot after 24 hours, it retains the last generation for that host and Root. The next run advances from that generation.
 
 #### Resident worker scheduling in v0.22.5
@@ -566,7 +586,13 @@ When a task is sent back for revision and the only worker in its role is ineligi
 
 For a `mention`, choose exactly one of `toAgentId`, `toTaskId` or `toRoleId`. Role targeting expands to current members at write time, up to eight recipients for a member and 32 for the Root. Doorbell allows 64 deliveries per run per minute. Each minute the Root can send 32 directed mentions and each other sender can send eight. A directed `blocker` can identify the task that needs to act. The parent receives a separate redacted alert while the original text stays within its audience. Members see authorized messages and events for their current binding.
 
-Doorbell merges notifications for 500 ms. A completed turn or a Desktop QA release triggers another delivery check. The shared Watchdog rechecks persistent busy conditions every 8 seconds. After saving a message, Doorbell checks the live session, queue and Desktop QA lock again immediately before sending. A local deferral preserves the sender’s rate allowance. An attributable cancellation or failure pauses automatic messages for that binding, including during restart recovery. If Watchdog already retired an anonymous turn, an ambiguous late callback can clear busy status only after a fresh idle check. Delivery resumes for that binding after a new completed turn with matching user input in the host timeline.
+Doorbell merges notifications for 500 ms. A completed turn or a Desktop QA release triggers another delivery check. The shared Watchdog rechecks persistent busy conditions every 8 seconds. After saving a message, Doorbell checks the live session, queue and Desktop QA lock again immediately before sending. A local deferral preserves the sender’s rate allowance.
+
+During a pause, Swarm saves pending alerts and completion notices. It delivers those that still apply when the session resumes.
+
+- **Failed turn.** Automatic notifications resume after the next successful turn. Send a message to the session to get it moving again.
+- **Manual stop.** Send a message yourself in that session and let the turn finish successfully. If another turn was already starting when the previous one was interrupted, Swarm follows the new turn.
+- **Failed start.** Paseo may have put the message back in a paused queue. Open the session and send a message. To replace a worker, archive its session. If it already claimed a task, wait for any other claimants to exit and finish any child tasks. The Commander can then use `resolve` with `reassign_task` to put the task back in the queue.
 
 In v0.22.4, Doorbell deduplicates repeated `suppressed` wake events for the same pause or rate-limit condition. Rechecks while the Swarm Dashboard is open avoid duplicate activity entries and journal writes. When a member reaches a terminal state, Doorbell prunes stale pending notifications for that member.
 
@@ -598,21 +624,25 @@ In a worker-pool run, the workspace coordinator ties file occupancy to the activ
 
 Two Roots on the same host cannot claim overlapping paths in the same physical workspace or nested checkouts. Missing snapshots or a changed storage directory block new claims with `CLAIM_INDEX_UNAVAILABLE` until the index can be verified. A conflict rejects the entire batch. For a claim held by another Root, the response identifies the holder only by `rootRef`, `taskId` and `roleId`. Independently verified worktrees can use the same relative path.
 
-- **Return work for revision.** The Root or the direct Lead can `send_back` a `done` task with its current `attempt`, version and `feedback` before acceptance, merge or downstream execution. Replan the same `taskId` with a new operation and a new agent. The attempt advances once, the old ticket retires and the handoff includes feedback and the Brief. The new session’s working directory must resolve inside its assigned workspace and outside any protected worktree. After reviewing the old worktree, the Root uses `resolve` with `resolution: "settle_returned_worktree"`, the returned attempt and current board revision to release its protection.
+- **Return work for revision.** The Root or the direct Lead can `send_back` a `done` task with its current `attempt`, version and `feedback` before acceptance, merge or downstream execution. If the goal or delivery evidence has been shortened, create a new task with full instructions. In the worker pool, another eligible worker can take the new attempt. In a legacy run, replan the same `taskId` with a new operation and a new agent. The old ticket retires and the handoff includes feedback and the Brief. The new session’s working directory must resolve inside its assigned workspace and outside any protected worktree. After reviewing the old worktree, the Root uses `resolve` with `resolution: "settle_returned_worktree"`, the returned attempt and current board revision to release its protection.
 - **Drop an orphan.** The Root or direct Lead can use `resolve` with `resolution: "drop_task"` on a pending task or one whose owner has exited. A newly bound session has 30 seconds to register. A missing directory entry during startup cannot establish exit. After registration, a fresh scan or a host close or archive event can confirm exit. A successful drop records a redacted blocker, marks just that task `failed` and releases its claims and reservations.
 
 #### Follow a run
 
 Open `/team dashboard` for the full-width, Antigravity-style Swarm Dashboard. In v0.22.0 its four tabs share a live view of the selected Root’s task and worker pools. Starting in v0.22.7, the dashboard shows an empty board or the existing run snapshot even when the workspace's unarchived Root session is closed.
 
+The dashboard reconnects as needed when the app or browser returns to the foreground. If it still cannot sync, the dashboard and event drawer explain why the board may be out of date. Select **Retry** to refresh it.
+
 | Tab | What you can do |
 | --- | --- |
 | **Overview** | See ready and waiting tasks, progress, dependencies, blockers, contracts and recent activity. Use authorized quick actions for tasks and proposals, or confirm or cancel a pending Brief. |
 | **Board** | Read up to 50 recent message cards, search literal text or filter by kind, audience or participant, and follow `#N` references to messages and tasks. Inspect file occupancy by `claimId`. Private bodies stay hidden. |
-| **Members** | Adjust per-role worker targets and see live worker status, the current claim and participation history. Retired workers and other off-board subagents are shown separately. Open verified sessions across worktrees. |
+| **Members** | Adjust worker counts, review claims and open sessions across worktrees. Workers marked **Stopped** show a reason and next step. Retired workers and other off-board subagents appear separately. |
 | **Graph** | Trace the hierarchy, directed message counts and arrowless co-participation edges in a stable React Native layout. Focus a member to inspect connections or filter the Board. |
 
-Three controlled user RPCs back these views. `team.swarm_pool_mutate` handles task and pool changes, `team.swarm_pool_decide` handles proposal and authorization decisions, and `team.swarm_pool_detail` reads participant and submission history. The server checks caller identity and the selected host, workspace and Root. Writes also check the requested run and versions.
+If a worker needs approval, open **Members** to see whether settings changed or Swarm could not verify permissions. Review the current settings and select **Allow** to check again. Swarm uses the current preset and model, then continues automatically if the check passes. If the role was removed, select **Deny**.
+
+Three RPCs support the dashboard. `team.swarm_pool_mutate` handles task and pool changes, `team.swarm_pool_decide` handles proposal and authorization decisions, and `team.swarm_pool_detail` reads participant and submission history. The server checks caller identity and the selected host, workspace and Root. Writes also check the requested run and versions.
 
 Other active subagents (`otherAgents`) share the Root's [capacity pool](#capacity-and-provider-scope) and contribute to occupancy when running, initializing or awaiting wake-up. Only tasks on the board contribute to progress. Even before the first run, a verified Root with Swarm active can see these sessions and the authoritative pool totals update live.
 
@@ -655,7 +685,7 @@ Ask a Commander to change a member's model by saying “Switch backend to `codex
 
 Starting in v0.3.1, editing a role's model configuration or restoring its defaults in Settings supersedes a session override saved against a different configuration. Overrides from v0.3.0 stay active until reset or rewritten. On the next task, an existing Commander reads the latest roster before dispatching. When a Commander opens or resumes, its instructions also include any detected sync plans for its existing subagents. Paseo 0.17.1's reload API can interrupt a turn, so active sessions get freshness through the live roster.
 
-The Commander checks the live roster before assigning work. An existing session is compared with its exact model in the pool. If that model is unavailable and its provider has another candidate, the Commander waits for the session to become idle before using native `update_agent` to sync it. Both team tools report drift for busy instances as deferred and omit executable sync parameters. When a different provider is needed, the Commander creates replacements only for actual tasks, hands off a context summary, and archives the previous session once its replacement takes over.
+The Commander checks the live roster before assigning work. A session using a recognized alias matches the same pool entry as one using the current model ID. If that model is unavailable and its provider has another candidate, the Commander waits for the session to become idle before using native `update_agent` to sync it. Both team tools report drift for busy instances as deferred and omit executable sync parameters. When a different provider is needed, the Commander creates replacements only for actual tasks, hands off a context summary, and archives the previous session once its replacement takes over.
 
 Model updates preserve existing session permission modes. A new agent can inherit an explicitly configured mode from the exact provider/model slot, including a candidate slot. Automatic matching, fallback and sync plans leave permission mode selection to Paseo or the user. When a controlled feature is cleared, an in-place sync restores its catalog default if the current value differs and the target model's catalog describes that control.
 
@@ -727,15 +757,20 @@ paseo plugin install /absolute/path/to/paseo-team-manager
 
 ## Development
 
-From the repository root, install development dependencies and run the checks:
+From the repository root, install the locked dependencies and run the checks.
 
 ```bash
-npm install
+npm ci
 npm run typecheck
 npm test
+npm run version:check
 ```
 
-The plugin uses Paseo-provided runtime libraries and does not require a build command or runtime dependency installation beyond the development dependencies used for typechecking and tests.
+The plugin uses runtime libraries supplied by Paseo. You can load it directly from the source tree.
+
+- `npm run version:set -- <version>` updates the release number in the package manifest, lockfile, plugin manifest and documentation. Supply a semantic version without the leading `v`. Run `npm run version:check` to verify that all release numbers match.
+- `npm run test:scale` uses a simulated host to check that 128 resident workers each claim and finish a separate task. It also checks host calls, storage writes, snapshot size and board response sizes.
+- GitHub Actions runs `npm ci`, type checking, the full test suite and the version check on Ubuntu and macOS for pull requests and pushes to `main`. Pushes to `main` also run the scale test on Ubuntu.
 
 ## License
 
