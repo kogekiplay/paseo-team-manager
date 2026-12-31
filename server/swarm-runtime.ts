@@ -46,6 +46,7 @@ import {
 } from "../shared/swarm-plan.ts";
 import {
   buildSwarmRootTree, parseSwarmAgentMarkers, parseSwarmWorkerMarkers, SWARM_WORKER_LABEL_KEYS, resolveSwarmCapabilities, SWARM_LABEL_KEYS, SWARM_METADATA_KEYS,
+  type SwarmWorkerMarkers,
   type SwarmScopeAgentRecord, type SwarmRunMember, type SwarmManualBindingRecord,
 } from "../shared/swarm-scope.ts";
 import { evaluateSwarmWatchdog, type SwarmWatchdogAgent } from "../shared/swarm-watchdog.ts";
@@ -103,7 +104,7 @@ import {
   isActiveSwarmWorkspace, substituteRebootDevice, verifyExistingSwarmWorkspace, verifySwarmCheckoutIdentity,
   type SwarmWorkspaceResult,
 } from "./swarm-workspace.ts";
-import { pendingParentAlert, retireSwarmTaskWakes, stageSwarmParentAlert, SwarmDoorbell, swarmMemberDeliveryKey,
+import { isSwarmAgentBusy, pendingParentAlert, retireSwarmTaskWakes, stageSwarmParentAlert, SwarmDoorbell, swarmMemberDeliveryKey,
   type SwarmDoorbellAgentState } from "./swarm-doorbell.ts";
 import { captureSwarmTurnOrigin, inspectSwarmTurnOutput, type SwarmTurnErrorCode } from "./swarm-turn-error.ts";
 import {
@@ -162,6 +163,9 @@ const launchRejectionMessages = {
   TICKET_ALREADY_USED: "工单已使用，无法重复创建智能体。",
   TICKET_NOT_FOUND: "当前运行中未找到此工单。",
   TARGET_MISMATCH: "创建请求的 provider 或 workspace 与工单不一致。",
+  WORKER_VERIFICATION_UNAVAILABLE: "暂时无法核实当前工人的运行和会话信息，请稍后重发消息。",
+  WORKER_MODEL_CHANGED: "工人的模型或提供方已变更，请恢复派发时的模型和提供方后重发消息。",
+  WORKER_TOOLS_CHANGED: "工人的工具权限已变更，请恢复派发时的工具权限后重发消息。",
 } as const;
 export type SwarmLaunchRejectReason = keyof typeof launchRejectionMessages;
 
@@ -234,6 +238,7 @@ export interface SwarmRuntimeServiceOptions extends SwarmStoreOptions {
   getDesktopProtectedAgentIds?: () => ReadonlySet<string>;
   getPendingWakeupAgentIds?: (serverId: string, rootCommanderId: string) => ReadonlySet<string>;
   getOpenSeq?: (agentId: string) => number | undefined;
+  needsWorkerBoard?: (agentId: string) => boolean;
   getAgentCapabilities?: (agentId: string) => SessionCapabilitiesSummary | undefined;
   renameWorkerTitle?: (
     paseo: HostPaseoApi, serverId: string, agentId: string, title: string, previousTitle?: string | null,
@@ -304,7 +309,7 @@ interface SwarmOpenContext {
 }
 
 type SwarmOpenAuthorization =
-  | { authorized: false; rejectReason?: SwarmLaunchRejectReason }
+  | { authorized: false; rejectReason?: SwarmLaunchRejectReason; ordinaryMember?: boolean }
   | { authorized: true; recordTools?: () => Promise<boolean>; binding:
       NonNullable<ReturnType<typeof resolveSwarmBinding>> | {
         roleKind: "worker" | "helper"; depth: 1 | 2; workerId: string; workerEpoch: number;
@@ -1778,6 +1783,15 @@ function visibleTask(actor: SwarmActor, taskId: string | null, task: SwarmTask) 
     (!!actor.leadTaskId && task.parentTaskId === actor.leadTaskId);
 }
 
+function workerRunEnded(state: SwarmRootRuntimeState | null, agentId: string, markers: SwarmWorkerMarkers) {
+  if (!state) return true;
+  if (state.corrupted) return false;
+  if (state.board.status === "completed" || state.board.runId !== markers.runId ||
+      state.board.generation !== markers.generation) return true;
+  const worker = state.workerPool?.workers.find(row => row.workerId === markers.workerId && row.agentId === agentId);
+  return !worker || worker.state === "retired" || worker.state === "retiring";
+}
+
 // Keep closed sessions out of the caller directory. Only a verified resident
 // can receive a message through Paseo's resume-on-send path.
 function sleepingWorker(context: LiveSwarmContext, state: SwarmRootRuntimeState, id: string,
@@ -3228,7 +3242,8 @@ export class SwarmRuntimeService {
         },
         swarmActive: this.isReady() && settings.enabled && swarm.active && checkSwarmBriefPlan(state.board.brief, state.board).ok,
         peerWakeEnabled: swarm.peerWakeEnabled,
-        canWakeAgent: (agentId: string) => !this.options.getDesktopProtectedAgentIds?.().has(agentId),
+        canWakeAgent: (agentId: string) => !this.options.getDesktopProtectedAgentIds?.().has(agentId) &&
+          !this.options.needsWorkerBoard?.(agentId),
         canAdmitWake: (agentId: string) => capacityReason(agentId) === undefined,
       };
     };
@@ -3236,6 +3251,14 @@ export class SwarmRuntimeService {
       now: this.now,
       withRootLock: (id, fn) => this.store.withRootLock(serverId, id, fn),
       readRootState, currentRootState: readRootState,
+      restoreWorkerBoard: async (rootId, id) => {
+        if (!this.options.needsWorkerBoard?.(id)) return;
+        const view = this.views.get(rootKey(serverId, rootId));
+        const state = this.store.getState(serverId, rootId);
+        if (!view || !state?.workerPool || !state.reconciled || state.board.status !== "active" || !this.enabled()) return;
+        const expected = { board: state.board, workerPool: state.workerPool, authorizationVersion: this.authorizationVersion(state) };
+        await queueCommanderWrite(id, hold => this.reloadWorker(paseo, view.context, expected, id, hold));
+      },
       refreshCapacity: async id => {
         const key = rootKey(serverId, id);
         const view = this.views.get(key);
@@ -4221,18 +4244,30 @@ export class SwarmRuntimeService {
       const serverId = swarmServerId(paseo, root.id);
       if (!serverId || swarmServerId(paseo, agentId) !== serverId ||
           swarmServerId(paseo, parent.id) !== serverId || !consistentSwarmMarkers(request)) return denied;
-      const loaded = await this.store.ensureLoaded(serverId, root.id, { readOnly: !this.enabled() });
-      if (!loaded || loaded.corrupted) return digest && !loaded ? reject("TICKET_NOT_FOUND") : denied;
       const resident = parseSwarmWorkerMarkers(request.labels, request.metadata);
+      const reopening = resident?.rootCommanderId === root.id && (request.reason === "resume" || request.reason === "refresh");
+      const ordinary = { ...denied, ordinaryMember: true };
+      const teamEnabled = () => resolveEffectiveTeamConfig({
+        ...root, settings: this.options.getSettings(), homeDir: this.options.homeDir,
+      }).enabled;
+      const ordinaryOnReopen = (state: SwarmRootRuntimeState | null) => reopening && !state?.corrupted &&
+        (workerRunEnded(state, agentId, resident) || (state?.board.status === "active" && !this.enabled()));
+      if (reopening && (root.archivedAt || root.archived || root.status === "archived" || !teamEnabled())) return ordinary;
+      const loaded = await this.store.ensureLoaded(serverId, root.id, { readOnly: reopening || !this.enabled() });
+      if (ordinaryOnReopen(loaded) && current()) return ordinary;
+      if (!loaded || loaded.corrupted) return digest && !loaded ? reject("TICKET_NOT_FOUND") : denied;
       if (resident) {
         const job = loaded.workerDispatchJobs?.find(row => row.workerId === resident.workerId);
         if (!resident.createNonce || !job || digest !== undefined || !loaded.board.poolProtocol ||
             resident.rootCommanderId !== root.id || job.parentAgentId !== parent.id || resident.depth > maxDepth ||
             job.preallocatedAgentId !== agentId || job.createNonce !== resident.createNonce ||
-            job.targetWorkspaceId !== workspaceId || job.provider !== request.provider ||
+            job.targetWorkspaceId !== workspaceId ||
             job.configDigest !== request.metadata?.[SWARM_LAUNCH_DIGEST_KEY] ||
-            !request.cwd || !request.capabilities?.tools || request.capabilities.disabledTools.length ||
-            !checkSwarmBriefPlan(loaded.board.brief, loaded.board).ok || !current()) return denied;
+            !request.cwd || !checkSwarmBriefPlan(loaded.board.brief, loaded.board).ok || !current()) return denied;
+        if (job.provider !== request.provider) return reopening ? reject("WORKER_MODEL_CHANGED") : denied;
+        if (!request.capabilities?.tools || request.capabilities.disabledTools.length) {
+          return reopening ? reject("WORKER_TOOLS_CHANGED") : denied;
+        }
         const binding = {
           workerId: resident.workerId, workerEpoch: job.workerEpoch, depth: resident.depth,
           roleKind: resident.depth === 2 ? "helper" as const : "worker" as const,
@@ -4251,8 +4286,10 @@ export class SwarmRuntimeService {
         const actual = await readAgentBounded(paseo, agentId, signal);
         if (!actual || actual.id !== agentId || actual.archivedAt || ("archived" in actual && actual.archived) ||
             String(actual.status) === "archived" || actual.background || actual.cwd !== request.cwd ||
-            actual.workspaceId !== workspaceId || actual.provider !== request.provider ||
-            (actual.model != null && actual.model !== job.model) || swarmServerId(paseo, agentId) !== serverId) return denied;
+            actual.workspaceId !== workspaceId || swarmServerId(paseo, agentId) !== serverId) return denied;
+        if (actual.provider !== request.provider || (actual.model != null && actual.model !== job.model)) {
+          return reopening ? reject("WORKER_MODEL_CHANGED") : denied;
+        }
         const identity = resolveSessionIdentity(actual);
         if (identity.kind === "conflict" || (identity.parentAgentId && identity.parentAgentId !== parent.id) ||
             (identity.parentServerId && identity.parentServerId !== serverId) ||
@@ -4265,9 +4302,9 @@ export class SwarmRuntimeService {
         const chain = new Map<string, SwarmScopeAgentRecord>([[root.id, root], [parent.id, parent], [agentId, member]]);
         if (!await verifySwarmRootAncestors(paseo, root, chain, serverId, signal, [parent.id, agentId])) return denied;
         const latest = this.store.getState(serverId, root.id) ?? loaded;
+        if (current() && (ordinaryOnReopen(latest) || (reopening && !teamEnabled()))) return ordinary;
         if (!current() || latest.corrupted || latest.board.runId !== loaded.board.runId || latest.board.status === "completed" ||
-            !checkSwarmBriefPlan(latest.board.brief, latest.board).ok ||
-            !resolveEffectiveTeamConfig({ ...root, settings: this.options.getSettings(), homeDir: this.options.homeDir }).enabled) return denied;
+            !checkSwarmBriefPlan(latest.board.brief, latest.board).ok || !teamEnabled()) return denied;
         const live = resolveSwarmWorkerBinding(latest, agentId, chain, maxDepth);
         if (!live) return denied;
         return { authorized: true, binding: { ...binding, task: { roleId: live.worker.roleId, taskId: live.claim?.taskId } },
@@ -5355,7 +5392,8 @@ export class SwarmRuntimeService {
   }
 
   private async reloadWorker(
-    paseo: HostPaseoApi, context: LiveSwarmContext, expected: SwarmSchedulerRoot, id: string,
+    paseo: HostPaseoApi, context: LiveSwarmContext,
+    expected: Pick<SwarmSchedulerRoot, "board" | "workerPool" | "authorizationVersion">, id: string,
     hold: (mutation: Promise<unknown>) => void,
   ): Promise<"rescan" | "failed" | "stale"> {
     const { localServerId: serverId, rootCommanderId } = context;
@@ -5363,7 +5401,13 @@ export class SwarmRuntimeService {
     if (ref.address.serverId !== serverId) return "stale";
     // Reload can interrupt a running turn. Check the host immediately before
     // invoking it, then recheck the same pool snapshot without another await.
-    const agent = (await boundedRead(() => ref.refresh(), this.signal, 2_000))?.agent;
+    const restoring = context.agentsById.has(id);
+    if (restoring && !this.options.needsWorkerBoard?.(id)) return "stale";
+    const queue = restoring ? await boundedRead(() => ref.queue.list({ timeout: 2_000 }), this.signal, 2_000)
+      .catch(() => null) : null;
+    const snapshot = await boundedRead(() => ref.refresh(), this.signal, 2_000).catch(() => undefined);
+    if (snapshot === undefined) return "stale";
+    const agent = snapshot?.agent;
     const state = this.store.getState(serverId, rootCommanderId);
     if (this.disposed || this.closedSince(context) || this.hasCloseAfter(serverId, [id], context.scanSeq) ||
         this.options.getOpenSeq?.(id) !== context.agentOpenSeqs?.get(id) || ref.address.serverId !== serverId ||
@@ -5371,9 +5415,17 @@ export class SwarmRuntimeService {
         state.workerPool.poolVersion !== expected.workerPool.poolVersion ||
         this.authorizationVersion(state) !== expected.authorizationVersion ||
         this.options.getDesktopProtectedAgentIds?.().has(id) || this.turns.has(id)) return "stale";
-    if (!agent || agent.archivedAt) return "failed";
-    if (agent.id !== id || agent.status !== "closed" ||
-        !sleepingWorker(context, state, id, normalizeAgent(agent))) return "stale";
+    if (restoring) {
+      if (!agent || agent.id !== id || !queue || isSwarmAgentBusy({ ...agent, queue }) ||
+          !this.options.needsWorkerBoard?.(id) || !this.enabled()) return "stale";
+      const agents = new Map(context.agentsById);
+      agents.set(id, normalizeAgent(agent));
+      if (!resolveSwarmWorkerBinding(state, id, agents, context.swarm.maxDepth)) return "stale";
+    } else {
+      if (!agent || agent.archivedAt) return "failed";
+      if (agent.id !== id || agent.status !== "closed" ||
+          !sleepingWorker(context, state, id, normalizeAgent(agent))) return "stale";
+    }
     try {
       await boundedRead(() => {
         const pending = ref.reload();
@@ -5381,6 +5433,7 @@ export class SwarmRuntimeService {
         return pending;
       }, this.signal, 30_000);
     } catch {
+      if (restoring) return "stale";
       if (this.disposed || ref.address.serverId !== serverId) return "stale";
       // A lost reply can hide a successful open. Only a positive observation
       // of closure can retire the worker before the next directory scan.
@@ -5390,7 +5443,7 @@ export class SwarmRuntimeService {
       if (current?.id === id && (current.archivedAt || current.status === "closed" ||
           String(current.status) === "archived")) return "failed";
     }
-    return "rescan";
+    return this.options.needsWorkerBoard?.(id) ? "stale" : "rescan";
   }
 
   private async schedulerHost(paseo: HostPaseoApi, key: string): Promise<SwarmSchedulerHost | null> {
@@ -5464,12 +5517,13 @@ export class SwarmRuntimeService {
         !this.options.getDesktopProtectedAgentIds?.().has(agentId) && !this.bells.get(serverId)?.isStopped(agentId) &&
         !state.deliveryState?.[swarmMemberDeliveryKey(member)]?.pausedReason;
       const desired = workerPool.desiredByRole[roleId] ?? 0;
+      const needsBoard = this.options.needsWorkerBoard?.(agentId);
+      const idle = live.status === "idle" && !live.nextTurnPending && !live.pendingPermissionsCount && !!desired;
       const actor = { serverId, rootCommanderId: rootId, runId: board.runId, generation: board.generation,
         agentId, roleId, bound: true };
       evidence.set(workerId, {
-        actor, idle: worker.state === "idle" && (pull?.workerId === workerId ||
-          live.status === "idle" && !live.nextTurnPending && !live.pendingPermissionsCount && !!desired),
-        ...(sleeping && allowed && desired && !pull && {
+        actor, idle: worker.state === "idle" && (pull?.workerId === workerId || idle),
+        ...((sleeping || (needsBoard && idle)) && allowed && desired && !pull && {
           reload: expected => queueCommanderWrite(agentId, hold => this.reloadWorker(paseo, context, expected, agentId, hold)),
         }),
         verifiedWorktree: worktrees.has(workspaceId),
@@ -5594,6 +5648,9 @@ export class SwarmRuntimeService {
             const worker = state.workerPool!.workers.find(row => row.agentId === actorAgentId);
             const retiringSleeper = actorAgentId && patch.context.action === "retire_worker" &&
               sleepingWorker(view.context, state, actorAgentId)?.worker === worker;
+            if (actorAgentId && patch.context.action !== "retire_worker" && this.options.needsWorkerBoard?.(actorAgentId)) {
+              return fail("VERSION_CONFLICT");
+            }
             if (!worker || !actorAgentId || (!retiringSleeper && (this.isClosed(serverId, actorAgentId) ||
                 !resolveSwarmWorkerBinding(state, actorAgentId, view.context.agentsById, view.context.swarm.maxDepth)))) {
               return fail("UNAUTHORIZED");
@@ -5618,6 +5675,7 @@ export class SwarmRuntimeService {
               ...patch, ...notification,
               shouldCommit: () => !this.disposed && !pull?.signal?.aborted &&
                 (retiringSleeper || !this.isClosed(serverId, actorAgentId)) &&
+                (patch.context.action === "retire_worker" || !this.options.needsWorkerBoard?.(actorAgentId)) &&
                 root.authorizationVersion === this.schedulerRoot(state, view).authorizationVersion,
             });
             return saved.ok ? { ok: true } : saved;
@@ -6377,7 +6435,16 @@ export class SwarmRuntimeService {
     return committed.ok ? boardResult(committed.state.board, !!prior) : committed;
   }
 
+  async isFormerWorker(paseo: HostPaseoApi, agentId: string, markers: SwarmWorkerMarkers) {
+    const serverId = swarmServerId(paseo, agentId);
+    if (!serverId || serverId !== swarmServerId(paseo, markers.rootCommanderId)) return false;
+    const state = this.store.getState(serverId, markers.rootCommanderId) ??
+      await this.store.ensureLoaded(serverId, markers.rootCommanderId, { readOnly: true });
+    return workerRunEnded(state, agentId, markers);
+  }
+
   async executeBoardAction(paseo: HostPaseoApi, caller: SwarmCaller, rawInput: unknown, signal?: AbortSignal) {
+    if (this.options.needsWorkerBoard?.(caller.id)) return fail("FORBIDDEN_ROLE");
     const parsed = swarmBoardInputSchema.safeParse(rawInput, { reportInput: true });
     if (!parsed.success) return inputFailure(parsed.error.issues);
     return this.trackScan(swarmServerId(paseo, caller.id), caller.id, tracking =>

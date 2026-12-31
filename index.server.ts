@@ -43,6 +43,7 @@ const IDENTITY_LABEL_KEYS = [PARENT_AGENT_ID_LABEL, PARENT_SERVER_ID_LABEL, LABE
 type OpenedSession = NonNullable<ReturnType<SessionRuntime["opened"]["get"]>> & {
   openLabels: Record<string, string>;
   workspaceManage: boolean;
+  resident: boolean;
 };
 type PendingEndLookup = { labels?: Readonly<Record<string, string>> };
 
@@ -101,6 +102,10 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
   const swarmRuntime = new SwarmRuntimeService({
     homeDir, getSettings: effectiveSettings, isReady, catalogCache, store: swarmStore,
     getOpenSeq: id => runtime.opened.get(id)?.openSeq,
+    needsWorkerBoard(id) {
+      const opened = runtime.opened.get(id);
+      return !!opened?.resident && !opened.swarmRootCommanderId;
+    },
     getDesktopProtectedAgentIds,
     async renameWorkerTitle(paseo, serverId, agentId, title, previousTitle) {
       const result = await sessionTitleWriter.rename({ agentId, title, expectedServerId: serverId, signal: swarmRuntime.signal });
@@ -248,11 +253,13 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
     }
   });
   const removeOpenHook = server.addHook("agent.open.before", async ({ request }, context) => {
-    if (!disposed && request.purpose !== "history" && !request.background) {
+    if (request.purpose === "history") return;
+    if (!disposed && !request.background) {
       swarmRuntime.onAgentLifecycleOpened(context.paseo, request.agentId, request.labels, request.metadata);
     }
     observePaseo(context.paseo);
     const workerMarkers = parseSwarmWorkerMarkers(request.labels, request.metadata);
+    const reopeningWorker = !!workerMarkers && (request.reason === "resume" || request.reason === "refresh");
     const needsReceipt = request.reason === "create" && (request.metadata?.[SWARM_LAUNCH_DIGEST_KEY] !== undefined ||
       request.metadata?.[SWARM_METADATA_KEYS.createNonce] !== undefined);
     let guarded = needsReceipt || !!workerMarkers || request.labels?.[SWARM_WORKER_LABEL_KEYS.workerId] !== undefined ||
@@ -272,9 +279,9 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
       if (!guarded) return undefined;
       rollbackOpen();
       if (detachedMember) throw new SwarmPlanRequiredError();
-      throw new SwarmLaunchRejected(reason);
+      throw new SwarmLaunchRejected(reason ?? (reopeningWorker ? "WORKER_VERIFICATION_UNAVAILABLE" : undefined));
     };
-    if (request.purpose === "history" || disposed) return skip();
+    if (disposed) return skip();
     const markers = parseSwarmAgentMarkers(request.labels, request.metadata);
     const ticket = readSwarmTicket(request);
     // The gate checks swarmUnverified. Only a ticket or binding fields can
@@ -334,6 +341,8 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
     if (config && !config.reloading) config.openedGeneration = config.generation;
     const notifyOpen = () => rpcServices.invalidate("directory",
       { id: request.agentId, parentAgentId: identity.parentAgentId }, context.paseo);
+    const workerTeamDisabled = () => reopeningWorker && isReady() &&
+      (!cache.getSettings().enabled || readTeamEnabled(request.metadata) === false);
     if (!guarded) notifyOpen();
     const capabilities = summarizeCapabilities(request.capabilities);
     // Keep the Swarm permission on the same open snapshot as the public session summary.
@@ -342,7 +351,7 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
       : capabilities.tools === true && !capabilities.disabledTools.includes("create_workspace");
     const opened = {
       identity, openLabels: extractIdentityLabels(request.labels),
-      capabilities, workspaceManage, swarmMarked: marked,
+      capabilities, workspaceManage, swarmMarked: marked, resident: !!workerMarkers,
       openSeq: ++openSeq, swarmNonce: markers.createNonce,
     };
     previous = runtime.opened.get(request.agentId);
@@ -359,6 +368,7 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
     while (needsCheck()) await checkDispatch();
     if (!cache.isReady() || runtime.opened.get(request.agentId) !== opened) return skip();
     const settings = injectionSettings();
+    if (workerTeamDisabled()) return notifyOpen();
     if (!settings?.enabled) return skip();
     // The open request has no parentAgentId. If the host also omitted its
     // parent label, a dispatch must not inherit top-level Commander rights.
@@ -384,7 +394,7 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
       const { paseo } = context;
       const parent = needParent && identity.parentAgentId && hasLocalParent(paseo, identity, identity.parentAgentId)
         ? await readAgentBounded(paseo, identity.parentAgentId, swarmRuntime.signal) : null;
-      const parentIdentity = parent && !parent.archivedAt ? resolveSessionIdentity(parent) : null;
+      const parentIdentity = parent && (!parent.archivedAt || reopeningWorker) ? resolveSessionIdentity(parent) : null;
       let root = parentIdentity?.isCommander ? parent : null;
       const serverId = marked && swarmServerId(paseo, request.agentId);
       if (serverId && request.workspaceId && parent && parentIdentity?.parentAgentId &&
@@ -392,7 +402,7 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
           swarmServerId(paseo, parent.id) === serverId &&
           hasLocalParent(paseo, parentIdentity, parentIdentity.parentAgentId)) {
         const grandparent = await readAgentBounded(paseo, parentIdentity.parentAgentId, swarmRuntime.signal);
-        if (grandparent && !grandparent.archivedAt &&
+        if (grandparent && (!grandparent.archivedAt || reopeningWorker) &&
             swarmServerId(paseo, grandparent.id) === serverId && resolveSessionIdentity(grandparent).isCommander) {
           root = grandparent;
         }
@@ -405,9 +415,15 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
           if (!guarded) throw error;
           return null;
         }) : null;
+      // An archived commander may have disappeared from the host directory.
+      // Only a conclusive snapshot lookup can release its former worker.
+      const formerWorker = !root && reopeningWorker && isReady() &&
+        await swarmRuntime.isFormerWorker(paseo, request.agentId, workerMarkers).catch(() => false);
       while (needsCheck()) await checkDispatch();
       if (disposed || context.signal?.aborted || runtime.opened.get(request.agentId) !== opened) return skip();
-      if (guarded && (!authorization?.authorized || (needsReceipt && !authorization.recordTools) ||
+      if (workerTeamDisabled()) return notifyOpen();
+      const ordinaryMember = formerWorker || (reopeningWorker && authorization?.authorized === false && authorization.ordinaryMember);
+      if (guarded && !ordinaryMember && (!authorization?.authorized || (needsReceipt && !authorization.recordTools) ||
           (request.metadata?.[SWARM_LAUNCH_DIGEST_KEY] !== undefined && request.capabilities.disabledTools.length))) {
         return skip(authorization?.authorized === false ? authorization.rejectReason : undefined);
       }
@@ -433,11 +449,12 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
         };
       }
       // A ticket-only child has no independent role or Commander authority.
-      if (identity.kind !== "team-member" || (guarded && !swarmContext)) return skip();
+      if (identity.kind !== "team-member" || (guarded && !ordinaryMember && !swarmContext)) return skip();
       if (!swarmContext && !parentIdentity?.isCommander) parentEffective = null;
       const memberTools = swarmContext?.allowLeadSpawn ? swarmTools : swarmContext ? [boardTool] : [];
       const result = applyAgentOpenBefore(request, currentSettings, commanderTools, homeDir, [], [], parentEffective,
-        desktopTool, undefined, memberTools, swarmContext, identity);
+        ordinaryMember ? undefined : desktopTool, undefined, memberTools, swarmContext, identity);
+      if (reopeningWorker && swarmContext && !result?.tools.includes(boardTool)) return skip("WORKER_TOOLS_CHANGED");
       if (authorization?.authorized && authorization.recordTools) {
         if (!swarmContext || !result?.tools.includes(boardTool) ||
             (result.appendSystemPrompt?.length ?? 0) <= (request.appendSystemPrompt?.length ?? 0) ||

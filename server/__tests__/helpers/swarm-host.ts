@@ -122,6 +122,13 @@ type HostConfig = {
 };
 
 function checkBoard({ board, workerPool }: SwarmPersistedRootState, versions: Map<string, number>) {
+  // Board, pool and claim counters start over on a new run.
+  const generation = versions.get("generation") ?? 0;
+  assert.ok(board.generation >= generation);
+  if (board.generation > generation) {
+    versions.clear();
+    versions.set("generation", board.generation);
+  }
   function track(key: string, version: number) {
     const last = versions.get(key) ?? 0;
     assert.ok(version >= last, key + " regressed from " + last + " to " + version);

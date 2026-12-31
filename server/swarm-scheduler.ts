@@ -505,15 +505,19 @@ export class SwarmPoolScheduler {
         if (preview.ok && proof.reload) {
           // Reload outside all locks. The serialized Root drain takes a fresh
           // directory and seat snapshot before any grant or further reload.
-          const attempt = root.reloadAttempts?.get(worker.workerId);
+          // Only sleeping workers consume the one-shot wake attempt. An
+          // already live session may need new tools after each team toggle.
+          const attempt = proof.idle ? undefined : root.reloadAttempts?.get(worker.workerId);
           const outcome = attempt?.epoch === workerEpoch && attempt.idleSinceMs === worker.idleSinceMs
             ? "failed" : await proof.reload(snapshot);
           if (this.disposed) return Infinity;
           if (outcome === "stale") return this.now() + 2_000;
           // Even a successful reload can close again before the scan. Only
           // another assignment (or a new worker epoch) starts a fresh wait.
-          root.reloadAttempts ??= new Map();
-          root.reloadAttempts.set(worker.workerId, { epoch: workerEpoch, idleSinceMs: worker.idleSinceMs });
+          if (!proof.idle) {
+            root.reloadAttempts ??= new Map();
+            root.reloadAttempts.set(worker.workerId, { epoch: workerEpoch, idleSinceMs: worker.idleSinceMs });
+          }
           if (outcome === "failed") await this.rotateIdle(rootKey, snapshot, worker, target);
           else this.markDirty(rootKey);
           return this.now() + (this.options.debounceMs ?? 10);
