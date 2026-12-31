@@ -1,11 +1,11 @@
 # Paseo Team Manager
 
-Paseo Team Manager v0.22.7 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The plugin pins the development SDK to `0.22.3` and declares zero third-party runtime dependencies. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
+Paseo Team Manager v0.23.0 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The plugin pins the development SDK to `0.22.3` and declares zero third-party runtime dependencies. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
 
 Starting in v0.22.1, collaboration text on the same Paseo host's Swarm board preserves web and API routes and local file paths. Swarm still redacts secrets such as keys, passwords, URLs with embedded credentials and internal tickets. Private fields remain outside shared projections, and board visibility still enforces strict isolation between Roots on the same host.
 
 Doorbell suppresses stale `TASK_BLOCKED` alerts after a blocker is resolved. Reading `events` without a kind filter advances the read cursor over the contiguous visible events actually returned.
-When Doorbell handles completion, finishing the last active sibling task in the resident worker pool immediately schedules a `completion` wake for the parent, subject to the usual delivery checks.
+Doorbell groups independent task completions for the Commander and schedules an immediate update when all tasks finish. A Lead gets a summary when all its Helpers finish.
 
 During cold recovery, Swarm checks host records outside locks. It accepts only `null` or a not-found error identifying the exact resource type and ID as proof of absence. Before retiring claims, it verifies twice that the workspace is missing, the old Root is archived or missing, every associated member and ancestor Lead is archived, closed or missing, and there are no unexpired reservations or unsettled dispatches for that workspace. Swarm then retires the missing workspace’s claims in the old Root’s saved snapshot, preserves claims for other workspaces and rebuilds the index from disk. A missing target workspace, an inconclusive or failed host lookup, or a failed write returns `CLAIM_INDEX_UNAVAILABLE`.
 
@@ -495,7 +495,7 @@ For the v0.22 worker-pool path, include `pool: [{ roleId, count }]` to set resid
 
 Paseo runs workspace setup in the background. A verified workspace can accept a session while setup is running or even if a setup script failed. If setup is blocked because the source needs approval, approve it in Paseo before trying again. For `BASE_BRANCH_NOT_FOUND`, specify an existing `baseBranch` or omit it to use the default. For `UNKNOWN_BRANCH`, check both the requested branch and its base.
 
-Each task can carry up to 64 notes per field in `blueprintRefs`, `decisions`, `acceptance` and `forbidden`, with up to 1,500 characters per note. Private handoff notes accept absolute references and technical terms such as `nonce`. The planner trims each note and rejects blank entries, NUL, bidirectional text controls and credentials. Public summaries and events omit the notes, and MCP responses redact absolute paths.
+Each task can carry up to 64 notes per field in `blueprintRefs`, `decisions`, `acceptance` and `forbidden`, with up to 1,500 characters per note. Private handoff notes accept absolute references and technical terms such as `nonce`. The planner trims each note and rejects blank entries, NUL, bidirectional text controls and credentials. Public summaries and events omit the notes. Authorized workers can read the original paths in their handoffs.
 
 ```json
 {
@@ -636,7 +636,7 @@ The dashboard reconnects as needed when the app or browser returns to the foregr
 | Tab | What you can do |
 | --- | --- |
 | **Overview** | See ready and waiting tasks, progress, dependencies, blockers, contracts and recent activity. Use authorized quick actions for tasks and proposals, or confirm or cancel a pending Brief. |
-| **Board** | Read up to 50 recent message cards, search literal text or filter by kind, audience or participant, and follow `#N` references to messages and tasks. Inspect file occupancy by `claimId`. Private bodies stay hidden. |
+| **Board** | Read up to 50 recent message cards, expand long messages, search literal text or filter by kind, audience or participant, and follow `#N` references to messages and tasks. Inspect file occupancy by `claimId`. |
 | **Members** | Adjust worker counts, review claims and open sessions across worktrees. Workers marked **Stopped** show a reason and next step. Retired workers and other off-board subagents appear separately. |
 | **Graph** | Trace the hierarchy, directed message counts and arrowless co-participation edges in a stable React Native layout. Focus a member to inspect connections or filter the Board. |
 
@@ -660,7 +660,7 @@ When `team.workspace_state` advertises `dashboardVersion: 1`, the dashboard requ
 
 The v0.20.0 server supports v0.19.1 and v0.19.2 clients. Both `team.workspace_state` and `team.preview_prompt` keep the strict `swarmMode` format and return the configured dispatch preference in the optional top-level `swarmEnforceDispatch` field. When clients omit `dashboardVersion`, `team.swarm_board_detail` and `team.swarm_changes` keep the legacy responses for active runs, missing runs and runs draining after expiry. The v0.19.0 decoder predates `swarmMode.fixedExpiresAt` and the board fields `agentTitles`, `removedAgentTitleIds` and `agentTitlesAuthoritative` introduced in v0.19.1. It rejects responses containing those fields.
 
-The workspace summary, V1 detail and V1 changes all redact directed messages, contracts and messages without a separate public summary.
+The workspace summary, V1 detail and V1 changes include up to 1,500 characters of each message, including directed messages, contracts and messages without a separate summary. Swarm checks the entire body for secrets before applying the length limit and replaces a flagged body with `[REDACTED]`.
 
 The optional `dashboard.otherAgentsActiveCount` counts each verified off-board session once if its status is `running` or `initializing`, or if `pendingWakeup: true`. The server counts these sessions before applying display limits. The graph includes only edges between displayed members. Message routes retain historical recipients.
 
@@ -739,6 +739,19 @@ In v0.5.3, the shared roster card parser recognizes Lazy MCP `call_mcp_tool` wra
 The roster card can render embedded output from `team_get_roster`. Otherwise, the read-only `team.roster_call_detail` RPC looks up the snapshot by agent and timestamp. Each recorded snapshot can bind to one call ID and serve repeat views of that call. If there is no reliable match, including after a daemon restart, the RPC returns the current roster with a live fallback label. Call snapshots and bindings are kept in a bounded, in-memory cache. Timeline data stays at version 1. Older snapshots receive schema defaults for the new capacity and worktree fields.
 
 The Commander instructions now say to follow the host's MCP calling convention. For lazy-loaded tools, use `call_mcp_tool` with `ServerName="paseo"` and use the tool names the host exposes instead of guessing `mcp_paseo_*` names. If Better Paseo also handles the timeline, allow `team_get_roster` in its `passThroughTools` so Team Manager can render the roster card.
+
+## Swarm recovery and task handoffs in v0.23.0
+
+- **Resume a run.** If Swarm expires or you disable Swarm or the team, re-enable it within 30 minutes. Unfinished work resumes automatically with the same assignments.
+- **Adjust concurrency.** You can lower the limit below the number of resident workers. For example, with eight workers and a limit of three, an idle worker can take the next ready task when fewer than three members are busy.
+- **Keep working while teammates sleep.** Swarm wakes a sleeping resident worker when a matching task is ready. Members can deliver results while the top-level Commander or a Lead sleeps. Swarm wakes the supervisor to receive the update. You can still approve requests from the dashboard.
+- **Recover after a restart.** Paseo has five minutes to resume interrupted assignments. The Commander gets one exit alert for each that stays interrupted. Reopening the worker cancels any pending alert for that interruption.
+- **Follow progress.** Idle sessions receive alerts, mentions and the first message for a new assignment even while background commands run. Swarm groups completion notices for independent tasks assigned directly by the Commander into five-minute windows. When all tasks finish, the Commander gets an immediate update.
+- **Reopen a conversation.** After a plugin update or reload, you can open workers from finished runs as regular team members and send them messages.
+- **Read messages and handoffs.** The dashboard’s **Board** tab and the workspace overview show message text by default. Expand long messages on the Board to read them in full. Only suspected secrets trigger `[REDACTED]`. Authorized teammates can read task instructions, contracts and handoffs as written once they pass validation, including file paths, patches and error messages.
+- **Find the right worktree.** A new worktree takes its name from the first task its worker actually claims. The title follows later assignments unless you rename it yourself.
+- **Track dashboard changes.** The dashboard redraws only what changed to reduce lag and shows when you’re offline or reconnecting. It includes Chinese role names, wraps text on narrow screens and uses accent colors where they provide enough contrast.
+- **Review proposed changes.** The Commander checks the evidence independently and makes the final decision on blockers and rework. The default Reviewer and Advisor instructions distinguish reproducible blockers in normal use from hypothetical cases and optional safeguards. Settings upgrade to v10 automatically, updating the previous default prompts and preserving custom text.
 
 ## Installation
 
