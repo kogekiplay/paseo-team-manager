@@ -43,8 +43,12 @@ test("a worker reopened by the user delivers to a sleeping commander once and ta
   assert.partialDeepStrictEqual(await host.board(done, worker), { ok: true, replayed: true });
   await host.after(worker, "continue", "completed");
   await settle(host);
-  // Only the last active task notifies the commander, as it does while awake.
-  assert.deepEqual(host.sent, []);
+  // This independent result can wake the commander once, even after a replay.
+  assert.equal(host.sent.length, 1);
+  assert.match(host.sent[0], /job-0 已完成/);
+  await host.consumeWake();
+  await settle(host);
+  assert.equal(host.sent.length, 1);
 
   await host.close(host.root);
   await host.before(worker, "second");
@@ -53,11 +57,13 @@ test("a worker reopened by the user delivers to a sleeping commander once and ta
   await settle(host);
   const wakes = host.opens.filter(open => open.id === host.root.id);
   assert.deepEqual(wakes, Array(2).fill({ id: host.root.id, trigger: "reload" }));
-  assert.equal(host.sent.length, 1);
-  assert.match(host.sent[0], /job-1 已完成/);
+  // The final task bypasses the five-minute interval for intermediate results.
+  assert.equal(host.sent.length, 2);
+  assert.match(host.sent[1], /job-1 已完成/);
+  assert.doesNotMatch(host.sent[1], /job-0 已完成/);
   await host.consumeWake();
   await settle(host);
-  assert.equal(host.sent.length, 1);
+  assert.equal(host.sent.length, 2);
 });
 
 test("a sleeping commander changes no board action's result for its worker", async t => {
