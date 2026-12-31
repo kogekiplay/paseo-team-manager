@@ -690,7 +690,7 @@ test("team disable pauses standby and new approvals, then re-enabling resumes bo
   assert.deepEqual(f.state().permissionDeliveries, [standby]);
   assert.equal(f.sends.length, 2);
   await setTeamEnabled(f, true);
-  assert.equal(f.state().board.status, "draining");
+  assert.equal(f.state().board.status, "active");
   assert.deepEqual(f.state().permissionDeliveries?.map(item => item.status), ["settled", "settled"]);
   assert.deepEqual(f.sends.map(item => item.id), [child.id, f.root.id, f.root.id, f.root.id]);
   assert.equal(f.sends.filter(item => item.options.messageId === f.sends[1].options.messageId).length, 2);
@@ -2824,6 +2824,7 @@ for (const mode of ["confirmed", "unknown"] as const) {
     const job = f.state().dispatchJobs![0];
     assert.equal(job.errorCode, "PARENT_CLOSED");
     // Restart directly after the durable transition, before the settings hook can probe.
+    f.settings.swarmMode = buildSwarmModeTogglePatch(f.settings.swarmMode, false);
     success(await f.store.markDraining(serverId, f.root.id));
     const expectedVersion = f.state().board.revision;
     await f.restart();

@@ -547,7 +547,8 @@ function generation(
 // previous window no longer matches them, so every new worker would need another approval.
 function resumeRun(
   state: SwarmRootRuntimeState, settings: TeamSettingsValues, presetId: string, nowMs: number,
-): { ok: true; patch: SwarmRootPatch & { board: SwarmBoard } } | SwarmBoardError {
+): { ok: true; patch: Pick<SwarmRootPatch, "poolPolicyGeneration" | "stallState" | "context"> &
+  { board: SwarmBoard; configGeneration: string } } | SwarmBoardError {
   const { serverId, rootCommanderId, board } = state;
   const swarm = resolveSwarmModeState(settings.swarmMode, nowMs);
   const atMs = Math.max(nowMs, state.updatedAtMs);
@@ -6219,6 +6220,8 @@ export class SwarmRuntimeService {
         if (replayRunId) return fail("VERSION_CONFLICT");
       }
       if (!commander && start) return fail("FORBIDDEN_ROLE");
+      const resuming = !start && current?.board.status === "draining";
+      if (resuming && (!commander || source !== "swarm")) return fail("RUN_DRAINING");
       // A completed run can implicitly start another, but its approval belongs to that run only.
       const gate = checkSwarmBriefPlan(current?.board.brief, {
         newRun: start, briefMode: current?.board.briefMode, briefApproval: input.briefApproval,
@@ -6235,7 +6238,7 @@ export class SwarmRuntimeService {
       if (start && current?.board.returnedWorktrees?.length) {
         return fail("INVALID_TRANSITION", "请先用 resolve 的 settle_returned_worktree 结算退回的工作树，再开启新运行。");
       }
-      if (current && !current.corrupted) {
+      if (current && !current.corrupted && !resuming) {
         const loaded = await this.reconcileLocked(current, observed.view, signal);
         if (!loaded.ok) return loaded;
         const denied = this.validateRoot(root, signal, true);
@@ -6250,6 +6253,22 @@ export class SwarmRuntimeService {
       if (root.view.providerScopeLimited) return fail("PROVIDER_SCOPE");
       if (input.resetCorrupted && !current?.corrupted) return fail("INVALID_TRANSITION", "当前无需重置，请省略 resetCorrupted。");
       let state = current;
+      let resumePatch: SwarmRootPatch | undefined;
+      let canResume = () => true;
+      if (resuming && current) {
+        // Reconcile into the draft too. Even an expired ticket must not produce
+        // an intermediate write if the new plan fails validation or loses its CAS.
+        const original = current;
+        const nowMs = Math.max(this.now(), original.updatedAtMs);
+        const projected = projectReconciledState(original, observed.view, nowMs);
+        const resumed = resumeRun(projected, this.options.getSettings(), context.team.presetId, nowMs);
+        if (!resumed.ok) return resumed;
+        const deliveryState = recoveredWorkerCursors(observed.view.context, projected);
+        const alerts = this.expiryAlerts(original, observed.view, projected.reservations, nowMs);
+        resumePatch = { ...resumed.patch, ...alerts, ...(deliveryState && { deliveryState }), markReconciled: true };
+        state = { ...projected, ...resumed.patch, ...alerts, ...(deliveryState && { deliveryState }) };
+        canResume = () => exitsStillValid(original, observed.view, projected.reservations, nowMs);
+      }
       if (start) {
         // Stage the first dispatch and the lifecycle change as one durable snapshot.
         const runGeneration = await this.store.nextRunGeneration(localServerId, rootCommanderId, current);
@@ -6271,6 +6290,7 @@ export class SwarmRuntimeService {
         return fail("INVALID_TRANSITION", "旧版运行请省略 pool、expectedVersion、claimMode 和 priority。需要工人池时请先结束旧运行。");
       }
       const base = state;
+      const expected = current ?? base;
       if (context.scanSeq < this.evictedCloseSeq && !await this.verifyScanAgents(paseo, context, signal)) {
         return STALE_SCAN;
       }
@@ -6284,7 +6304,7 @@ export class SwarmRuntimeService {
       if (base.board.poolProtocol) {
         const staged = stagePoolPlan(observed, base, actor, input, Math.max(this.now(), base.updatedAtMs), launch.workspaces);
         if (!staged.ok) return staged;
-        const shouldCommit = () => currentRoot() &&
+        const shouldCommit = () => currentRoot() && canResume() &&
           computeSwarmPoolPolicyGeneration(this.options.getSettings().swarmMode) === staged.patch.poolPolicyGeneration;
         // Only a manager resize authorizes a new generation. Commit it with the resize receipt, before scaling.
         const refresh = source === "manager_scale" && commander && base.poolPolicyGeneration === staged.patch.poolPolicyGeneration;
@@ -6292,9 +6312,10 @@ export class SwarmRuntimeService {
           ? this.store.getOrCreateRun(localServerId, rootCommanderId, base.configGeneration, {
             newRun: input.newRun || input.resetCorrupted, initial: staged.patch, shouldCommit,
           })
-          : this.store.saveState(base, { ...staged.patch, shouldCommit,
+          : this.store.saveState(expected, { ...resumePatch, ...staged.patch, shouldCommit,
             ...(refresh && { configGeneration: runConfigGeneration(root, true) }),
-            context: { actorAgentId: actor.agentId, actorRoleId: actor.roleId, action: "enqueue", operationId: input.operationId } });
+            context: { actorAgentId: actor.agentId, actorRoleId: actor.roleId,
+              action: resuming ? "resume_run" : "enqueue", operationId: input.operationId } });
         const saved = lease ? await lease.commit(projectWorkspaceClaimRoot({ ...base, ...staged.patch }), save) : await save();
         return saved.ok ? poolReceipt(saved.state, observed.view, staged.receipt, false) : saved;
       }
@@ -6320,7 +6341,7 @@ export class SwarmRuntimeService {
         const ids = new Set([...staged.tickets.keys(), ...staged.result.dispatches.map(item => item.dispatchId)]);
         const issuing = staged.reservations.filter(ticket => ids.has(ticket.dispatchId));
         const outcome: TicketCommitOutcome = {};
-        const shouldCommit = this.ticketCommitGuard(root, launch, issuing, () => currentRoot(outcome), outcome, signal);
+        const shouldCommit = this.ticketCommitGuard(root, launch, issuing, () => currentRoot(outcome) && canResume(), outcome, signal);
         const patch = { ...staged.extensions, board: staged.board, reservations: staged.reservations };
         const save = async () => {
           if (observed !== root) this.pendingPlanViews.set(key, observed.view);
@@ -6329,8 +6350,9 @@ export class SwarmRuntimeService {
               newRun: input.newRun || input.resetCorrupted, shouldCommit, initial: patch,
             });
             this.planScans.set(key, context.scanSeq);
-            return await this.store.saveState(base, {
-              ...patch, shouldCommit, context: { actorAgentId: actor.agentId, actorRoleId: actor.roleId },
+            return await this.store.saveState(expected, {
+              ...resumePatch, ...patch, shouldCommit,
+              context: { ...resumePatch?.context, actorAgentId: actor.agentId, actorRoleId: actor.roleId },
             });
           } finally {
             this.pendingPlanViews.delete(key);

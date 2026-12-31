@@ -1686,7 +1686,8 @@ export class SwarmStore {
       const resumed = patch?.context?.action === "resume_run" && state.board.status === "draining" && board.status === "active";
       if (board.status !== state.board.status && !cancelledBrief && !resumed) return { ok: false, code: "INVALID_TRANSITION" };
       if (!cancelledBrief && board.status === "completed" && board !== state.board) return { ok: false, code: "RUN_DRAINING" };
-      if ((!state.reconciled || board.status !== "active") && !onlyReconciles(state.reservations, reservations, patch?.markReconciled)) {
+      const reconciledForPlan = state.reconciled || (resumed && patch?.markReconciled);
+      if ((!reconciledForPlan || board.status !== "active") && !onlyReconciles(state.reservations, reservations, patch?.markReconciled)) {
         return { ok: false, code: state.reconciled ? "RUN_DRAINING" : "NOT_RECONCILED" };
       }
       const { reconciled, corrupted, ...persisted } = state;

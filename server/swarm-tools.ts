@@ -88,7 +88,7 @@ const recovery: Record<string, Recovery> = {
   UNAUTHORIZED: ["no", "请核对当前会话绑定和操作权限，需要管理权限时联系指挥。"],
   FORBIDDEN_ROLE: ["no", "成员只能更新自己的任务。指挥请用 resolve（unblock_task、reassign_task、drop_task、set_integration_status）、send_back 或 complete_run。"],
   DEPTH_EXCEEDED: ["no", "已达派发深度上限，请交由上级指挥派发。"],
-  RUN_DRAINING: ["read", "请 read 确认运行状态。收尾时仅结清现有任务，追加工作请联系指挥。"],
+  RUN_DRAINING: ["read", "请 read 确认运行状态。收尾时可结清现有任务。启用 Swarm 后，指挥可调用 team_swarm_plan 提交任务或 pool，省略 newRun 即可恢复本轮。"],
   ROOT_NOT_FOUND: ["no", "请核对指挥会话，由指挥先提交计划或 set_brief 建立运行。"],
   SWARM_INACTIVE: ["no", "请先启用蜂群并等待服务就绪。"],
   TEAM_DISABLED: ["no", "请先启用当前会话的团队管理。"],

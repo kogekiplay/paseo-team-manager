@@ -3717,6 +3717,43 @@ for (const change of ["toggle", "expiry", "team", "directory"] as const) {
   });
 }
 
+for (const cold of [false, true]) {
+  test("a commander plan resumes a late drain with the new tasks in one commit, cold=" + cold, async t => {
+    const f = await fixture(t);
+    const { env, runtime, dispatch, state, paseo, options } = f;
+    const first = success(await dispatch(plan("first")));
+    await runtime.flush();
+    await applySettings(f, toggled(env, false));
+    denied(await runtime.planSwarm(paseo, root, plan("second")), "SWARM_INACTIVE");
+    env.now += HALF_HOUR_MS + 1;
+    await applySettings(f, toggled(env, true));
+    const drained = state();
+    assert.equal(drained.board.status, "draining");
+    if (cold) await runtime.dispose();
+    const service = cold ? new SwarmRuntimeService(options) : runtime;
+    if (cold) t.after(() => service.dispose());
+    const store = service["store"];
+    const commits: string[][] = [];
+    store.subscribe(event => {
+      if (event.reason !== "lifecycle" && event.reason !== "board") return;
+      const { board } = store.getState("local", root.id)!;
+      commits.push([board.status, ...board.tasks.map(task => task.taskId)]);
+    });
+    const submit = (input: unknown) => service.planSwarm(paseo, root, input);
+    const invalid = { ...plan("second"), tasks: [{ ...task, taskId: "second", dependsOn: ["missing"] }] };
+    assert.equal((await submit(invalid)).ok, false);
+    const unchanged = store.getState("local", root.id)!;
+    assert.deepEqual(unchanged.board, drained.board);
+    assert.deepEqual(unchanged.reservations, drained.reservations);
+    assert.deepEqual(commits, []);
+    const result = success(await submit(plan("second")));
+    assert.equal(result.runId, first.runId);
+    assert.equal(success(await submit(plan("second"))).replayed, true);
+    assert.deepEqual(commits, [["active", "first", "second"]]);
+    assert.deepEqual(statusChanges(store.getState("local", root.id)!), ["draining", "active"]);
+  });
+}
+
 test("only an unfinished run whose drain began at most 30 minutes ago resumes by itself", async t => {
   for (const reason of ["in time", "late", "finished", "completed", "archived"] as const) {
     const f = await fixture(t);

@@ -482,10 +482,11 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
       if (refreshed.fresh && postSwarm.active && postSwarm.providers.length > 0) catalog = refreshed;
     }
     const serverId = swarmServerId(context.paseo, request.agentId);
-    // Re-enabling Swarm does not reactivate a persisted draining run.
+    // A recent drain may resume when the commander opens after a settings change.
     const cached = serverId && resolveSwarmModeState(cache.getSettings().swarmMode).active
       ? swarmStore.getState(serverId, request.agentId) : null;
-    const run = cached ?? await loadRun(context.paseo, request.agentId).catch(() => null);
+    const run = cached && cached.board.status !== "draining" ? cached
+      : await loadRun(context.paseo, request.agentId).catch(() => cached);
     while (needsCheck()) await checkDispatch();
     if (guarded) return skip();
     const currentSettings = injectionSettings();
@@ -493,7 +494,7 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
     const tools = canRename && revision === syncRevision && titleSettingsStatus() === "ready" && !context.signal?.aborted
       ? [...commanderTools, renameTool] : commanderTools;
     if (disposed || runtime.configGeneration.get(request.agentId) !== config || runtime.opened.get(request.agentId) !== opened) return;
-    const active = resolveSwarmModeState(currentSettings.swarmMode).active && run?.board.status !== "draining";
+    const active = resolveSwarmModeState(currentSettings.swarmMode).active;
     const attachSwarm = isReady() && !context.signal?.aborted && (active || run?.board.status === "draining") &&
       resolveEffectiveTeamConfig({ ...request, settings: currentSettings, homeDir }).enabled;
     if (attachSwarm) {
@@ -508,7 +509,8 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
       swarmCapacityKnown: swarmCapacityKnown && !run?.corrupted,
     });
     if (run?.board.status === "draining" && result?.tools.includes(boardTool) && request.capabilities.appendSystemPrompt) {
-      const guidance = "### Swarm 排空中\n本轮只用 team_swarm_board 核对现有任务并收尾。待成员提交证据、所有任务结算后调用 complete_run。";
+      const guidance = "### Swarm 排空中\n用 team_swarm_board 核对现有任务，待成员提交证据、所有任务结算后调用 complete_run。" +
+        (active ? "如需继续本轮，调用 team_swarm_plan 提交任务或 pool，省略 newRun。" : "");
       return { ...result, appendSystemPrompt: [...(result.appendSystemPrompt ?? []), guidance] };
     }
     return result;

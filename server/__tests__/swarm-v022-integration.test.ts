@@ -1213,6 +1213,30 @@ async function toggleSwarm(f: Awaited<ReturnType<typeof fixture>>, enabled: bool
   await f.runtime.onSettingsChanged(f.settings, previous);
 }
 
+test("a pool-only commander plan resumes after the last submission and validates the pool version first", async t => {
+  const f = await fixture(t);
+  await f.plan({ operationId: "launch", pool: pool(1), tasks: [task("first")] });
+  const first = await f.pull();
+  await toggleSwarm(f, false);
+  await f.done(first);
+  await toggleSwarm(f, true);
+  const drained = f.state();
+  assert.equal(drained.board.status, "draining");
+  const expectedVersion = drained.workerPool!.poolVersion;
+  const submit = (version: number) => f.runtime.planSwarm(f.paseo, f.root, {
+    operationId: "resize", expectedVersion: version, pool: pool(2),
+  });
+  assert.partialDeepStrictEqual(await submit(expectedVersion + 1), { ok: false, code: "VERSION_CONFLICT" });
+  assert.deepEqual(f.state().board, drained.board);
+  assert.deepEqual(f.state().workerPool, drained.workerPool);
+  const result = success(await submit(expectedVersion));
+  assert.equal(result.runId, drained.board.runId);
+  assert.equal(f.state().board.status, "active");
+  assert.equal(success(await submit(expectedVersion)).replayed, true);
+  assert.equal(f.state().workerPool!.workers.length, 2);
+  assert.equal(f.afterCreate.mock.callCount(), 2);
+});
+
 test("a resumed run keeps the claim in progress and its worker goes on to the pending task", async t => {
   const f = await fixture(t);
   await f.plan({ operationId: "launch", pool: pool(1), tasks: [task("first"), task("next")] });
