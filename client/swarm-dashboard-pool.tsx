@@ -24,6 +24,7 @@ import {
   type SwarmTaskSettlement,
 } from "../shared/swarm-mode.ts";
 import { MAX_SWARM_CONTRACT_CHARS } from "../shared/swarm-plan.ts";
+import { getAccentTextColor, getMarkedTextStyle } from "./accent-text.ts";
 import type { SwarmPoolWriteResult } from "./swarm-activity-store.ts";
 import {
   resolveBoardParticipantDisplay,
@@ -140,6 +141,7 @@ export function describePoolWriteResult(
       return { kind: "proposed", text: t("pool.result.proposed") };
     case "rejected": {
       const { code, message } = result.receipt;
+      if (code === "COMMANDER_WAKE_FAILED") return { kind: "failed", text: t("pool.error.COMMANDER_WAKE_FAILED") };
       if (code === "ROLE_REMOVED") return { kind: "rejected", text: t("pool.approval.roleRemoved") };
       if (code === "UNRESOLVED_MODEL") return { kind: "rejected", text: t("pool.approval.missingModel") };
       const reason = code ? describeSwarmPoolError(code, t) : message;
@@ -311,6 +313,8 @@ function buildPoolTaskSpecs(
 type PoolFormStyles = ReturnType<typeof createPoolFormStyles>;
 
 function createPoolFormStyles({ colors }: PluginTheme) {
+  const selectedTint = `${colors.accent}20`;
+
   return StyleSheet.create({
     panel: {
       gap: 10,
@@ -406,15 +410,21 @@ function createPoolFormStyles({ colors }: PluginTheme) {
     },
     choiceSelected: {
       borderColor: colors.accent,
-      backgroundColor: `${colors.accent}20`,
+      backgroundColor: selectedTint,
     },
     choiceText: {
       color: colors.foregroundMuted,
       fontSize: 11,
       fontWeight: "600",
     },
-    choiceTextSelected: {
-      color: colors.accent,
+    choiceTextSelected: getMarkedTextStyle(
+      colors,
+      "bold",
+      [colors.surface0, selectedTint],
+      [colors.surface1, selectedTint],
+    ),
+    taskLinkText: {
+      color: getAccentTextColor(colors, [colors.surface0]),
     },
     actions: {
       flexDirection: "row",
@@ -454,6 +464,7 @@ interface PoolFormPartProps {
 }
 
 interface PoolButtonProps extends PoolFormPartProps {
+  readonly busy?: boolean;
   readonly testID: string;
   readonly label: string;
   readonly icon?: string;
@@ -465,6 +476,7 @@ interface PoolButtonProps extends PoolFormPartProps {
 }
 
 function PoolButton({
+  busy,
   testID,
   label,
   icon,
@@ -487,7 +499,7 @@ function PoolButton({
     <Pressable
       testID={testID}
       accessibilityRole="button"
-      accessibilityState={{ disabled, expanded }}
+      accessibilityState={{ disabled, expanded, busy }}
       disabled={disabled}
       onPress={onPress}
       style={[
@@ -1052,6 +1064,7 @@ const PoolApprovals = memo(function PoolApprovals({
         <View style={styles.actions}>
           <PoolButton
             testID={`swarm-pool-approve-${taskId}`}
+            busy={isDeciding}
             tone="primary"
             icon="Check"
             label={
@@ -1094,6 +1107,7 @@ const PoolApprovals = memo(function PoolApprovals({
         <View style={styles.actions}>
           <PoolButton
             testID={`swarm-pool-reject-confirm-${taskId}`}
+            busy={isDeciding}
             tone="danger"
             label={
               isDeciding
@@ -1171,7 +1185,7 @@ const PoolApprovals = memo(function PoolApprovals({
                   size={11}
                   color={theme.colors.accent}
                 />
-                <Text style={[styles.choiceText, styles.choiceTextSelected]}>
+                <Text style={[styles.choiceText, styles.taskLinkText]}>
                   {task.taskId}
                 </Text>
               </Pressable>

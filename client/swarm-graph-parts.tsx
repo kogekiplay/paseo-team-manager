@@ -1,6 +1,7 @@
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { StyleSheet } from "react-native";
 import type { SwarmRoleKind } from "../shared/contracts.ts";
+import { getAccentTextColor, getMarkedTextStyle } from "./accent-text.ts";
 import type {
   SwarmMemberItem,
   SwarmMemberStatusBadge,
@@ -82,6 +83,10 @@ export type SwarmGraphStyles = ReturnType<typeof createGraphStyles>;
 
 /** The styles that the parts of the graph share. */
 export function createGraphStyles(theme: PluginTheme) {
+  const selectedTint = `${theme.colors.accent}20`;
+  const countTint = `${theme.colors.accent}1A`;
+  const buttonTint = `${theme.colors.accent}1C`;
+
   return StyleSheet.create({
     root: {
       gap: 10,
@@ -113,16 +118,17 @@ export function createGraphStyles(theme: PluginTheme) {
     },
     chipActive: {
       borderColor: theme.colors.accent,
-      backgroundColor: `${theme.colors.accent}20`,
+      backgroundColor: selectedTint,
     },
     chipText: {
       color: theme.colors.foregroundMuted,
       fontSize: 11.5,
       fontWeight: "600",
     },
-    chipTextActive: {
-      color: theme.colors.accent,
-    },
+    chipTextActive: getMarkedTextStyle(theme.colors, "bold", [
+      theme.colors.surface1,
+      selectedTint,
+    ]),
     dividerDot: {
       width: 3,
       height: 3,
@@ -138,6 +144,7 @@ export function createGraphStyles(theme: PluginTheme) {
       gap: 6,
     },
     scopeRow: {
+      flexShrink: 1,
       flexDirection: "row",
       flexWrap: "wrap",
       alignItems: "center",
@@ -441,10 +448,13 @@ export function createGraphStyles(theme: PluginTheme) {
       paddingHorizontal: 7,
       paddingVertical: 2,
       borderRadius: 999,
-      backgroundColor: `${theme.colors.accent}1A`,
+      backgroundColor: countTint,
     },
     detailEdgeCountText: {
-      color: theme.colors.accent,
+      color: getAccentTextColor(theme.colors, [
+        theme.colors.surface0,
+        countTint,
+      ]),
       fontSize: 11,
       fontWeight: "700",
     },
@@ -488,7 +498,7 @@ export function createGraphStyles(theme: PluginTheme) {
     },
     actionButtonPrimary: {
       borderColor: theme.colors.accent,
-      backgroundColor: `${theme.colors.accent}1C`,
+      backgroundColor: buttonTint,
     },
     actionButtonDisabled: {
       opacity: 0.45,
@@ -499,7 +509,11 @@ export function createGraphStyles(theme: PluginTheme) {
       fontWeight: "600",
     },
     actionButtonTextPrimary: {
-      color: theme.colors.accent,
+      color: getAccentTextColor(
+        theme.colors,
+        [theme.colors.surface0, buttonTint],
+        [theme.colors.surface1, buttonTint],
+      ),
     },
     detailHintText: {
       color: theme.colors.foregroundMuted,

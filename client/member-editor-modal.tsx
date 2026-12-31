@@ -37,6 +37,7 @@ import {
   type MemberModelSpec,
   type TeamMember,
 } from "../shared/settings.ts";
+import { getAccentTextColor } from "./accent-text.ts";
 import { messages } from "./messages.ts";
 import { ModelPoolPillsList } from "./model-spec-pills.tsx";
 import {
@@ -1165,7 +1166,7 @@ export function MemberEditorModal({
           fontSize: 13.5,
         },
         optionLabelSelected: {
-          color: theme.colors.accent,
+          color: getAccentTextColor(theme.colors, [theme.colors.surface1]),
           fontWeight: "600",
         },
         optionLabelDisabled: {
@@ -1209,7 +1210,7 @@ export function MemberEditorModal({
           gap: 8,
         },
         autoPreviewLabel: {
-          color: theme.colors.accent,
+          color: getAccentTextColor(theme.colors, [theme.colors.surface2]),
           fontSize: 12,
           fontWeight: "600",
         },
@@ -1268,7 +1269,7 @@ export function MemberEditorModal({
           gap: 4,
         },
         slotAddTabText: {
-          color: theme.colors.accent,
+          color: getAccentTextColor(theme.colors, [theme.colors.surface1]),
           fontSize: 12,
           fontWeight: "600",
         },
@@ -1303,7 +1304,7 @@ export function MemberEditorModal({
           fontWeight: "500",
         },
         chipBtnTextAccent: {
-          color: theme.colors.accent,
+          color: getAccentTextColor(theme.colors, [theme.colors.surface1]),
           fontSize: 12.5,
           fontWeight: "600",
         },

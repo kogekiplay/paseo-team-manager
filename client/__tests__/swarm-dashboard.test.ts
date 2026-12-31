@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createUseTranslation } from "./helpers/app.ts";
 import { sampleWorkspace } from "./helpers/samples.ts";
 import { afterEach, describe, it } from "node:test";
 import {
@@ -3139,17 +3140,17 @@ describe("v0.22.0 W4C: worker pool on the four pages", () => {
       makeTask({ taskId: `p-${priority}`, priority }),
     );
     const ui = await openPoolDashboard({ board: { tasks } });
-    const muted = "#999";
-    const accent = "#3b82f6";
-    const warning = "#f59e0b";
-    const danger = "#ef4444";
+    // Of the border, since text has the normal color where the accent can't be read.
+    const muted = "#333";
+    const accent = "#3b82f648";
+    const warning = "#f59e0b48";
+    const danger = "#ef444448";
     assert.deepEqual(
       tasks.map(({ taskId }) => {
         const badge = ui.get(`swarm-task-priority-${taskId}`);
-        const [label] = badge.children as DashVNode[];
         return [
-          collectDashText(label),
-          flattenDashStyle(label.props.style).color,
+          collectDashText(badge),
+          flattenDashStyle(badge.props.style).borderColor,
         ];
       }),
       [
@@ -3361,6 +3362,49 @@ describe("v0.22.0 W4C: worker pool on the four pages", () => {
     assert.equal(ui.sent.detail.length, 1, "closing loads nothing");
   });
 
+  it("says in words why a participant left, and never repeats its status", async () => {
+    const ui = await openPoolDashboard({
+      board: {
+        tasks: [makeTask({ taskId: "t-9", claimMode: "collaborative" })],
+      },
+    });
+    const summaries = {
+      "1": "REASSIGNED",
+      "2": "DROPPED",
+      "3": "CANCELLED",
+      "4": "revoked",
+      "5": "Out of time, half done",
+    };
+    ui.server.detail = async () => ({
+      ok: true,
+      taskId: "t-9",
+      claimMode: "collaborative",
+      participants: [],
+      participations: Object.entries(summaries).map(([id, summary]) => ({
+        ...makeParticipant(id),
+        status: "revoked",
+        summary,
+        taskAttempt: 1,
+      })),
+    });
+    await ui.press("swarm-task-participants-toggle-t-9");
+    assert.deepEqual(
+      Object.keys(summaries).map(
+        (id) =>
+          ui
+            .text(`swarm-task-participation-claim-${id}`)
+            .split("pool.participantStatus.revoked")[1],
+      ),
+      [
+        "panel.taskNote.reassigned",
+        "panel.taskNote.cancelled",
+        "panel.taskNote.cancelled",
+        "",
+        "Out of time, half done",
+      ],
+    );
+  });
+
   it("says why the participation details failed to load, and retries", async () => {
     const ui = await openPoolDashboard({
       board: {
@@ -3502,6 +3546,14 @@ describe("v0.22.0 W4C: worker pool on the four pages", () => {
           code: "VERSION_CONFLICT",
         }),
         notice: 'pool.rejectedReason:{"reason":"pool.error.VERSION_CONFLICT"}',
+      },
+      {
+        mutate: async () => ({
+          ok: false,
+          mode: "rejected",
+          code: "COMMANDER_WAKE_FAILED",
+        }),
+        notice: "pool.error.COMMANDER_WAKE_FAILED",
       },
       {
         mutate: async () => ({
@@ -3758,6 +3810,44 @@ describe("v0.22.0 W4C: worker pool on the four pages", () => {
       { message: "pool.approval.approvedToast", variant: "success" },
       { message: "pool.approval.rejectedToast", variant: "success" },
     ]);
+  });
+
+  it("marks the button of a proposal as busy while its decision is on its way", async () => {
+    const ui = await openPoolDashboard({
+      board: {
+        tasks: [makeTask({ taskId: "p-1", pendingReason: "waiting_approval" })],
+        queueSummary: { ...EMPTY_POOL_QUEUE, waitingApproval: 1, pendingProposals: 1 },
+      },
+    });
+    let reply!: (receipt: SwarmPoolDecideOutput) => void;
+    ui.server.decide = () =>
+      new Promise((resolve) => {
+        reply = resolve;
+      });
+    const readState = (testID: string) => {
+      const { disabled, busy } = ui.get(testID).props.accessibilityState as {
+        disabled?: boolean;
+        busy?: boolean;
+      };
+      return { disabled, busy };
+    };
+    await ui.press("swarm-overview-pool-approvals");
+    for (const [button, open] of [
+      ["swarm-pool-approve-p-1", null],
+      ["swarm-pool-reject-confirm-p-1", "swarm-pool-reject-p-1"],
+    ] as const) {
+      if (open) await ui.press(open);
+      assert.deepEqual(readState(button), { disabled: false, busy: false });
+      await ui.press(button);
+      assert.deepEqual(readState(button), { disabled: true, busy: true });
+      reply({ ok: false, mode: "rejected", code: "COMMANDER_WAKE_FAILED" });
+      await ui.render();
+      assert.deepEqual(readState(button), { disabled: false, busy: false });
+      assert.equal(
+        ui.text("swarm-overview-pool-notice"),
+        "pool.error.COMMANDER_WAKE_FAILED",
+      );
+    }
   });
 
   it("offers no decision on tasks that only wait for the Brief", async () => {
@@ -4146,12 +4236,9 @@ function dashboardScenario() {
     }
     return { view, get, find, button, tap, layout, wrapper, switchRun };
   }
-  function addMessage(privateRoute = false) {
-    Object.assign(board, { recentMessages: [{ ...messages[0], taskId: "task" }] });
-    Object.assign(dashboard, { messageRoutes: [{
-      ...messageRoutes[0], audience: privateRoute ? "direct" : "scoped",
-      toAgentIds: privateRoute ? ["root"] : [], recipientCount: privateRoute ? 1 : 0,
-    }] });
+  function addMessage(message: Record<string, unknown> = {}) {
+    Object.assign(board, { recentMessages: [{ ...messages[0], taskId: "task", ...message }] });
+    Object.assign(dashboard, { messageRoutes });
   }
   return { ...workspace, board, dashboard, props, mount, scrolls, addMessage };
 }
@@ -4319,9 +4406,31 @@ describe("dashboard navigation and live updates", () => {
     }
   });
 
-  it("skips task messages marked private only by the directory route and disables a revoked owner", async () => {
+  it("shows up to three lines of each message and contract on the overview, or why it is hidden", async () => {
+    const { mount, addMessage, board } = dashboardScenario();
+    const text = "Line 1\nLine 2\nLine 3\nLine 4";
+    addMessage({ body: text, toAgentId: "worker" });
+    const [message] = board.recentMessages as readonly object[];
+    const contract = {
+      contractKey: "api", version: 1, status: "accepted", summary: text, taskId: null, breaking: false,
+      updatedAtMs: 1000,
+    };
+    Object.assign(board, {
+      recentMessages: [message, { ...message, messageId: "secret", body: "[REDACTED]" }],
+      contracts: [contract, { ...contract, version: 2, summary: "[REDACTED]" }],
+    });
+    const { view } = mount();
+    await flushDashMicrotasks();
+    const texts = collectNodesByPredicate(view.tree, node =>
+      node.type === "Text" && node.props.numberOfLines === 3).map(textContent);
+    const placeholder = "board.privateMessagePlaceholder";
+    assert.deepEqual(texts, [text, placeholder, text, placeholder]);
+    assert.doesNotMatch(textContent(view.tree), /REDACTED/);
+  });
+
+  it("skips redacted task messages and disables a revoked owner", async () => {
     const { mount, addMessage, dashboard, board, scrolls, samples } = dashboardScenario();
-    addMessage(true);
+    addMessage({ body: "[REDACTED]" });
     const { messages, messageRoutes } = samples.SwarmMessageBoard[1];
     Object.assign(board, {
       recentMessages: [
@@ -4405,6 +4514,49 @@ describe("dashboard navigation and live updates", () => {
 });
 
 describe("dashboard integration", () => {
+  it("puts the codes that hold or close a task into words here and in the session panel, and leaves what people wrote", async () => {
+    const notes = [
+      ["AWAITING_REVIEW", "等待你验收", "Waiting for your review"],
+      ["DEPENDENCY_FAILED", "前置任务没有完成", "A task it depends on didn't finish"],
+      ["WORKSPACE_RETIRED", "工作区已停用", "Its workspace is no longer in use"],
+      ["INSUFFICIENT_PARTICIPANTS", "达不到法定人数", "Can't reach the quorum"],
+      ["CLAIM_FAILED", "执行失败，没有说明原因", "Failed without giving a reason"],
+      ["REJECTED", "没有通过审批", "Not approved"],
+      ["CANCELLED", "已取消", "Cancelled"],
+      ["等 API 确认", "等 API 确认", "等 API 确认"],
+    ] as const;
+    for (const [locale, column, prefix, tasksTab] of [
+      ["zh-CN", 1, "阻塞：", "任务"],
+      ["en", 2, "Blocker: ", "Tasks"],
+    ] as const) {
+      const { renderer, samples, board, mount } = dashboardScenario();
+      Object.assign(renderer.sdk, { useTranslation: createUseTranslation(locale) });
+      const [task] = board.tasks;
+      Object.assign(board, { tasks: notes.map(([blockerSummary], index) =>
+        ({ ...task, taskId: `task-${index}`, status: "blocked", blockerSummary })) });
+      const readBlockers = (tree: DashVNode) =>
+        collectNodesByPredicate(tree, node => node.type === "Text").map(textContent)
+          .filter(text => text.startsWith(prefix)).map(text => text.slice(prefix.length));
+      const expected = notes.map(note => note[column]);
+
+      const { view } = mount();
+      await flushDashMicrotasks();
+      assert.deepEqual(readBlockers(view.tree), expected, `the dashboard in ${locale}`);
+      view.unmount();
+
+      const [file, props] = samples.SwarmPanelSection;
+      const { SwarmPanelSection } = renderer.load<{
+        SwarmPanelSection: (props: object) => unknown;
+      }>(`${file}.tsx`);
+      const panel = renderer.mount(SwarmPanelSection, props);
+      const [tab] = collectNodesByPredicate(panel.tree, node =>
+        node.type === "Pressable" && textContent(node).startsWith(tasksTab));
+      await flushDashMicrotasks(() => press(tab ?? null));
+      assert.deepEqual(readBlockers(panel.tree), expected, `the panel in ${locale}`);
+      panel.unmount();
+    }
+  });
+
   it("opens peer wake activity from the board and shows the author and recipient of a blocker", async () => {
     const { mount, board, props, addMessage } = dashboardScenario();
     addMessage();
@@ -4430,6 +4582,29 @@ describe("dashboard integration", () => {
     await tap("events.kind.peer_wake");
     assert.match(textContent(view.tree), /events.deliveryStatus.queued/);
     assert.match(textContent(view.tree), /events.peerWakeRoute:.*commander · root.*backend · worker.*events.wakeReason.mention/);
+  });
+
+  it("says in the activity feed what a message says and what the watchdog warns about", async () => {
+    const { mount, board, props, addMessage } = dashboardScenario();
+    addMessage({ messageId: "message-1", body: "The API is ready" });
+    board.eventSeq = 3;
+    const flagged = { kind: "watchdog_flagged", warningKind: "progress_stale", severity: "warn" } as const;
+    Object.assign(props.transport, {
+      getEvents: async () => makeEventsOutput({
+        runId: board.runId, revision: 1, eventSeq: 3, nextAfterSeq: 3, nextBeforeSeq: null, hasMore: false,
+        events: [
+          makeEvent(2, { revision: 1, kind: "message_posted", messageId: "message-1", summary: undefined }),
+          makeEvent(3, { revision: 1, ...flagged, summary: undefined }),
+        ],
+      }),
+    });
+    const { tap, view } = mount();
+    await flushDashMicrotasks();
+    await tap("dashboard.tabActivity");
+    const texts = collectNodesByPredicate(view.tree, node => node.type === "Text").map(textContent);
+    for (const text of ["The API is ready", "panel.swarm.warningKinds.progress_stale"]) {
+      assert.equal(texts.filter(shown => shown === text).length, 1, text);
+    }
   });
 
   it("reports an unsupported directory stream without blocking the board", async () => {
@@ -4462,6 +4637,31 @@ describe("dashboard integration", () => {
     await flushDashMicrotasks(() => decisions[1]({ ok: false, error: "current" }));
     assert.match(renderer.state.toastCalls[0].message, /current/);
     assert.equal(button("dashboard.brief.confirmAction").props.disabled, false);
+  });
+
+  it("shows which button of the Brief is at work, and what to do about a sleeping commander", async () => {
+    const { renderer, board, mount } = dashboardScenario();
+    Object.assign(board, { brief: makeBoard().brief });
+    const rpc = renderer.state.rpcHandler;
+    let answer!: (result: object) => void;
+    renderer.state.rpcHandler = (def, input) => (input as { decision?: string }).decision
+      ? new Promise(resolve => { answer = resolve; })
+      : rpc(def, input);
+    const { tap, button } = mount();
+    await flushDashMicrotasks();
+    for (const [pressed, sending, other] of [
+      ["confirmAction", "confirmingAction", "cancelAction"],
+      ["cancelAction", "cancellingAction", "confirmAction"],
+    ]) {
+      await tap("dashboard.brief." + pressed);
+      assert.deepEqual(button("dashboard.brief." + sending).props.accessibilityState, { disabled: true, busy: true });
+      assert.deepEqual(button("dashboard.brief." + other).props.accessibilityState, { disabled: true, busy: false });
+      await flushDashMicrotasks(() => answer({ ok: false, error: "COMMANDER_WAKE_FAILED" }));
+      assert.deepEqual(renderer.state.toastCalls.splice(0), [
+        { message: "pool.error.COMMANDER_WAKE_FAILED", variant: "error" },
+      ]);
+      assert.deepEqual(button("dashboard.brief." + pressed).props.accessibilityState, { disabled: false, busy: false });
+    }
   });
 
   for (const mode of ["measured", "relative", "dragged"]) {

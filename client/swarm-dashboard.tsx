@@ -1470,10 +1470,9 @@ export function SwarmDashboardPanel({
       ...DEFAULT_BOARD_MESSAGE_FILTER,
       taskId: trimmed,
     });
-    const linkInfo = buildSwarmTaskMessageLinkMap(
-      board?.recentMessages,
-      dashboard?.messageRoutes ?? null,
-    ).get(trimmed);
+    const linkInfo = buildSwarmTaskMessageLinkMap(board?.recentMessages).get(
+      trimmed,
+    );
     if (linkInfo?.latestMessageId) {
       boardJumpNonceRef.current += 1;
       setBoardJumpRequest({
@@ -1653,6 +1652,8 @@ export function SwarmDashboardPanel({
           // confirm and cancel so `brief` and `run_status_changed` events arrive
           // and empty-run cancellations immediately transition board status.
           void opController?.syncIncremental();
+        } else if (result.error === "COMMANDER_WAKE_FAILED") {
+          toast.error(t("pool.error.COMMANDER_WAKE_FAILED"));
         } else {
           const errText = result.error ?? "unknown error";
           const isConflict = /version|conflict|stale|mismatch/i.test(errText);
@@ -1965,6 +1966,7 @@ export function SwarmDashboardPanel({
     allEvents: events,
     tasks: board?.tasks,
     pool,
+    recentMessages: board?.recentMessages,
     totalEventCount: events.length,
     filter: activity.filter,
     evictedThroughSeq: activity.evictedThroughSeq,
@@ -2228,6 +2230,7 @@ export function SwarmDashboardPanel({
       >
         <SwarmDashboardHeader
           controller={controller}
+          hostId={host.id}
           status={board?.status ?? null}
           eventCount={events.length}
           doneTaskCount={headerMetrics.tasks.done}

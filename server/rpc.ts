@@ -463,10 +463,11 @@ export async function handleWorkspaceTeamState(
     paseo, views.filter(({ item, view }) => view.parentAgentId === active.id && refreshed.has(item.id)).map(({ item }) => item),
     active, homeDir, queueSettings ?? getSettings,
   ) : undefined;
-  const serverId = canReadLive && active && swarmRuntime?.isReady() ? swarmServerId(paseo, active.id) : null;
+  const boardRoot = active ?? directoryScan.closedFallback;
+  const serverId = canReadLive && boardRoot && swarmRuntime?.isReady() ? swarmServerId(paseo, boardRoot.id) : null;
   // A cold disabled panel can discover a draining run without starting a host-wide Swarm scan.
-  const readBoard = !!serverId && active && (resolveSwarmModeState(getSettings().swarmMode).active ||
-    !loadSwarmRun || (await loadSwarmRun(paseo, active.id).catch(() => null))?.board.status === "draining");
+  const readBoard = !!serverId && boardRoot && (!active || resolveSwarmModeState(getSettings().swarmMode).active ||
+    !loadSwarmRun || (await loadSwarmRun(paseo, boardRoot.id).catch(() => null))?.board.status === "draining");
   if (typeof catalog === "function") {
     const deadline = performance.now() + 2000;
     for (let round = 0; round < 2; round++) {
@@ -482,15 +483,17 @@ export async function handleWorkspaceTeamState(
   const targetCatalog = catalogs.get(directory)!;
   // The snapshot owns its ledger, directory and pending set through rendering.
   const snapshot = readBoard && swarmRuntime
-    ? await swarmRuntime.getWorkspaceBoardSnapshot(runtimeHost, active.id, { workspaceId, publicMessagesOnly: true }).catch(() => null) : null;
+    ? await swarmRuntime.getWorkspaceBoardSnapshot(runtimeHost, boardRoot.id, {
+      workspaceId, publicMessagesOnly: true, allowClosedRootRead: !active,
+    }).catch(() => null) : null;
   // workspace_state advertises support before clients can request the pool projection.
   const summary = snapshot && projectSwarmBoardSnapshot(snapshot).summary;
-  const commitTitles = snapshot && summary && active && swarmRuntime && serverId && snapshot.state.serverId === serverId && titleReadSeq !== undefined
-    ? await swarmAgentTitles(paseo, swarmRuntime, serverId, active.id, summary,
+  const commitTitles = snapshot && summary && boardRoot && swarmRuntime && serverId && snapshot.state.serverId === serverId && titleReadSeq !== undefined
+    ? await swarmAgentTitles(paseo, swarmRuntime, serverId, boardRoot.id, summary,
       snapshot.titleDirectory ?? snapshot.agentsById, workspaceId, titleReadSeq, !!snapshot.state.board.poolProtocol,
       directoryScan.visibleAgents) : undefined;
   const swarmMode = resolveSwarmModeState(getSettings().swarmMode);
-  const swarmBoard = snapshot && commitTitles && active && swarmRuntime?.isReady() && swarmServerId(paseo, active.id) === serverId &&
+  const swarmBoard = snapshot && commitTitles && boardRoot && swarmRuntime?.isReady() && swarmServerId(paseo, boardRoot.id) === serverId &&
     summary && (swarmMode.active || summary.status === "draining") ? { ...summary, ...commitTitles() } : null;
   const authoritative = swarmBoard?.authoritativeCapacity;
   if (swarmBoard && snapshot && active && serverId) {
@@ -1621,10 +1624,16 @@ export function registerTeamRpcs(
     return { ...delta, ...commitTitles(), agentTitlesAuthoritative: false,
       ...(input.dashboardVersion && dashboard && { dashboard }) };
   });
-  server.handle(decideSwarmBriefRpc, async (input, { paseo }): Promise<SwarmBriefDecisionOutput> => {
+  server.handle(decideSwarmBriefRpc, async (input, context): Promise<SwarmBriefDecisionOutput> => {
+    const { paseo, account, origin }: PoolRpcContext = context;
     observePaseo(paseo);
     await cache.waitReady();
-    const result = await swarmRuntime?.decideBrief(serviceHost ?? paseo, input).catch(() => null);
+    const verified = await poolCaller(context, input, true);
+    // A legacy host without management identity can still decide an active Brief.
+    if (!verified && (serviceHost || account || origin)) {
+      return { ok: false, revision: 0, eventSeq: 0, brief: null, error: "UNAUTHORIZED" };
+    }
+    const result = await swarmRuntime?.decideBrief(serviceHost ?? paseo, input, swarmRuntime.signal, !!verified).catch(() => null);
     return result?.ok ? result : {
       ok: false, revision: 0, eventSeq: 0, brief: null, error: result?.code ?? "HOST_UNAVAILABLE",
     };
@@ -1644,8 +1653,8 @@ export function registerTeamRpcs(
         swarmServerId(paseo, rootCommanderId) !== serverId ||
         (serviceHost && swarmServerId(serviceHost, rootCommanderId) !== serverId)) return null;
     const agent = await readAgentBounded(paseo, rootCommanderId, swarmRuntime.signal);
-    if (!agent || agent.workspaceId !== workspaceId || !isActiveCommander(agent) || agent.background ||
-        ("archived" in agent && agent.archived) || !ready() || swarmServerId(paseo, agent.id) !== serverId) return null;
+    if (!agent || agent.workspaceId !== workspaceId || !isUnarchivedCommander(agent) ||
+        (agent.status !== "closed" && !isActiveCommander(agent)) || !ready() || swarmServerId(paseo, agent.id) !== serverId) return null;
     const identity = resolveSessionIdentity(agent);
     if (identity.kind !== "root-commander" || (identity.parentServerId && identity.parentServerId !== serverId)) return null;
     const caller: SwarmCaller = { id: agent.id, identity, openSeq: runtime.opened.get(agent.id)?.openSeq };

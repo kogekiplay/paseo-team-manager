@@ -39,6 +39,7 @@ const REFRESH_TIMEOUT_MS = 500;
 const PARENT_SERVER_ID_LABEL = "paseo.parent-server-id";
 
 export interface SwarmHostAgentRecord extends SwarmScopeAgentRecord {
+  readonly interrupted?: boolean;
   readonly cwd: string | null;
   readonly updatedAt: string | null;
   readonly nextTurnPending: boolean;
@@ -281,6 +282,8 @@ export interface ResolveLiveSwarmContextInput {
 
 export interface LiveSwarmContext {
   readonly ok: true;
+  readonly resumeDeadlineMs?: number;
+  readonly resumingOwners?: ReadonlySet<string>;
   readonly scanSeq: number;
   readonly agentOpenSeqs?: ReadonlyMap<string, number | undefined>;
   readonly directory: ReadonlyMap<string, SwarmHostAgentRecord>;

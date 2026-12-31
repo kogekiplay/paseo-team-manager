@@ -6,6 +6,7 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { measuredView, type MockElement } from "./helpers/measured-view.ts";
 import type { SwarmModeCardProps } from "../swarm-mode-card.tsx";
+import { createUseTranslation, readTexts } from "./helpers/app.ts";
 import { sampleWorkspace } from "./helpers/samples.ts";
 import {
   act, byAccessibility, byText, collectNodesByPredicate, createRenderer, input,
@@ -13605,6 +13606,40 @@ it("previews an aggressive Lead with the active role and dispatch policy", async
     roleId: "backend", swarmRoleKind: "lead", swarmMode: { enabled: true, dispatchStyle: "aggressive" },
   });
   assert.ok(textContent(view.tree).includes("Remote lead preview"));
+});
+
+it("names the kinds of members in the Chinese settings as the dashboard does", async t => {
+  const { renderer, mount } = timedSettings(3_600_000);
+  let report: (event: object) => void = () => assert.fail("No subscription");
+  Object.assign(renderer.sdk, {
+    useTranslation: createUseTranslation("zh-CN"),
+    useSubscription(_def: object, _input: object, send: typeof report) {
+      report = send;
+      return { status: "ready" };
+    },
+  });
+  const view = mount();
+  t.after(view.unmount);
+  await flushReact();
+
+  press(settingsButton(view.tree, "Swarm 并发"));
+  press(settingsButton(view.tree, "高级选项与说明"));
+  act(() => report({ autoDispatchStatus: { outcome: "policy_rejected", reasonCode: "LEAD_CEILING_EXCEEDED" } }));
+  const texts = readTexts(view.tree);
+  assert.deepEqual(texts.filter(text => /Lead|Worker|Helper|裂变/.test(text)), []);
+  for (const text of [
+    "小组长可派助手（2 级）",
+    `每个小组长最多同时派 ${DEFAULT_LEAD_MAX_HELPERS} 个助手，都算进团队总并发。`,
+    "目标任务超出了小组长的派发权限",
+  ]) assert.ok(texts.includes(text), text);
+
+  press(settingsButton(view.tree, "团队编排"));
+  press(settingsButton(view.tree, "预览指令"));
+  press(settingsButton(view.tree, "backend"));
+  const choices = (label: string) => readTexts(collectNodesByPredicate(view.tree, node =>
+    node.type === "View" && textContent(node.children[0]) === label)[0]).slice(1);
+  assert.equal(choices("预览对象")[0], "指挥");
+  assert.deepEqual(choices("Swarm 角色身份"), ["成员（独立执行）", "小组长（可派助手）", "助手（协助执行）"]);
 });
 
 it("keeps a configured desktop policy and unsaved name across a newer host revision", async t => {

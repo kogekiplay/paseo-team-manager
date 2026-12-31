@@ -12,6 +12,11 @@ import type {
   SwarmTaskParticipantSummary,
   WorkspaceSwarmTaskSummary,
 } from "../shared/contracts.ts";
+import {
+  getAccentTextColor,
+  getMarkedTextStyle,
+  getToneTextColor,
+} from "./accent-text.ts";
 import en from "./locales/swarm.en.json";
 import {
   resolveBoardParticipantDisplay,
@@ -19,6 +24,7 @@ import {
 } from "./swarm-board-model.ts";
 import { swarmMessages } from "./swarm-translations.ts";
 import {
+  describeSwarmTaskNote,
   isSwarmTaskOwnerInteractive,
   type SwarmPoolDetailState,
 } from "./swarm-dashboard-model.ts";
@@ -118,7 +124,11 @@ export function SwarmTaskDependencyBadges({
           borderColor: theme.colors.border,
         },
         textTask: {
-          color: theme.colors.accent,
+          color: getAccentTextColor(
+            theme.colors,
+            [theme.colors.surface0, `${theme.colors.accent}18`],
+            [theme.colors.surface2, `${theme.colors.accent}18`],
+          ),
           fontSize: 10.5,
           fontWeight: "600",
         },
@@ -289,7 +299,13 @@ export function SwarmTaskOwnerLink({
           maxWidth: "100%",
         },
         text: {
-          color: navigable ? theme.colors.accent : theme.colors.foregroundMuted,
+          color: navigable
+            ? getAccentTextColor(
+                theme.colors,
+                [theme.colors.surface0, `${theme.colors.accent}14`],
+                [theme.colors.surface2, `${theme.colors.accent}14`],
+              )
+            : theme.colors.foregroundMuted,
           fontSize: 11,
           fontWeight: "600",
           flexShrink: 1,
@@ -568,7 +584,9 @@ export function SwarmTaskMetaBadges({ task, theme }: SwarmTaskMetaBadgesProps) {
 
       {blockerSummary ? (
         <Text style={styles.blockerText}>
-          {t("panel.blockerSummaryPrefix", { summary: blockerSummary })}
+          {t("panel.blockerSummaryPrefix", {
+            summary: describeSwarmTaskNote(blockerSummary, t),
+          })}
         </Text>
       ) : null}
     </View>
@@ -709,9 +727,7 @@ function createPoolTaskStyles({ colors }: PluginTheme) {
       flexShrink: 1,
       minWidth: 0,
     },
-    entryNameLink: {
-      color: colors.accent,
-    },
+    entryNameLink: getMarkedTextStyle(colors, "underline", [colors.surface0]),
     entryDisambiguator: {
       color: colors.foregroundMuted,
       fontSize: 10,
@@ -761,6 +777,7 @@ function TonePill({
   accessibilityLabel,
   accessibilityHint,
 }: TonePillProps) {
+  const tint = `${color}18`;
   return (
     <View
       testID={testID}
@@ -768,13 +785,16 @@ function TonePill({
         styles.pill,
         color === colors.foregroundMuted
           ? { borderColor: colors.border, backgroundColor: colors.surface0 }
-          : { borderColor: `${color}48`, backgroundColor: `${color}18` },
+          : { borderColor: `${color}48`, backgroundColor: tint },
       ]}
     >
       <Text
         accessibilityLabel={accessibilityLabel}
         accessibilityHint={accessibilityHint}
-        style={[styles.pillText, { color }]}
+        style={[
+          styles.pillText,
+          { color: getToneTextColor(colors, color, [colors.surface0, tint]) },
+        ]}
       >
         {label}
       </Text>
@@ -980,7 +1000,12 @@ function ParticipationEntry({
           />
         ) : null}
       </View>
-      {summary ? <Text style={styles.entrySummary}>{summary}</Text> : null}
+      {/* Without a reason, the server repeats the status, which is there already. */}
+      {summary && summary !== status ? (
+        <Text style={styles.entrySummary}>
+          {describeSwarmTaskNote(summary, t)}
+        </Text>
+      ) : null}
     </View>
   );
 }

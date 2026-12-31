@@ -48,16 +48,18 @@ for (const mode of ["auto", "manual"] as const) {
   });
 }
 
-test("closed sessions follow the usual grace period even with stale idle pool flags", () => {
+test("automatic cleanup keeps sleeping residents after the grace period until retirement", () => {
   const closed = { ...poolIdle, status: "closed" };
   const agents = [
     idle("recent", { ...closed, updatedAt: ago(CLOSED_ARCHIVE_GRACE_MS - 1) }),
     idle("old", { ...closed, updatedAt: ago(CLOSED_ARCHIVE_GRACE_MS) }),
+    idle("retired", { ...closed, updatedAt: ago(CLOSED_ARCHIVE_GRACE_MS), swarmPoolRetireRequested: true }),
+    idle("surplus", { ...closed, updatedAt: ago(CLOSED_ARCHIVE_GRACE_MS), swarmPoolKeepIdle: false }),
   ];
-  const old = { agentId: "old", reason: "closed" };
-  assert.deepEqual(selectSubagentsToArchive({ ...options, agents }).archiveCandidates, [old]);
+  const retired = ["retired", "surplus"].map(agentId => ({ agentId, reason: "closed" }));
+  assert.deepEqual(selectSubagentsToArchive({ ...options, agents }).archiveCandidates, retired);
   assert.deepEqual(selectSubagentsToArchive({ ...options, agents, mode: "manual" }).archiveCandidates, [
-    { agentId: "recent", reason: "closed" }, old,
+    { agentId: "recent", reason: "closed" }, { agentId: "old", reason: "closed" }, ...retired,
   ]);
 });
 

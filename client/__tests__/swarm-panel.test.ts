@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, it, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { createUseTranslation } from "./helpers/app.ts";
 import { sampleWorkspace } from "./helpers/samples.ts";
 import { collectNodesByPredicate as nodes, press, textContent, type VNode } from "./helpers/renderer.ts";
 import { act, createRenderer, settle as flushReact } from "./helpers/renderer.ts";
@@ -26,6 +27,9 @@ import type {
 import * as iconModule from "../../shared/icon.ts";
 import * as policyModule from "../../shared/policy.ts";
 import * as settingsModule from "../../shared/settings.ts";
+import { SwarmEventKindSchema } from "../../shared/swarm-events.ts";
+import { SwarmWarningKindSchema } from "../../shared/swarm-watchdog.ts";
+import * as accentTextModule from "../accent-text.ts";
 import * as settingsLayoutModelModule from "../settings-layout-model.ts";
 import {
   buildSwarmHierarchyTree,
@@ -1634,6 +1638,9 @@ describe("v0.17.0 Wave 3C SwarmPanelSection & SwarmLiveUpdatesBridge logic", () 
         if (specifier === "../shared/contracts.ts") {
           return contractsModule;
         }
+        if (specifier === "./accent-text.ts") {
+          return accentTextModule;
+        }
         if (specifier === "./messages.ts") {
           return { messages: { message: (key: string) => key } };
         }
@@ -1645,6 +1652,9 @@ describe("v0.17.0 Wave 3C SwarmPanelSection & SwarmLiveUpdatesBridge logic", () 
         }
         if (specifier === "./swarm-task-model.ts") {
           return swarmTaskModelModule;
+        }
+        if (specifier === "./swarm-board-model.ts") {
+          return swarmBoardModelModule;
         }
         if (specifier === "./swarm-dashboard-model.ts") {
           return swarmDashboardModelModule;
@@ -1786,10 +1796,10 @@ describe("v0.17.0 Wave 3C SwarmPanelSection & SwarmLiveUpdatesBridge logic", () 
           border: "#333333",
           foreground: "#ffffff",
           foregroundMuted: "#aaaaaa",
-          primary: "#3b82f6",
-          success: "#22c55e",
-          warning: "#eab308",
-          danger: "#ef4444",
+          accent: "#3b82f6",
+          statusSuccess: "#22c55e",
+          statusWarning: "#eab308",
+          statusDanger: "#ef4444",
         },
       };
 
@@ -4095,6 +4105,7 @@ function loadView<Module>(
       useToast: () => ({ show: () => {} }),
     },
     "../shared/contracts.ts": contractsModule,
+    "./accent-text.ts": accentTextModule,
     "./messages.ts": VIEW_WORDING[locale],
     "./model-spec-pills.tsx": {
       getSwarmBadgePalette: getPalette,
@@ -4926,12 +4937,12 @@ describe("v0.22.0 SwarmEventFeed worker pool activity", () => {
     });
   }
 
-  /** The texts of each event card, newest first. */
-  function readFeed(
+  /** The event cards, newest first. */
+  function renderCards(
     events: readonly SwarmEvent[],
     overrides: Partial<FeedProps> = {},
     locale: ViewLocale = "en",
-  ): ReadonlyArray<readonly string[]> {
+  ): readonly ViewNode[] {
     const { SwarmEventFeed } = loadView<typeof SwarmEventDrawerModule>(
       "swarm-event-drawer.tsx",
       locale,
@@ -4955,8 +4966,12 @@ describe("v0.22.0 SwarmEventFeed worker pool activity", () => {
     });
     return findViewNodes(tree, ({ props }) =>
       String(props.key ?? "").startsWith("ev-"),
-    ).map(readTexts);
+    );
   }
+
+  /** The texts of each event card. */
+  const readFeed = (...args: Parameters<typeof renderCards>) =>
+    renderCards(...args).map(readTexts);
 
   it("words every worker state and claim status in both languages, with or without the pool", () => {
     assert.deepEqual(readFeed([workerEvent(1, "working")], {}, "zh-CN"), [
@@ -5067,6 +5082,8 @@ describe("v0.22.0 SwarmEventFeed worker pool activity", () => {
   it("says that a worker failed to start in place of the error code", () => {
     const failedStart = makeActivity(1, {
       kind: "watchdog_flagged",
+      warningKind: "awaiting_permission",
+      severity: "error",
       workerId: "worker-agent-b1",
       summary: "MODE_CEILING_EXCEEDED backend",
     });
@@ -5078,9 +5095,129 @@ describe("v0.22.0 SwarmEventFeed worker pool activity", () => {
       assert.ok(card!.includes(expected));
       assert.ok(!card!.join("\n").includes("MODE_CEILING_EXCEEDED"));
     }
-    // A stalled task is flagged without a worker.
-    const stalled = makeActivity(2, { kind: "watchdog_flagged", taskId: "api" });
-    assert.ok(!readFeed([stalled])[0]!.includes("A worker failed to start."));
+  });
+
+  it("says what the watchdog warns about in the words of the panel, and colors it by severity", () => {
+    for (const locale of VIEW_LOCALES) {
+      const { messages, swarmMessages } = VIEW_WORDING[locale];
+      for (const warningKind of SwarmWarningKindSchema.options) {
+        // The watchdog names the worker of the claim as well, if there is one.
+        for (const claim of [{}, { claimId: "claim-1", workerId: "worker-agent-b1" }]) {
+          const warning = makeActivity(1, {
+            kind: "watchdog_flagged",
+            warningKind,
+            severity: "warn",
+            taskId: "api",
+            ...claim,
+          });
+          assert.deepEqual(readFeed([warning], {}, locale), [
+            [
+              readWording(swarmMessages, "events.kind.watchdog_flagged"),
+              locale === "en" ? "#1 · rev 1" : "#1 · 版本 1",
+              readWording(messages, `panel.swarm.warningKinds.${warningKind}`),
+              readWording(swarmMessages, "events.taskRefLabel", { taskId: "api" }),
+            ],
+          ]);
+        }
+      }
+    }
+
+    const { statusDanger, statusWarning } = VIEW_THEME.colors;
+    for (const [severity, color] of [
+      ["info", statusWarning],
+      ["warn", statusWarning],
+      ["error", statusDanger],
+    ] as const) {
+      const [card] = renderCards([
+        makeActivity(1, {
+          kind: "watchdog_flagged",
+          warningKind: "suspected_stall",
+          severity,
+        }),
+      ]);
+      const [badge] = findViewNodes(card, ({ type }) => type === "Text");
+      assert.deepEqual([badge!.props.style].flat().at(-1), { color }, severity);
+    }
+  });
+
+  it("shows the first two lines of a message, or why it is hidden, and nothing if it is not a recent one", () => {
+    const post = (seq: number) =>
+      makeActivity(seq, {
+        kind: "message_posted",
+        messageId: `message-${seq}`,
+        actorAgentId: "cmd-1",
+      });
+    const makeMessage = (id: number, body: string): WorkspaceSwarmMessageSummary => ({
+      messageId: `message-${id}`,
+      kind: "finding",
+      fromAgentId: "cmd-1",
+      fromRoleId: "commander",
+      toAgentId: null,
+      toRoleId: null,
+      taskId: null,
+      createdAtMs: 0,
+      body,
+    });
+    const body = "The API is ready.\nThe docs follow.\nTests come last.";
+    const events = [post(1), post(2), post(3)];
+    const recentMessages = [makeMessage(2, "[REDACTED]"), makeMessage(3, body)];
+
+    assert.deepEqual(readFeed(events, { recentMessages }), [
+      ["Message", "#3 · rev 3", "Actor: Commander", body],
+      [
+        "Message",
+        "#2 · rev 2",
+        "Actor: Commander",
+        "Hidden because this message may contain a secret.",
+      ],
+      ["Message", "#1 · rev 1", "Actor: Commander"],
+    ]);
+    assert.deepEqual(readFeed(events, { recentMessages }, "zh-CN"), [
+      ["协作消息", "#3 · 版本 3", "执行者：Commander", body],
+      ["协作消息", "#2 · 版本 2", "执行者：Commander", "这条消息可能含有密钥，正文已隐藏。"],
+      ["协作消息", "#1 · 版本 1", "执行者：Commander"],
+    ]);
+    const [text] = findViewNodes(
+      renderCards(events, { recentMessages })[0],
+      (node) => node.type === "Text" && readPlainText(node) === body,
+    );
+    assert.equal(text!.props.numberOfLines, 2);
+    // Until the board is there, no message is known.
+    for (const overrides of [{}, { recentMessages: null }]) {
+      assert.deepEqual(readFeed([post(3)], overrides), [
+        ["Message", "#3 · rev 3", "Actor: Commander"],
+      ]);
+    }
+  });
+
+  it("writes the type of an event only once, even if there is nothing more to say", () => {
+    for (const locale of VIEW_LOCALES) {
+      for (const kind of SwarmEventKindSchema.options) {
+        const label = readWording(
+          VIEW_WORDING[locale].swarmMessages,
+          `events.kind.${kind}`,
+        );
+        const [card] = readFeed([makeActivity(1, { kind })], {}, locale);
+        assert.deepEqual(card!.filter((text) => text === label), [label]);
+      }
+    }
+  });
+
+  it("words the status of a task in both languages, and says when it was cancelled", () => {
+    const change = {
+      kind: "status_changed",
+      taskId: "api",
+      fromStatus: "in_progress",
+      toStatus: "failed",
+    } as const;
+    const events = [
+      makeActivity(1, change),
+      makeActivity(2, { ...change, summary: "drop_task" }),
+    ];
+    const readChanges = (locale: ViewLocale) =>
+      readFeed(events, {}, locale).map((card) => card[2]);
+    assert.deepEqual(readChanges("zh-CN"), ["已取消", "进行中 → 失败"]);
+    assert.deepEqual(readChanges("en"), ["Cancelled", "In Progress → Failed"]);
   });
 
   it("recognizes a handoff from the unfiltered events", () => {
@@ -5184,12 +5321,12 @@ describe("v0.22.0 SwarmEventFeed worker pool activity", () => {
       [
         "Status Changed",
         "#2 · rev 2",
-        "in_progress → done",
+        "In Progress → Done",
         "Task api",
         "Actor: Backend",
         "#b1",
       ],
-      ["Task Created", "#1 · rev 1", "pending", "Task api", "Actor: Commander"],
+      ["Task Created", "#1 · rev 1", "Pending", "Task api", "Actor: Commander"],
     ];
     assert.deepEqual(readFeed(events), expected);
     assert.deepEqual(
@@ -5531,6 +5668,59 @@ it("shows the parent capacity, watchdog and waiting reason and follows a blocker
   assert.deepEqual(rowStyle(), highlighted);
   press(action(view.tree, "worker"));
   assert.deepEqual(opened, ["worker"]);
+});
+
+it("shows up to three lines of each message in the feed, or why it is hidden", async () => {
+  const { mount, props } = sectionFixture();
+  const text = "Line 1\nLine 2\nLine 3\nLine 4";
+  const message = { messageId: "note", fromAgentId: "worker", fromRoleId: "backend", kind: "contract",
+    body: text, toAgentId: "root", createdAtMs: 2000 };
+  const view = mount({
+    board: { ...props.board, recentMessages: [message,
+      { ...message, messageId: "secret", body: "[REDACTED]", createdAtMs: 1000 }] },
+  });
+  await flushReact(() => press(action(view.tree, "subtabs.feed")));
+  assert.deepEqual(
+    nodes(view.tree, n => n.type === "Text" && n.props.numberOfLines === 3).map(textContent),
+    [text, "board.privateMessagePlaceholder"],
+  );
+  assert.doesNotMatch(textContent(view.tree), /REDACTED/);
+});
+
+it("names the kinds of members in the panel as the dashboard does", () => {
+  const ids = { commander: "root", lead: "the-lead", worker: "the-worker", helper: "the-helper" };
+  const kinds = Object.keys(ids) as (keyof typeof ids)[];
+  for (const [locale, expected] of [
+    ["en", ["Commander", "Lead", "Worker", "Helper"]],
+    ["zh-CN", ["指挥", "小组长", "成员", "助手"]],
+  ] as const) {
+    const { renderer, samples } = sampleWorkspace();
+    Object.assign(renderer.sdk, { useTranslation: createUseTranslation(locale) });
+    /** One text of the row of each member. */
+    function readRows(view: { tree: VNode }, isRow: (node: VNode, id: string) => boolean, position: number) {
+      return kinds.map(kind => {
+        const [row] = nodes(view.tree, node => isRow(node, ids[kind]));
+        return textContent(nodes(row!, node => node.type === "Text")[position]!);
+      });
+    }
+
+    const { SwarmMembersView } = renderer.load<{ SwarmMembersView: Surface }>("swarm-members.tsx");
+    const [, { dashboard, ...memberProps }] = samples.SwarmMembersView;
+    const members = kinds.map(kind => ({ ...dashboard.members[1]!, agentId: ids[kind], roleKind: kind }));
+    const page = renderer.mount(SwarmMembersView, { ...memberProps, dashboard: { ...dashboard, members } });
+    const isMemberRow = (node: VNode, id: string) => node.props.testID === `swarm-member-row-${id}`;
+    assert.deepEqual(readRows(page, isMemberRow, 2), expected);
+
+    const { SwarmPanelSection } = renderer.load<{ SwarmPanelSection: Surface }>("swarm-panel-section.tsx");
+    const [, panelProps] = samples.SwarmPanelSection;
+    const agents = kinds.map(kind => ({
+      ...panelProps.agents[1]!, agentId: ids[kind], title: ids[kind], isCommander: kind === "commander",
+      parentAgentId: kind === "helper" ? ids.lead : ids.commander, swarmRoleKind: kind,
+    }));
+    const panel = renderer.mount(SwarmPanelSection, { ...panelProps, agents });
+    const isPanelRow = (node: VNode, id: string) => node.type === "Pressable" && textContent(node).endsWith(id);
+    assert.deepEqual(readRows(panel, isPanelRow, 0), expected);
+  }
 });
 
 it("refreshes stale picker candidates before selection and bounds the 32-row scroll area", async () => {

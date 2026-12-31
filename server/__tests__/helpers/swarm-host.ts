@@ -7,6 +7,7 @@ import { isActiveSwarmClaim, MAX_SWARM_SNAPSHOT_BYTES } from "../../../shared/sw
 import { DEFAULT_TEAM_SETTINGS } from "../../../shared/settings.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { buildSwarmModeTogglePatch, MAX_SWARM_PLAN_BATCH } from "../../../shared/swarm-mode.ts";
+import { initialSwarmDeliveryState, swarmDeliveryKey } from "../../../shared/swarm-runtime-state.ts";
 import type { HostPaseoApi } from "../../paseo-types.ts";
 import { SwarmRuntimeService, type SwarmCaller, type SwarmRuntimeServiceOptions } from "../../swarm-runtime.ts";
 import { SwarmStore, fileName, type SwarmPersistedRootState, SwarmPersistedRootStateSchema } from "../../swarm-store.ts";
@@ -100,7 +101,7 @@ export function success<T extends { ok: boolean }>(result: T) {
   return result as Extract<T, { ok: true }>;
 }
 
-type Endpoint = "catalog" | "hosts.list" | "agents.list" | "agents.refresh" | "agents.create" | "agents.send"
+type Endpoint = "catalog" | "hosts.list" | "agents.list" | "agents.refresh" | "agents.create" | "agents.send" | "agents.reload"
   | "queue.list" | "queue.withdraw" | "timeline.refetch" | "workspaces.list" | "workspaces.refresh"
   | "providers.waitForReady" | "providers.listControls";
 
@@ -115,7 +116,9 @@ type HostConfig = {
   providerEcho?: boolean;
   pageSize?: number;
   timers?: TestContext["mock"]["timers"];
-  faults?: Partial<Record<Endpoint, { delayMs?: number; failAt?: number[] }>>;
+  idleRuntimeCleanup?: boolean;
+  firstReload?: "closeAgain" | "lostReply" | "lostReplyAndRead";
+  faults?: Partial<Record<Endpoint, { delayMs?: number; failAt?: number[]; code?: string }>>;
 };
 
 function checkBoard({ board, workerPool }: SwarmPersistedRootState, versions: Map<string, number>) {
@@ -152,7 +155,7 @@ export async function swarmHost(t: { after(cleanup: () => Promise<void>): void }
     const fault = config.faults?.[name];
     if (fault?.delayMs) await delay(fault.delayMs);
     if (timeouts.delete(name) || fault?.failAt?.includes(call)) {
-      throw Object.assign(new Error(name + " timed out"), { code: "ETIMEDOUT" });
+      throw Object.assign(new Error(name + " failed"), { code: fault?.code ?? "ETIMEDOUT" });
     }
   }
   config.timers?.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
@@ -178,10 +181,16 @@ export async function swarmHost(t: { after(cleanup: () => Promise<void>): void }
   const { serverId, workspaceId } = scope;
   const root = {
     id: "root", workspaceId, cwd: directory, status: "idle", provider: "codex", model: "main",
+    lastSettledTurnId: null as string | null,
     availableModes: modes, currentModeId: "plan", options: { auto_accept: false },
   };
   type Row = typeof root & SwarmCaller;
   const rows = new Map<string, Row>([[root.id, root]]);
+  const lastActivity = new Map<string, number>();
+  const opens: { id: string; trigger: "reload" | "message" | "startup" }[] = [];
+  const unreadable = new Set<string>();
+  let closeOnScan: Row | undefined;
+  const capabilities = { tools: true, disabledTools: [], workspaceManage: true, appendSystemPrompt: true, mcpServers: true };
   const [preset] = DEFAULT_TEAM_SETTINGS.presets;
   const settings = {
     ...DEFAULT_TEAM_SETTINGS,
@@ -213,6 +222,7 @@ export async function swarmHost(t: { after(cleanup: () => Promise<void>): void }
     refresh: readCatalog,
   };
   const options: SwarmRuntimeServiceOptions = {
+    getOpenSeq: id => rows.get(id)?.openSeq,
     directory: join(directory, "state"), homeDir: directory, getSettings: () => settings, isReady: () => true,
     getAgentCapabilities: () => ({ tools: true, disabledTools: [], limited: false, reasons: [], appendSystemPrompt: true }),
     catalogCache,
@@ -254,15 +264,28 @@ export async function swarmHost(t: { after(cleanup: () => Promise<void>): void }
       address: { serverId, agentId: id },
       async refresh() {
         await request("agents.refresh");
+        if (unreadable.delete(id)) throw Object.assign(new Error("Read timed out"), { code: "ETIMEDOUT" });
         return rows.has(id) ? { agent: rows.get(id) } : null;
+      },
+      async reload() {
+        await request("agents.reload");
+        await loadSession(id, "reload");
+        if (calls.get("agents.reload") !== 1 || !config.firstReload) return;
+        if (config.firstReload === "closeAgain") {
+          closeOnScan = rows.get(id);
+          return;
+        }
+        if (config.firstReload === "lostReplyAndRead") unreadable.add(id);
+        throw Object.assign(new Error("Reload timed out"), { code: "ETIMEDOUT" });
       },
       timeline: { async refetch(options?: TimelineRequest) {
         await request("timeline.refetch");
         const page = timelinePage(id, timeline.get(id) ?? [], projection, options);
         const actor = rows.get(id);
         if (!actor) return page;
-        const { provider, workspaceId, cwd, status } = actor;
-        return { ...page, agent: { id, provider, workspaceId, cwd, status, activeTurn: activeTurns.get(id) ?? null } };
+        const { provider, workspaceId, cwd, status, lastSettledTurnId } = actor;
+        return { ...page, agent: { id, provider, workspaceId, cwd, status, lastSettledTurnId,
+          activeTurn: activeTurns.get(id) ?? null } };
       } },
       queue: {
         async list() {
@@ -279,6 +302,10 @@ export async function swarmHost(t: { after(cleanup: () => Promise<void>): void }
         messageId: string; sourceAgentId: string; sourceAgentServerId?: string;
       }) {
         await request("agents.send");
+        const recipient = rows.get(id);
+        if (recipient?.status === "closed") await loadSession(id, "message");
+        if (recipient && id !== root.id && !lastActivity.has(id)) recipient.status = "running";
+        lastActivity.set(id, Date.now());
         notifications.push({ id: messageId, recipient: id });
         if (id === root.id) {
           sent.push(text);
@@ -299,6 +326,11 @@ export async function swarmHost(t: { after(cleanup: () => Promise<void>): void }
       page?: { cursor?: string; limit?: number }; cursor?: string; limit?: number;
     } = {}) {
       const start = Number(page?.cursor ?? cursor ?? 0);
+      if (!start && closeOnScan) {
+        const actor = closeOnScan;
+        closeOnScan = undefined;
+        await close(actor);
+      }
       if (!start) scans++;
       await request("agents.list");
       const size = Math.min(config.pageSize ?? rows.size, page?.limit ?? limit ?? rows.size);
@@ -331,6 +363,27 @@ export async function swarmHost(t: { after(cleanup: () => Promise<void>): void }
     },
   } as unknown as HostPaseoApi;
 
+  async function loadSession(id: string, trigger: "reload" | "message" | "startup") {
+    const actor = rows.get(id);
+    assert.ok(actor && actor.status === "closed" && !actor.archivedAt);
+    runtime.onAgentLifecycleOpened(paseo, actor.id, actor.labels, actor.metadata);
+    if (actor !== root) {
+      const auth = await runtime.authorizeOpenBefore(paseo, {
+        agentId: id, workspaceId: actor.workspaceId, cwd: actor.cwd, provider: actor.provider,
+        parentAgentId: actor.parentAgentId, labels: actor.labels, metadata: actor.metadata,
+        purpose: "interactive", reason: "resume", background: false,
+        capabilities,
+      }, { root, parent: root, maxDepth: 2 });
+      assert.ok(auth.authorized);
+    }
+    opens.push({ id, trigger });
+    // The host publishes the new session only after agent.open.before returns.
+    actor.openSeq = (actor.openSeq ?? 0) + 1;
+    await runtime.onAgentOpened(paseo, actor);
+    actor.status = "idle";
+    lastActivity.set(id, Date.now());
+  }
+
   async function createWorker(workspaceId: string, input: Create) {
     await request("agents.create");
     try {
@@ -344,12 +397,12 @@ export async function swarmHost(t: { after(cleanup: () => Promise<void>): void }
       const opening = { workspaceId, agentId: input.agentId!, provider: root.provider, cwd,
         labels: input.labels!, metadata: input.metadata!, purpose: "interactive" as const, reason: "create" as const,
         background: false, parentAgentId: root.id,
-        capabilities: { tools: true, disabledTools: [], workspaceManage: true, appendSystemPrompt: true, mcpServers: true } };
+        capabilities };
       const auth = await runtime.authorizeOpenBefore(paseo, opening, { root, parent: root, maxDepth: 2 });
       assert.ok(auth.authorized);
       assert.ok(await auth.recordTools?.());
       rows.set(opening.agentId, { ...root, workspaceId, cwd, id: opening.agentId, parentAgentId: root.id, title: input.title,
-        status: "running", model: createdModel(input) ?? root.model,
+        status: "idle", lastSettledTurnId: null, model: createdModel(input) ?? root.model,
         labels: input.labels, metadata: input.metadata });
       return ref(opening.agentId);
     } catch (error) {
@@ -376,6 +429,7 @@ export async function swarmHost(t: { after(cleanup: () => Promise<void>): void }
       }),
     })),
   });
+  const submit = (input: unknown) => runtime.planSwarm(paseo, root, input);
   const board = (input: unknown, caller: SwarmCaller = root) => runtime.executeBoardAction(paseo, caller, input);
   const start = async (count = 1, tasks = count) => {
     success(await plan(Math.min(tasks, MAX_SWARM_PLAN_BATCH), count));
@@ -410,21 +464,26 @@ export async function swarmHost(t: { after(cleanup: () => Promise<void>): void }
     });
     timeline.set(actor.id, entries);
   }
-  async function before(actor: Row, id: string) {
+  async function before(actor: Row, id: string, peer: boolean | Delivery = false) {
     actor.status = "running";
     activeTurns.set(actor.id, { turnId: id, startedAt: new Date().toISOString() });
-    await runtime.onAgentTurnBefore(paseo, actor, id);
-  }
-  async function after(actor: Row, id: string, outcome: "failed" | "completed" | "canceled",
-    tail = config.pluginRows ?? 0, peer: boolean | Delivery = false, text = "Done") {
-    actor.status = "idle";
-    if (activeTurns.get(actor.id)?.turnId === id) activeTurns.delete(actor.id);
+    // An accepted prompt is durable before the provider finishes the turn.
     const message = peer === true ? {
       id: "message-" + id, text: "Continue", sourceAgentId: actor === root ? agent().id : root.id, sourceAgentServerId: serverId,
     } : peer;
     appendTimeline(actor, message
       ? agentMessageItem(message.id, message.sourceAgentId, message.sourceAgentServerId, message.text)
       : { type: "user_message", text: "Continue" }, id);
+    await runtime.onAgentTurnBefore(paseo, actor, id);
+  }
+  async function after(actor: Row, id: string, outcome: "failed" | "completed" | "canceled",
+    tail = config.pluginRows ?? 0, text = "Done") {
+    actor.status = "idle";
+    if (activeTurns.get(actor.id)?.turnId === id) {
+      activeTurns.delete(actor.id);
+      actor.lastSettledTurnId = id;
+    }
+    lastActivity.set(actor.id, Date.now());
     if (outcome === "completed") appendTimeline(actor, { type: "assistant_message", text }, id);
     for (let i = 0; i < tail; i++) {
       appendTimeline(actor, { type: "plugin", id: id + "-" + i, pluginId: "other", kind: "status", version: 1, data: {} });
@@ -439,8 +498,8 @@ export async function swarmHost(t: { after(cleanup: () => Promise<void>): void }
   }
   async function complete(actor: Row, tail = config.pluginRows ?? 0, peer: boolean | Delivery = false, text = "Done") {
     const turnId = "resume-" + ++sequence;
-    await before(actor, turnId);
-    await after(actor, turnId, "completed", tail, peer, text);
+    await before(actor, turnId, peer);
+    await after(actor, turnId, "completed", tail, text);
   }
   async function consumeWake() {
     const [message] = queue.values();
@@ -453,21 +512,61 @@ export async function swarmHost(t: { after(cleanup: () => Promise<void>): void }
     store = openStore();
     runtime = new SwarmRuntimeService({ ...options, store });
     await store.ensureLoaded(serverId, root.id);
-    success(await board({ action: "read" }));
+    if (root.status === "closed") await runtime["recoverStartupPermissions"](paseo);
+    else success(await board({ action: "read" }));
   }
-  async function close(actor: Row) {
+  async function restart(resumeOnStartup = false) {
+    // A daemon crash loses the live hooks. prepareStartup repairs running
+    // records to closed before plugins see them, retaining the stored history.
+    const pending = [...rows.values()].filter(actor => actor !== root && actor.status === "running");
+    for (const actor of pending) actor.status = "closed";
+    activeTurns.clear();
+    await reload();
+    if (resumeOnStartup) {
+      // The host limits concurrent resume dispatches to four.
+      const queue = pending.values();
+      await Promise.all(Array.from({ length: Math.min(4, pending.length) }, async () => {
+        for (const actor of queue) {
+          if (actor.status !== "closed" || actor.archivedAt) continue;
+          await loadSession(actor.id, "startup");
+          await before(actor, "startup-" + ++sequence);
+        }
+      }));
+    }
+  }
+  async function seedClosedCursor() {
+    const { board, workerDispatchJobs } = state();
+    const job = workerDispatchJobs![0];
+    const key = swarmDeliveryKey({ ...board, agentId: job.preallocatedAgentId,
+      dispatchId: job.workerId, attempt: job.workerEpoch });
+    success(await store.mutateRoot(serverId, root.id, current => ({
+      deliveryState: { ...current.deliveryState, [key]: { ...initialSwarmDeliveryState(0), pausedReason: "closed" } },
+    })));
+  }
+  async function close(actor: Row, reason?: "archive" | "delete") {
     actor.status = "closed";
-    await runtime.onAgentEnded(paseo, actor);
+    activeTurns.delete(actor.id);
+    if (reason === "archive") actor.archivedAt = new Date().toISOString();
+    if (reason === "delete") rows.delete(actor.id);
+    await runtime.onAgentEnded(paseo, actor, reason === "archive");
   }
   async function reopen(actor: Row) {
     actor.status = "idle";
     actor.openSeq = (actor.openSeq ?? 0) + 1;
+    runtime.onAgentLifecycleOpened(paseo, actor.id, actor.labels, actor.metadata);
     await runtime.onAgentOpened(paseo, actor);
   }
   async function advance(ms: number) {
     assert.ok(config.timers, "Pass t.mock.timers to swarmHost before advancing time");
     config.timers.tick(ms);
     await runtime.flush();
+    if (config.idleRuntimeCleanup) {
+      // The fixture keeps the commander open and has only leaf workers.
+      for (const actor of rows.values()) {
+        if (actor !== root && actor.status === "idle" && !activeTurns.has(actor.id) &&
+            Date.now() - (lastActivity.get(actor.id) ?? Date.now()) >= 60 * 60_000) await close(actor);
+      }
+    }
   }
   const pauses = () => Object.values(state().deliveryState ?? {}).flatMap(c => c.pausedReason ? [c.pausedReason] : []);
   const alerts = () => sent.filter(text => text.includes("这一轮失败了"));
@@ -509,9 +608,13 @@ export async function swarmHost(t: { after(cleanup: () => Promise<void>): void }
     assert.deepEqual(failures, []);
   }
   return {
+    get runtime() { return runtime; }, paseo, settings,
     timeline: ref(root.id).timeline, appendTimeline,
     plan, start, snapshot, state, agent, root, board, before, after, pause, complete, consumeWake, pauses,
-    sent, alerts, creates, calls, notifications, reload, close, reopen, advance, verify, checkAlert,
+    sent, alerts, creates, calls, notifications, reload, restart, close, reopen, advance, verify, checkAlert, opens,
+    submit, enqueue, workspaces, seedClosedCursor, summary: () => runtime.getWorkspaceBoardSummary(paseo, root.id),
+    flushScheduler: () => runtime["scheduler"](paseo, serverId).flush(),
+    setConcurrency(count: number) { settings.swarmMode.targetConcurrency = count; },
     timeoutNext: (name: Endpoint) => timeouts.add(name),
     writes: () => writes, scans: () => scans, forced: () => forced,
   };

@@ -812,6 +812,31 @@ describe("SwarmGraph UI component & pure view-model (v0.20.0 Wave 3A)", () => {
     assert.equal(announcementFilterClicked, 1);
   });
 
+  it("lets the notes on the message counts wrap on a narrow screen", () => {
+    const { mod, harness } = createGraphTestEnvironment();
+    const tree = harness.render(mod.SwarmGraph, {
+      dashboard: makeProjection(),
+      currentWorkspaceId: "ws-main",
+      theme: TEST_THEME,
+    });
+
+    // A box in a row is as wide as all of its text on the web, unless it may shrink.
+    const isAroundNote = (node: RenderedChild): node is RenderedNode =>
+      collectText(node).includes("not lifetime totals");
+    let row = findByTestId(tree, "swarm-graph-toolbar")!;
+    let box = row.children.find(isAroundNote);
+    let boxesInRows = 0;
+    while (box && box.type !== "Text") {
+      if (flattenStyle(row.props.style).flexDirection === "row") {
+        assert.equal(flattenStyle(box.props.style).flexShrink, 1);
+        boxesInRows += 1;
+      }
+      row = box;
+      box = row.children.find(isAroundNote);
+    }
+    assert.equal(boxesInRows, 1);
+  });
+
   it("degrades cleanly on legacy servers using recentMessages and shows legacy notice", () => {
     const { mod, harness } = createGraphTestEnvironment();
     const recentMessages: WorkspaceSwarmMessageSummary[] = [

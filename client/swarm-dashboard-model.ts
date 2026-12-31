@@ -1,9 +1,9 @@
+import type { PluginHostSummary } from "@getpaseo/plugin/client";
 import type {
   SwarmBriefDecisionInput,
   SwarmChangesInput,
   SwarmChangesOutput,
   SwarmDashboardMember,
-  SwarmDashboardMessageRoute,
   SwarmDashboardProjectionV1,
   SwarmPoolDetailOutput,
   SwarmPoolProjection,
@@ -26,11 +26,7 @@ import type {
   SwarmDashboardPresenceRegistry,
   SwarmDashboardWindowRect,
 } from "./settings-layout-model.ts";
-import {
-  isSwarmBoardDefensivePrivateMessage,
-  isSwarmBoardPrivatePlaceholder,
-  type BoardMessageAudience,
-} from "./swarm-board-model.ts";
+import { isRedactedSwarmText } from "./swarm-board-model.ts";
 import { classifySwarmTaskGroup, type SwarmTaskGroupKey } from "./swarm-task-model.ts";
 
 export const SWARM_DASHBOARD_TABS = [
@@ -642,25 +638,13 @@ export interface SwarmTaskMessageLinkInfo {
   readonly latestMessageId: string;
 }
 
-function inferTaskMessageLegacyAudience(
-  msg: WorkspaceSwarmMessageSummary,
-): BoardMessageAudience {
-  if (msg.toAgentId?.trim()) return "direct";
-  if (msg.toRoleId?.trim()) return "role";
-  if (msg.toTaskId?.trim()) return "task";
-  if (msg.taskId?.trim()) return "scoped";
-  return "unknown";
-}
-
 /**
- * Indexes recent public, jumpable board messages by associated task ID
- * (`msg.taskId` and `msg.toTaskId`) so Overview task cards link straight to
- * Board filtered by that task and jump ONLY to the latest public message,
- * skipping private/directed/redacted messages (Wave 5B P1-5 / Wave 6B R2-3-P2-2).
+ * Indexes recent jumpable board messages by associated task ID (`msg.taskId` and
+ * `msg.toTaskId`) so Overview task cards link straight to Board filtered by that
+ * task and jump to the latest message. Redacted messages have nothing to jump to.
  */
 export function buildSwarmTaskMessageLinkMap(
   messages: readonly WorkspaceSwarmMessageSummary[] | null | undefined,
-  messageRoutes?: readonly SwarmDashboardMessageRoute[] | null,
 ): ReadonlyMap<string, SwarmTaskMessageLinkInfo> {
   const map = new Map<
     string,
@@ -668,15 +652,6 @@ export function buildSwarmTaskMessageLinkMap(
   >();
   if (!messages || messages.length === 0) {
     return new Map();
-  }
-  const routesById = new Map<string, SwarmDashboardMessageRoute>();
-  if (Array.isArray(messageRoutes)) {
-    for (const route of messageRoutes) {
-      const id = route.messageId?.trim();
-      if (id && !routesById.has(id)) {
-        routesById.set(id, route);
-      }
-    }
   }
   const record = (
     taskId: string | null | undefined,
@@ -701,18 +676,7 @@ export function buildSwarmTaskMessageLinkMap(
     }
   };
   for (const msg of messages) {
-    const trimmedMsgId = msg.messageId?.trim();
-    if (!trimmedMsgId) continue;
-    const route = routesById.get(trimmedMsgId) ?? null;
-    const audience: BoardMessageAudience = route
-      ? route.audience
-      : inferTaskMessageLegacyAudience(msg);
-    const isPrivate =
-      isSwarmBoardPrivatePlaceholder(msg.body) ||
-      isSwarmBoardDefensivePrivateMessage(msg, route, audience);
-    if (isPrivate) {
-      continue;
-    }
+    if (isRedactedSwarmText(msg.body)) continue;
     const sourceTaskId = msg.taskId?.trim() || null;
     const targetTaskId = msg.toTaskId?.trim() || null;
     if (sourceTaskId) {
@@ -759,6 +723,8 @@ export type SwarmDashboardSubscriptionStatus =
  * directory subscription status, and revocation state (R2-2-P2-1 / R2-2-P2-3).
  */
 export function resolveSwarmDashboardLiveBadge(input: {
+  /** The app's connection to the host of the dashboard. Undefined if it doesn't tell. */
+  readonly hostStatus?: PluginHostSummary["status"];
   readonly directoryRevoked: boolean;
   readonly needsResync: boolean;
   readonly subscriptionState: SwarmDashboardSubscriptionStatus;
@@ -774,6 +740,13 @@ export function resolveSwarmDashboardLiveBadge(input: {
 }): SwarmDashboardLiveBadgeState {
   if (input.directoryRevoked) {
     return { tone: "danger", labelKey: "dashboard.revokedBadge" };
+  }
+  // The subscriptions stay open when the app loses the host, and look as if all were well.
+  if (input.hostStatus === "offline" || input.hostStatus === "error") {
+    return { tone: "danger", labelKey: "dashboard.liveDisconnected" };
+  }
+  if (input.hostStatus === "connecting") {
+    return { tone: "warning", labelKey: "dashboard.liveReconnecting" };
   }
   if (input.needsResync) {
     return { tone: "danger", labelKey: "dashboard.liveStale" };
@@ -2049,6 +2022,51 @@ export function describePeerWakeSummary(
   }
   return /^\w+$/.test(summary) ? t("events.wakeDetail.unknown") : summary;
 }
+
+/** What each code says that the server writes where someone would explain a task. */
+const TASK_NOTE_BY_CODE = {
+  AWAITING_REVIEW: "awaitingReview",
+  DEPENDENCY_FAILED: "dependencyFailed",
+  WORKSPACE_RETIRED: "workspaceRetired",
+  INSUFFICIENT_PARTICIPANTS: "quorumMissed",
+  CLAIM_FAILED: "failed",
+  REJECTED: "rejected",
+  REASSIGNED: "reassigned",
+  CANCELLED: "cancelled",
+  DROPPED: "cancelled",
+  drop_task: "cancelled",
+} as const;
+
+type TaskNoteCode = keyof typeof TASK_NOTE_BY_CODE;
+
+export type SwarmTaskNoteKey =
+  `panel.taskNote.${(typeof TASK_NOTE_BY_CODE)[TaskNoteCode]}`;
+
+function isTaskNoteCode(note: string): note is TaskNoteCode {
+  return Object.hasOwn(TASK_NOTE_BY_CODE, note);
+}
+
+/**
+ * Puts a code into words that says why a task is held or closed, or why a participant
+ * left it. Any other note was written by someone and stays as it is.
+ */
+export function describeSwarmTaskNote(
+  note: string,
+  t: (key: SwarmTaskNoteKey) => string,
+): string {
+  return isTaskNoteCode(note)
+    ? t(`panel.taskNote.${TASK_NOTE_BY_CODE[note]}`)
+    : note;
+}
+
+export const SWARM_TASK_STATUS_LABEL_KEYS = {
+  pending: "dashboard.taskStatusPending",
+  claimed: "dashboard.taskStatusClaimed",
+  in_progress: "dashboard.taskStatusInProgress",
+  blocked: "dashboard.taskStatusBlocked",
+  done: "dashboard.taskStatusDone",
+  failed: "dashboard.taskStatusFailed",
+} as const satisfies Record<WorkspaceSwarmTaskSummary["status"], string>;
 
 export const SWARM_COLLAB_MESSAGE_KIND_LABEL_KEYS: Readonly<
   Record<

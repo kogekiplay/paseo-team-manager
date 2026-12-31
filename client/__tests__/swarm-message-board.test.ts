@@ -754,45 +754,42 @@ describe("SwarmMessageBoard rendering and interactions", () => {
     }
   });
 
-  it("hides private placeholder markers completely and never matches them via search", () => {
-    const messages: WorkspaceSwarmMessageSummary[] = [
-      makeMessage({
-        messageId: "message-5",
-        body: "[REDACTED]",
-      }),
-      makeMessage({
-        messageId: "message-6",
-        body: "[PRIVATE]",
-      }),
-    ];
+  it("says why a redacted message is hidden, and never finds it by its marker", () => {
+    for (const [resource, reason] of [
+      [EN_LOCALE, "Hidden because this message may contain a secret."],
+      [ZH_LOCALE, "这条消息可能含有密钥，正文已隐藏。"],
+    ] as const) {
+      const mounted = mountBoard({
+        messages: [
+          makeMessage({ messageId: "message-5", body: "[REDACTED]" }),
+          makeMessage({ messageId: "message-6", body: "Deploy with [PRIVATE] set" }),
+        ],
+        messageRoutes: [
+          makeRoute({ messageId: "message-5", revision: 5, audience: "scoped" }),
+          makeRoute({ messageId: "message-6", revision: 6, audience: "direct" }),
+        ],
+        theme: TEST_THEME,
+        t: makeTranslator(resource),
+      });
 
-    const mounted = mountBoard({
-      messages,
-      messageRoutes: [
-        makeRoute({ messageId: "message-5", revision: 5, audience: "direct" }),
-        makeRoute({ messageId: "message-6", revision: 6, audience: "direct" }),
-      ],
-      theme: TEST_THEME,
-    });
+      try {
+        assert.equal(
+          mounted.collectText(mounted.findByTestId("board-message-private-message-5")),
+          reason,
+        );
+        assert.equal(mounted.collectText().includes("[REDACTED]"), false);
+        assert.equal(mounted.findByTestId("board-message-private-message-6"), null);
+        assert.equal(
+          mounted.collectText(mounted.findByTestId("board-message-body-message-6")),
+          "Deploy with [PRIVATE] set",
+        );
 
-    try {
-      const fullText = mounted.collectText();
-      assert.equal(fullText.includes("[REDACTED]"), false);
-      assert.equal(fullText.includes("[PRIVATE]"), false);
-      assert.ok(mounted.findByTestId("board-message-private-message-5"));
-      assert.ok(mounted.findByTestId("board-message-private-message-6"));
-      assert.ok(
-        fullText.includes(
-          "Private or redacted message content is hidden in the dashboard.",
-        ),
-      );
-
-      // Searching for REDACTED returns 0 matches
-      const searchInput = mounted.findByTestId("swarm-message-board-search-input");
-      (searchInput!.props.onChangeText as (t: string) => void)("REDACTED");
-      assert.ok(mounted.findByTestId("swarm-message-board-empty-filtered"));
-    } finally {
-      mounted.unmount();
+        const searchInput = mounted.findByTestId("swarm-message-board-search-input");
+        (searchInput!.props.onChangeText as (t: string) => void)("REDACTED");
+        assert.ok(mounted.findByTestId("swarm-message-board-empty-filtered"));
+      } finally {
+        mounted.unmount();
+      }
     }
   });
 
@@ -1152,21 +1149,21 @@ describe("SwarmMessageBoard rendering and interactions", () => {
     }
   });
 
-  it("P1-3 & fail-closed navigability: renders #N to private message as plain text, blocks external jump without clearing filters, and refuses unknown agents", () => {
+  it("P1-3 & fail-closed navigability: renders #N to a redacted message as plain text, blocks external jump without clearing filters, and refuses unknown agents", () => {
     const openedAgents: string[] = [];
     const messages: WorkspaceSwarmMessageSummary[] = [
       makeMessage({
         messageId: "message-10",
         kind: "evidence",
         fromAgentId: "agent-unknown",
-        body: "Public note mentioning private #20 and public #10.",
+        body: "Note mentioning the redacted #20 and this one, #10.",
       }),
       makeMessage({
         messageId: "message-20",
         kind: "blocker",
         fromAgentId: "agent-known",
         toAgentId: "agent-unknown",
-        body: "LEAKED_SECRET_DIRECT_BODY",
+        body: "[REDACTED]",
       }),
     ];
     const routes: SwarmDashboardMessageRoute[] = [
@@ -1188,12 +1185,9 @@ describe("SwarmMessageBoard rendering and interactions", () => {
     });
 
     try {
-      // Defensive redaction: secret direct body never rendered
-      assert.equal(mounted.collectText().includes("LEAKED_SECRET_DIRECT_BODY"), false);
-
-      // #20 points to private message -> rendered as plain text (no Pressable button)
+      // #20 points to a redacted message -> rendered as plain text (no Pressable button)
       assert.equal(mounted.findByTestId("board-ref-message-message-10-20"), null);
-      // #10 points to public message -> remains clickable Pressable
+      // #10 points to a message with a text -> remains clickable Pressable
       assert.ok(mounted.findByTestId("board-ref-message-message-10-10"));
 
       // Unknown agent not present in navigableByAgentId is fail-closed (never calls onOpenAgent)
@@ -1202,7 +1196,7 @@ describe("SwarmMessageBoard rendering and interactions", () => {
       (unknownChip.props.onPress as () => void)();
       assert.deepEqual(openedAgents, []);
 
-      // Active filters (participant + kind) are preserved when an external jump targets private message #20
+      // Active filters (participant + kind) are preserved when an external jump targets redacted message #20
       const evidenceTab = mounted.findByTestId("board-filter-kind-evidence")!;
       (evidenceTab.props.onPress as () => void)();
       assert.equal(
@@ -1226,115 +1220,45 @@ describe("SwarmMessageBoard rendering and interactions", () => {
     }
   });
 
-  it("R2-3-P1-1 & #3: redacts scoped+toRoleId, unknown+route.toAgentIds, and legacy toTaskIds/toAgentIds/toRoleId/toTaskId, hides from search, blocks #N/messageId jumps preserving kind filter, and renders inline #N as plain text", () => {
-    const legacyTaskIdsMsg = {
-      ...makeMessage({
-        messageId: "message-33",
-        kind: "finding",
-        fromAgentId: "agent-b",
-        body: "SECRET_LEGACY_TASKIDS_BODY",
-      }),
-      toTaskIds: ["task-hidden"],
-    } as WorkspaceSwarmMessageSummary;
-
+  it("shows directed messages and contracts, links to them, and finds them by their text", () => {
     const messages: WorkspaceSwarmMessageSummary[] = [
-      makeMessage({
-        messageId: "message-30",
-        kind: "evidence",
-        fromAgentId: "agent-a",
-        body: "Public note referencing #31, #32, #33 and public #30.",
-      }),
-      makeMessage({
-        messageId: "message-31",
-        kind: "finding",
-        fromAgentId: "agent-b",
-        toRoleId: "reviewer",
-        taskId: "t-1",
-        body: "SECRET_SCOPED_ROLE_BODY",
-      }),
-      makeMessage({
-        messageId: "message-32",
-        kind: "finding",
-        fromAgentId: "agent-b",
-        body: "SECRET_UNKNOWN_ROUTE_AGENTS_BODY",
-      }),
-      legacyTaskIdsMsg,
+      makeMessage({ messageId: "message-30", body: "See #31, #32, #33, #34 and #35." }),
+      makeMessage({ messageId: "message-31", toAgentId: "agent-b", body: "Note to a member" }),
+      makeMessage({ messageId: "message-32", toRoleId: "reviewer", body: "Note to a role" }),
+      makeMessage({ messageId: "message-33", toTaskId: "t-1", body: "Note to a task" }),
+      makeMessage({ messageId: "message-34", kind: "contract", body: "Agreed fields" }),
+      makeMessage({ messageId: "message-35", body: "Agreed endpoint" }),
     ];
-    const routes: SwarmDashboardMessageRoute[] = [
-      makeRoute({ messageId: "message-30", revision: 30, audience: "announcement" }),
-      makeRoute({ messageId: "message-31", revision: 31, audience: "scoped", toAgentIds: [] }),
-      makeRoute({
-        messageId: "message-32",
-        revision: 32,
-        audience: "unknown",
-        toAgentIds: ["agent-c"],
-        recipientCount: 1,
-      }),
-    ];
-
     const mounted = mountBoard({
       messages,
-      messageRoutes: routes,
+      messageRoutes: [
+        makeRoute({ messageId: "message-31", revision: 31, toAgentIds: ["agent-b"], recipientCount: 1 }),
+        makeRoute({ messageId: "message-32", revision: 32, audience: "role" }),
+        makeRoute({ messageId: "message-33", revision: 33, audience: "task" }),
+        makeRoute({ messageId: "message-34", revision: 34, audience: "scoped" }),
+        makeRoute({ messageId: "message-35", revision: 35, audience: "scoped", contractKey: "api" }),
+      ],
       theme: TEST_THEME,
     });
 
     try {
-      const fullText = mounted.collectText();
-      for (const secret of [
-        "SECRET_SCOPED_ROLE_BODY",
-        "SECRET_UNKNOWN_ROUTE_AGENTS_BODY",
-        "SECRET_LEGACY_TASKIDS_BODY",
-      ]) {
-        assert.equal(fullText.includes(secret), false, `Secret leaked: ${secret}`);
-      }
-      assert.ok(mounted.findByTestId("board-message-private-message-31"));
-      assert.ok(mounted.findByTestId("board-message-private-message-32"));
-      assert.ok(mounted.findByTestId("board-message-private-message-33"));
-
-      // Inline #31, #32, #33 MUST be non-clickable plain text; #30 remains clickable
-      assert.equal(mounted.findByTestId("board-ref-message-message-30-31"), null);
-      assert.equal(mounted.findByTestId("board-ref-message-message-30-32"), null);
-      assert.equal(mounted.findByTestId("board-ref-message-message-30-33"), null);
-      assert.ok(mounted.findByTestId("board-ref-message-message-30-30"));
-
-      // Searching each secret returns 0 matches
-      const searchInput = mounted.findByTestId("swarm-message-board-search-input")!;
-      for (const secret of [
-        "SECRET_SCOPED_ROLE_BODY",
-        "SECRET_UNKNOWN_ROUTE_AGENTS_BODY",
-        "SECRET_LEGACY_TASKIDS_BODY",
-      ]) {
-        (searchInput.props.onChangeText as (t: string) => void)(secret);
-        assert.ok(mounted.findByTestId("swarm-message-board-empty-filtered"));
-      }
-      (searchInput.props.onChangeText as (t: string) => void)("");
-
-      // Active kind filter MUST be preserved on blocked #N and messageId jumps
-      (
-        mounted.findByTestId("board-filter-kind-evidence")!.props
-          .onPress as () => void
-      )();
-      let nonce = 1;
-      for (const req of [
-        { kind: "message" as const, revision: 31 },
-        { kind: "messageId" as const, messageId: "message-31" },
-        { kind: "message" as const, revision: 32 },
-        { kind: "messageId" as const, messageId: "message-32" },
-        { kind: "message" as const, revision: 33 },
-        { kind: "messageId" as const, messageId: "message-33" },
-      ]) {
-        mounted.rerender({ jumpRequest: { ...req, nonce: nonce++ } });
+      assert.deepEqual(mounted.findAllByTestIdPrefix("board-message-private-"), []);
+      const search = (query: string) =>
+        (mounted.findByTestId("swarm-message-board-search-input")!.props
+          .onChangeText as (text: string) => void)(query);
+      for (const { messageId, body } of messages.slice(1)) {
+        const [, revision] = messageId.split("-");
         assert.equal(
-          (
-            mounted.findByTestId("board-filter-kind-evidence")!.props
-              .accessibilityState as { selected?: boolean }
-          )?.selected,
-          true,
+          mounted.collectText(mounted.findByTestId(`board-message-body-${messageId}`)),
+          body,
         );
-        assert.equal(
-          mounted.findByTestId("swarm-message-board-jump-unfiltered-banner"),
-          null,
+        assert.ok(mounted.findByTestId(`board-ref-message-message-30-${revision}`));
+        search(body);
+        assert.deepEqual(
+          mounted.findAllByTestIdPrefix("board-message-card-").map((node) => node.props.testID),
+          [`board-message-card-${messageId}`],
         );
+        search("");
       }
     } finally {
       mounted.unmount();
@@ -1533,7 +1457,7 @@ describe("SwarmMessageBoard rendering and interactions", () => {
     }
   });
 
-  it("R3-3-P1-1 & R3-3-P2-1: redacts scoped route.contractKey in UI and classifies legacy commander announcements from SwarmDashboardPanel scopeKey", () => {
+  it("R3-3-P2-1: classifies legacy commander announcements from SwarmDashboardPanel scopeKey", () => {
     const scopeKey = JSON.stringify([
       "host-1",
       "ws-main",
@@ -1542,52 +1466,7 @@ describe("SwarmMessageBoard rendering and interactions", () => {
       1,
     ]);
 
-    // Part A: route.contractKey on scoped finding is defensively redacted in UI
-    const mountedV1 = mountBoard({
-      messages: [
-        makeMessage({
-          messageId: "message-50",
-          kind: "finding",
-          fromAgentId: "agent-a",
-          taskId: "t-1",
-          body: "SECRET_CONTRACT_SCOPED_UI_BODY",
-        }),
-        makeMessage({
-          messageId: "message-51",
-          kind: "evidence",
-          fromAgentId: "agent-a",
-          taskId: "t-1",
-          body: "Public check referring to #50.",
-        }),
-      ],
-      messageRoutes: [
-        makeRoute({
-          messageId: "message-50",
-          revision: 50,
-          audience: "scoped",
-          contractKey: "api.contract",
-        }),
-        makeRoute({
-          messageId: "message-51",
-          revision: 51,
-          audience: "scoped",
-        }),
-      ],
-      theme: TEST_THEME,
-    });
-
-    try {
-      assert.equal(
-        mountedV1.collectText().includes("SECRET_CONTRACT_SCOPED_UI_BODY"),
-        false,
-      );
-      assert.ok(mountedV1.findByTestId("board-message-private-message-50"));
-      assert.equal(mountedV1.findByTestId("board-ref-message-message-51-50"), null);
-    } finally {
-      mountedV1.unmount();
-    }
-
-    // Part B: Legacy server (no messageRoutes) with SwarmDashboardPanel 5-tuple scopeKey
+    // Legacy server (no messageRoutes) with SwarmDashboardPanel 5-tuple scopeKey
     // matches Graph @all announcement classification (1 announcement shown under scope="announcement").
     const mountedLegacy = mountBoard({
       messages: [
@@ -1640,14 +1519,14 @@ describe("SwarmMessageBoard rendering and interactions", () => {
     }
   });
 
-  it("R4-3-P1-1: private/redacted messages return 0 hits for contractKey, contractKey@v1, contractVersion, and #N search queries while public search still hits", () => {
+  it("R4-3-P1-1: redacted messages return 0 hits for contractKey, contractKey@v1, contractVersion, and #N search queries while other messages are still found", () => {
     const messages: WorkspaceSwarmMessageSummary[] = [
       makeMessage({
         messageId: "message-301",
         kind: "finding",
         fromAgentId: "agent-secret-sender",
         taskId: "api",
-        body: "LEAKED_SECRET_OPENAPI_CONTRACT",
+        body: "[REDACTED]",
       }),
       makeMessage({
         messageId: "message-303",
@@ -1679,7 +1558,7 @@ describe("SwarmMessageBoard rendering and interactions", () => {
     });
 
     try {
-      // With empty query, private placeholder #301 and public #303 both render
+      // With empty query, redacted #301 and #303 both render
       assert.ok(mounted.findByTestId("board-message-private-message-301"));
       assert.ok(mounted.findByTestId("board-message-card-message-303"));
 
@@ -1697,7 +1576,7 @@ describe("SwarmMessageBoard rendering and interactions", () => {
         assert.equal(
           mounted.findByTestId("board-message-card-message-301"),
           null,
-          `Query "${query}" must not match private message #301`,
+          `Query "${query}" must not match redacted message #301`,
         );
         assert.ok(
           mounted.findByTestId("swarm-message-board-empty-filtered"),
@@ -1705,7 +1584,7 @@ describe("SwarmMessageBoard rendering and interactions", () => {
         );
       }
 
-      // Public message search still hits normally
+      // The other message is still found
       (searchInput.props.onChangeText as (t: string) => void)("smoke check");
       assert.deepEqual(
         mounted
@@ -1721,7 +1600,7 @@ describe("SwarmMessageBoard rendering and interactions", () => {
         ["board-message-card-message-303"],
       );
 
-      // Clearing query restores private placeholder card under empty query
+      // Clearing query restores the card of the redacted message
       (searchInput.props.onChangeText as (t: string) => void)("");
       assert.ok(mounted.findByTestId("board-message-private-message-301"));
       assert.ok(mounted.findByTestId("board-message-card-message-303"));
@@ -2153,6 +2032,175 @@ describe("SwarmMessageBoard cards that stay mounted", () => {
     assert.equal(renderer.renders.get("SwarmMessageCard"), undefined);
     mounted.rerender({ jumpRequest: { kind: "message", revision: 10, nonce: 1 } });
     assert.deepEqual(offsets, [150]);
+  });
+});
+
+describe("SwarmMessageBoard long messages", () => {
+  const byLength = "字".repeat(301);
+  const byLines = Array.from({ length: 7 }, (_, index) => `Step ${index + 1}`).join("\n");
+  const messages = [
+    makeMessage({ messageId: "message-1", body: byLength }),
+    makeMessage({ messageId: "message-2", body: byLines }),
+    makeMessage({ messageId: "message-3", body: "字".repeat(300) }),
+    makeMessage({ messageId: "message-4", body: byLines.slice(0, byLines.lastIndexOf("\n")) }),
+  ];
+  const props: SwarmMessageBoardProps = {
+    messages,
+    messageRoutes: messages.map(({ messageId }, index) =>
+      makeRoute({ messageId, revision: index + 1, audience: "scoped" }),
+    ),
+    theme: TEST_THEME,
+  };
+
+  const get = (mounted: MountedBoard, testID: string): VNode => {
+    const node = mounted.findByTestId(testID);
+    assert.ok(node, `Missing node ${testID}`);
+    return node;
+  };
+  const toggle = (mounted: MountedBoard, revision: number) =>
+    (get(mounted, `board-message-toggle-message-${revision}`).props.onPress as () => void)();
+  const search = (mounted: MountedBoard, query: string) =>
+    (get(mounted, "swarm-message-board-search-input").props.onChangeText as (
+      text: string,
+    ) => void)(query);
+  const fireLayout = (mounted: MountedBoard, testID: string, y: number, height?: number) =>
+    (get(mounted, testID).props.onLayout as (event: unknown) => void)({
+      nativeEvent: { layout: { y, height } },
+    });
+  /** By message, how many lines it may take and what its button says. */
+  const readBodies = (mounted: MountedBoard) =>
+    messages.map(({ messageId, body }) => {
+      const text = get(mounted, `board-message-body-${messageId}`);
+      assert.equal(mounted.collectText(text), body);
+      const button = mounted.findByTestId(`board-message-toggle-${messageId}`);
+      return [text.props.numberOfLines ?? "all", button && mounted.collectText(button)];
+    });
+
+  it("starts with six lines, and opens and closes each message on its own", () => {
+    for (const [resource, more, less] of [
+      [EN_LOCALE, "Show more", "Show less"],
+      [ZH_LOCALE, "展开", "收起"],
+    ] as const) {
+      const mounted = mountBoard({ ...props, t: makeTranslator(resource) });
+      try {
+        const collapsed = [[6, more], [6, more], ["all", null], ["all", null]];
+        assert.deepEqual(readBodies(mounted), collapsed);
+        toggle(mounted, 2);
+        assert.deepEqual(readBodies(mounted), [[6, more], ["all", less], ...collapsed.slice(2)]);
+        toggle(mounted, 2);
+        assert.deepEqual(readBodies(mounted), collapsed);
+      } finally {
+        mounted.unmount();
+      }
+    }
+  });
+
+  it("keeps a message open through updates, and closes it with the run", () => {
+    const mounted = mountBoard({ ...props, scopeKey: "run-1" });
+    try {
+      toggle(mounted, 1);
+      const opened = readBodies(mounted);
+      assert.deepEqual(opened[0], ["all", "Show less"]);
+
+      mounted.rerender({
+        messages: [
+          ...messages.map((message) => ({ ...message })),
+          makeMessage({ messageId: "message-5" }),
+        ],
+      });
+      assert.ok(mounted.findByTestId("board-message-card-message-5"));
+      assert.deepEqual(readBodies(mounted), opened);
+
+      mounted.rerender({ scopeKey: "run-2" });
+      assert.deepEqual(readBodies(mounted)[0], [6, "Show more"]);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("shows every message in full during a search, and draws only the long ones again", () => {
+    const mounted = mountBoard(props);
+    try {
+      toggle(mounted, 2);
+      const before = readBodies(mounted);
+      for (const [query, expected] of [
+        // Every one of them is from the commander.
+        ["commander", messages.map(() => ["all", null])],
+        ["  ", before],
+      ] as const) {
+        renderer.renders.clear();
+        search(mounted, query);
+        assert.deepEqual(readBodies(mounted), expected);
+        assert.equal(renderer.renders.get("SwarmMessageCard"), 2);
+      }
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("stays where it is when a message opens, and measures the messages below it again", () => {
+    const scrolls: number[] = [];
+    const mounted = mountBoard({
+      ...props,
+      scrollable: false,
+      onRequestExternalScroll: (offsetY) => {
+        scrolls.push(offsetY);
+        return true;
+      },
+    });
+    let nonce = 0;
+    const jumpToThird = () => {
+      nonce += 1;
+      mounted.rerender({ jumpRequest: { kind: "message", revision: 3, nonce } });
+    };
+    try {
+      fireLayout(mounted, "swarm-message-board-list", 100);
+      fireLayout(mounted, "board-message-card-message-3", 316);
+      jumpToThird();
+      assert.deepEqual(scrolls, [400]);
+
+      const third = 316;
+      for (const [change, y] of [
+        [() => toggle(mounted, 1), third + 200],
+        [() => toggle(mounted, 1), third],
+        [() => search(mounted, "commander"), third + 300],
+        [() => search(mounted, ""), third],
+      ] as const) {
+        const before = scrolls.length;
+        change();
+        assert.equal(scrolls.length, before);
+
+        // The third message has moved, so the page waits to hear where it is now.
+        jumpToThird();
+        assert.equal(scrolls.length, before);
+        fireLayout(mounted, "swarm-message-board-list", 100);
+        fireLayout(mounted, "board-message-card-message-3", y);
+        assert.deepEqual(scrolls.slice(before), [100 + y - 16]);
+      }
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("has nothing to open where six lines hold the whole text", () => {
+    const mounted = mountBoard(props);
+    try {
+      // The height of the text, with the system's text size at 100% and below.
+      for (const [height, fontScale, label] of [
+        [54, 1, null],
+        [90, 1, null],
+        [108, 1, "Show more"],
+        [86, 0.8, "Show more"],
+        [72, 0.8, null],
+      ] as const) {
+        renderer.state.fontScale = fontScale;
+        fireLayout(mounted, "board-message-body-message-1", 0, height);
+        assert.deepEqual(readBodies(mounted)[0], [6, label], `${height} px`);
+      }
+    } finally {
+      renderer.state.fontScale = 1;
+      mounted.unmount();
+    }
   });
 });
 

@@ -665,15 +665,14 @@ function parseRgbChannel(token: Str): number | null {
   return num;
 }
 
-function parseAlphaToken(token: Str): Bool {
+/** Returns a share of 1. */
+function parseAlphaToken(token: Str): number | null {
   const trimmed = token.trim();
-  if (!trimmed) return false;
-  if (trimmed.endsWith("%")) {
-    const pct = Number(trimmed.slice(0, -1));
-    return Number.isFinite(pct) && pct >= 0 && pct <= 100;
-  }
-  const num = Number(trimmed);
-  return Number.isFinite(num) && num >= 0 && num <= 1;
+  if (!trimmed) return null;
+  const share = trimmed.endsWith("%")
+    ? Number(trimmed.slice(0, -1)) / 100
+    : Number(trimmed);
+  return Number.isFinite(share) && share >= 0 && share <= 1 ? share : null;
 }
 
 function parseHueDegrees(token: Str): number | null {
@@ -738,9 +737,15 @@ function hslToRgb(
   ];
 }
 
-function parseCssColorToRgb(
-  color: Str,
-): readonly [number, number, number] | null {
+/** The channels go from 0 to 255, and alpha from 0 to 1. */
+export type RgbaColor = readonly [
+  red: number,
+  green: number,
+  blue: number,
+  alpha: number,
+];
+
+export function parseCssColor(color: Str): RgbaColor | null {
   const trimmed = color.trim();
   if (!trimmed) return null;
 
@@ -752,6 +757,7 @@ function parseCssColorToRgb(
         Number.parseInt(hex[0] + hex[0], 16),
         Number.parseInt(hex[1] + hex[1], 16),
         Number.parseInt(hex[2] + hex[2], 16),
+        hex.length === 4 ? Number.parseInt(hex[3] + hex[3], 16) / 255 : 1,
       ];
     }
     if (hex.length === 6 || hex.length === 8) {
@@ -759,6 +765,7 @@ function parseCssColorToRgb(
         Number.parseInt(hex.slice(0, 2), 16),
         Number.parseInt(hex.slice(2, 4), 16),
         Number.parseInt(hex.slice(4, 6), 16),
+        hex.length === 8 ? Number.parseInt(hex.slice(6), 16) / 255 : 1,
       ];
     }
     return null;
@@ -788,26 +795,25 @@ function parseCssColorToRgb(
     if (slashParts.length === 2) alphaToken = slashParts[1];
   }
 
-  if (alphaToken !== null && !parseAlphaToken(alphaToken)) {
-    return null;
-  }
+  const alpha = alphaToken === null ? 1 : parseAlphaToken(alphaToken);
+  if (alpha === null) return null;
 
   if (fnName === "rgb" || fnName === "rgba") {
     const r = parseRgbChannel(parts[0]);
     const g = parseRgbChannel(parts[1]);
     const b = parseRgbChannel(parts[2]);
     if (r === null || g === null || b === null) return null;
-    return [r, g, b];
+    return [r, g, b, alpha];
   }
 
   const h = parseHueDegrees(parts[0]);
   const s = parsePercentToken(parts[1]);
   const l = parsePercentToken(parts[2]);
   if (h === null || s === null || l === null) return null;
-  return hslToRgb(h, s, l);
+  return [...hslToRgb(h, s, l), alpha];
 }
 
-function computeColorLuminance(rgb: readonly [number, number, number]): number {
+function computeColorLuminance(rgb: RgbaColor): number {
   return (rgb[0] * 299 + rgb[1] * 587 + rgb[2] * 114) / 1000;
 }
 
@@ -815,11 +821,11 @@ export function isDarkSurfaceColor(
   color: Str,
   foregroundColor?: Str | null,
 ): Bool {
-  const surfaceRgb = parseCssColorToRgb(color);
+  const surfaceRgb = parseCssColor(color);
   if (!surfaceRgb) return false;
   const surfaceLum = computeColorLuminance(surfaceRgb);
   if (typeof foregroundColor === "string" && foregroundColor.trim()) {
-    const fgRgb = parseCssColorToRgb(foregroundColor);
+    const fgRgb = parseCssColor(foregroundColor);
     if (fgRgb) {
       return surfaceLum < computeColorLuminance(fgRgb);
     }

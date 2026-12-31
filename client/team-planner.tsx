@@ -35,6 +35,7 @@ import {
   type TeamPreset,
   type TeamSettingsValues,
 } from "../shared/settings.ts";
+import { getAccentTextColor } from "./accent-text.ts";
 import { messages } from "./messages.ts";
 import type { AppendTeamPresetResult } from "./settings-store.ts";
 import {
@@ -360,7 +361,7 @@ export function TeamPlanner({
         },
         requestIdBadge: {
           fontSize: 10,
-          color: theme.colors.accent,
+          color: getAccentTextColor(theme.colors, [theme.colors.surface1]),
           fontFamily: "monospace",
         },
         stageHint: {
@@ -382,7 +383,7 @@ export function TeamPlanner({
         },
         modelPillText: {
           fontSize: 10,
-          color: theme.colors.accent,
+          color: getAccentTextColor(theme.colors, [theme.colors.surface2]),
         },
         promptBox: {
           padding: 10,
@@ -546,7 +547,7 @@ export function TeamPlanner({
           color: theme.colors.foreground,
         },
         toggleChipTextSelected: {
-          color: theme.colors.accent,
+          color: getAccentTextColor(theme.colors, [theme.colors.surface0]),
           fontWeight: "600",
         },
         stepperRow: {

@@ -38,6 +38,11 @@ interface ArchiveOptions {
 
 export type ArchiveReason = "closed" | "surplus-idle" | "superseded-provider";
 
+export function keepIdlePoolWorker(status: string, mode: ArchiveOptions["mode"], flags: Partial<SubagentHygieneCandidate>) {
+  return (status === "idle" || (mode === "auto" && status === "closed")) &&
+    flags.isSwarmPoolWorker && flags.swarmWorkerState === "idle" && flags.swarmPoolKeepIdle && !flags.swarmPoolRetireRequested;
+}
+
 function syncRank({ syncStatus }: SubagentHygieneCandidate) {
   if (syncStatus == null || syncStatus === "in-sync") return 0;
   return syncStatus === "update-in-place" ? 1 : 2;
@@ -66,8 +71,7 @@ export function selectSubagentsToArchive({
     const { agentId, status, workspaceId } = agent;
     if (agent.archivedAt || agent.background) continue;
     // Desired pool workers have their own slots outside the ordinary per-role warm limit.
-    const keepPoolIdle = status === "idle" && agent.isSwarmPoolWorker && agent.swarmWorkerState === "idle"
-      && agent.swarmPoolKeepIdle && !agent.swarmPoolRetireRequested;
+    const keepPoolIdle = keepIdlePoolWorker(status, mode, agent);
     const protectedFromArchive = agent.protectedFromParentArchive || agent.hasLiveChildren
       || agent.hasActiveSwarmTask || agent.hasPendingSwarmReservation || agent.hasActiveSwarmClaim || keepPoolIdle;
     if (protectedFromArchive) skippedProtectedIds.push(agentId);

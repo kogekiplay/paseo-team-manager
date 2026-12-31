@@ -7,6 +7,7 @@
     "cwd": "/workspace",
     "workspaceId": "main",
     "status": "idle",
+    "lastSettledTurnId": "turn",
     "activeTurn": null
   },
   "direction": "after",

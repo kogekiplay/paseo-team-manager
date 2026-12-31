@@ -2822,6 +2822,18 @@ async function stagedDispatch(t: TestContext) {
   return context;
 }
 
+test("commander cleanup retains staged dispatches and their leases until archive", async t => {
+  const { runtime, paseo, rows, state } = await stagedDispatch(t);
+  const { dispatchJobs, reservations } = state();
+  rows[0] = { ...root, status: "closed" };
+  await runtime.onAgentEnded(paseo, { id: root.id });
+  assert.deepEqual(state().dispatchJobs, dispatchJobs);
+  assert.deepEqual(state().reservations, reservations);
+  await runtime.onAgentEnded(paseo, { id: root.id }, true);
+  assert.equal(state().dispatchJobs?.[0].phase, "cancelled");
+  assert.equal(state().reservations[0].status, "released");
+});
+
 test("direct cold loadRun schedules the active dispatch lease without a view", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const { env, runtime, paseo, options } = await stagedDispatch(t);

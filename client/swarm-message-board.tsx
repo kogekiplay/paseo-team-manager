@@ -23,6 +23,7 @@ import type {
   SwarmRoleKind,
   WorkspaceSwarmMessageSummary,
 } from "../shared/contracts.ts";
+import { getAccentTextColor } from "./accent-text.ts";
 import { compareBy, compareProps } from "./stable-data.ts";
 import { useStableCallback, useStableMemo } from "./stable-hooks.ts";
 import {
@@ -142,7 +143,7 @@ export interface SwarmMessageBoardProps {
   readonly messages: readonly WorkspaceSwarmMessageSummary[];
   /** Multi-recipient routes from dashboard v1 projection (null/undefined on legacy servers). */
   readonly messageRoutes?: readonly SwarmDashboardMessageRoute[] | null;
-  /** Current board tasks used to recognize explicit task references in public body text. */
+  /** Current board tasks used to recognize explicit task references in body text. */
   readonly tasks?: readonly BoardTask[] | null;
   /**
    * The run's worker pool, from the activity store's snapshot. Turns on the participant
@@ -283,6 +284,15 @@ function parseRootCommanderIdFromScopeKey(
   return null;
 }
 
+function toggleId(
+  ids: ReadonlySet<string>,
+  id: string,
+): ReadonlySet<string> {
+  const next = new Set(ids);
+  if (!next.delete(id)) next.add(id);
+  return next;
+}
+
 function pruneCardOffsetsForVisibleOrderChange(
   cache: Map<string, number>,
   prevIds: readonly string[],
@@ -329,6 +339,11 @@ function isAgentNavigable(
 }
 
 function createStyles(theme: PluginTheme, compact: boolean) {
+  const selectedTint = `${theme.colors.accent}1C`;
+  const bannerTint = `${theme.colors.accent}14`;
+  const warningTint = `${theme.colors.statusWarning}14`;
+  const buttonTint = `${theme.colors.accent}1A`;
+
   return StyleSheet.create({
     root: {
       flex: 1,
@@ -395,7 +410,7 @@ function createStyles(theme: PluginTheme, compact: boolean) {
     },
     filterPillActive: {
       borderColor: `${theme.colors.accent}70`,
-      backgroundColor: `${theme.colors.accent}1C`,
+      backgroundColor: selectedTint,
     },
     filterPillText: {
       color: theme.colors.foregroundMuted,
@@ -403,7 +418,10 @@ function createStyles(theme: PluginTheme, compact: boolean) {
       fontWeight: "600",
     },
     filterPillTextActive: {
-      color: theme.colors.accent,
+      color: getAccentTextColor(theme.colors, [
+        theme.colors.surface1,
+        selectedTint,
+      ]),
       fontSize: 11,
       fontWeight: "700",
     },
@@ -451,10 +469,13 @@ function createStyles(theme: PluginTheme, compact: boolean) {
       borderRadius: 999,
       borderWidth: 1,
       borderColor: `${theme.colors.accent}55`,
-      backgroundColor: `${theme.colors.accent}14`,
+      backgroundColor: bannerTint,
     },
     activeChipText: {
-      color: theme.colors.accent,
+      color: getAccentTextColor(theme.colors, [
+        theme.colors.surface1,
+        bannerTint,
+      ]),
       fontSize: 10.5,
       fontWeight: "600",
     },
@@ -489,11 +510,11 @@ function createStyles(theme: PluginTheme, compact: boolean) {
     },
     noticeBannerAccent: {
       borderColor: `${theme.colors.accent}55`,
-      backgroundColor: `${theme.colors.accent}14`,
+      backgroundColor: bannerTint,
     },
     noticeBannerWarning: {
       borderColor: `${theme.colors.statusWarning}55`,
-      backgroundColor: `${theme.colors.statusWarning}14`,
+      backgroundColor: warningTint,
     },
     noticeContentRow: {
       flexDirection: "row",
@@ -519,10 +540,15 @@ function createStyles(theme: PluginTheme, compact: boolean) {
       borderRadius: 999,
       borderWidth: 1,
       borderColor: `${theme.colors.accent}60`,
-      backgroundColor: `${theme.colors.accent}1A`,
+      backgroundColor: buttonTint,
     },
     bannerActionText: {
-      color: theme.colors.accent,
+      color: getAccentTextColor(
+        theme.colors,
+        [theme.colors.surface0, bannerTint, buttonTint],
+        [theme.colors.surface0, warningTint, buttonTint],
+        [theme.colors.surface1, buttonTint],
+      ),
       fontSize: 11,
       fontWeight: "700",
     },
@@ -574,7 +600,7 @@ function createStyles(theme: PluginTheme, compact: boolean) {
       backgroundColor: theme.colors.surface1,
     },
     olderFooterText: {
-      color: theme.colors.accent,
+      color: getAccentTextColor(theme.colors, [theme.colors.surface1]),
       fontSize: 12,
       fontWeight: "600",
     },
@@ -677,6 +703,10 @@ export const SwarmMessageBoard = memo(function SwarmMessageBoard({
   const [expandedRecipientIds, setExpandedRecipientIds] = useState<
     ReadonlySet<string>
   >(() => new Set());
+  /** The long messages shown in full, by ID so that they stay open through updates. */
+  const [expandedBodyIds, setExpandedBodyIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
   const [highlightState, setHighlightState] =
     useState<BoardMessageHighlightState>(INITIAL_BOARD_MESSAGE_HIGHLIGHT_STATE);
   const [jumpBanner, setJumpBanner] = useState<JumpFeedbackBanner | null>(null);
@@ -775,6 +805,7 @@ export const SwarmMessageBoard = memo(function SwarmMessageBoard({
     setHighlightState(INITIAL_BOARD_MESSAGE_HIGHLIGHT_STATE);
     setJumpBanner(null);
     setExpandedRecipientIds(new Set());
+    setExpandedBodyIds(new Set());
     setSuppressedFocusMemberId(null);
     listLayoutEpochRef.current += 1;
     cardLayoutVersionRef.current += 1;
@@ -881,6 +912,8 @@ export const SwarmMessageBoard = memo(function SwarmMessageBoard({
     rawSearchQuery.trim().length > SWARM_BOARD_SEARCH_MAX_LENGTH;
 
   const hasActiveFilters = activeFilterCount > 0;
+  // A search shows each message in full, or it could find one without showing why.
+  const isSearching = filterResult.normalizedQuery.length > 0;
 
   const hasPool = pool != null;
   const selectedParticipantIds =
@@ -914,7 +947,8 @@ export const SwarmMessageBoard = memo(function SwarmMessageBoard({
   ]);
   const showParticipantFilter = participantOptions.length > 0;
 
-  // Axis 1: Full geometry reset (scope/layoutMode/scrollable/empty/revoked or list unmount).
+  // Axis 1: Full geometry reset (scope/layoutMode/scrollable/empty/revoked, list unmount, or
+  // a search that opens or closes the long messages).
   const fullResetSignature = useMemo(
     () =>
       [
@@ -924,10 +958,12 @@ export const SwarmMessageBoard = memo(function SwarmMessageBoard({
         directoryRevoked ? "1" : "0",
         emptyRun ? "1" : "0",
         visibleMessageIds.length > 0 ? "1" : "0",
+        isSearching ? "1" : "0",
       ].join("|"),
     [
       directoryRevoked,
       emptyRun,
+      isSearching,
       layoutMode,
       normalizedScopeKey,
       scrollable,
@@ -1486,26 +1522,24 @@ export const SwarmMessageBoard = memo(function SwarmMessageBoard({
     },
   );
 
-  const toggleExpandedRecipients = useStableCallback((messageId: string) => {
+  /** For a card that is about to grow or shrink, which moves the ones below it. */
+  const forgetCardOffsetsBelow = (messageId: string) => {
     const idx = visibleMessageIds.indexOf(messageId);
-    if (idx >= 0) {
-      cardLayoutVersionRef.current += 1;
-      for (let i = idx + 1; i < visibleMessageIds.length; i += 1) {
-        const id = visibleMessageIds[i];
-        if (id !== undefined) {
-          cardOffsetYRef.current.delete(id);
-        }
-      }
+    if (idx < 0) return;
+    cardLayoutVersionRef.current += 1;
+    for (const id of visibleMessageIds.slice(idx + 1)) {
+      cardOffsetYRef.current.delete(id);
     }
-    setExpandedRecipientIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(messageId)) {
-        next.delete(messageId);
-      } else {
-        next.add(messageId);
-      }
-      return next;
-    });
+  };
+
+  const toggleExpandedRecipients = useStableCallback((messageId: string) => {
+    forgetCardOffsetsBelow(messageId);
+    setExpandedRecipientIds((prev) => toggleId(prev, messageId));
+  });
+
+  const toggleExpandedBody = useStableCallback((messageId: string) => {
+    forgetCardOffsetsBelow(messageId);
+    setExpandedBodyIds((prev) => toggleId(prev, messageId));
   });
 
   const handleJumpToMessage = useStableCallback((revision: number) =>
@@ -1601,9 +1635,7 @@ export const SwarmMessageBoard = memo(function SwarmMessageBoard({
             token.kind === "message"
               ? index.byRevision.get(token.revision)
               : undefined;
-          return target?.isPrivate || target?.isPrivatePlaceholder
-            ? { kind: "text", raw: token.raw }
-            : token;
+          return target?.isRedacted ? { kind: "text", raw: token.raw } : token;
         }),
         openableAgentIds: onOpenAgent
           ? entry.participantAgentIds.filter((agentId) =>
@@ -2143,6 +2175,13 @@ export const SwarmMessageBoard = memo(function SwarmMessageBoard({
               card={card}
               isHighlighted={highlightState.messageId === card.messageId}
               isExpanded={expandedRecipientIds.has(card.messageId)}
+              bodyView={
+                isSearching || !card.presentation.isLongBody
+                  ? "whole"
+                  : expandedBodyIds.has(card.messageId)
+                    ? "expanded"
+                    : "collapsed"
+              }
               theme={theme}
               styles={cardStyles}
               t={customTranslate}
@@ -2150,6 +2189,7 @@ export const SwarmMessageBoard = memo(function SwarmMessageBoard({
               onCardLayout={handleCardLayout}
               onPressParticipant={handleParticipantPress}
               onToggleRecipients={toggleExpandedRecipients}
+              onToggleBody={toggleExpandedBody}
               onJumpToMessage={handleJumpToMessage}
               onJumpToTask={onJumpToTask}
               onJumpToContract={onJumpToContract}

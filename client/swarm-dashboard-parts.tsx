@@ -2,6 +2,7 @@ import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { memo } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
+import { getAccentTextColor, getMarkedTextStyle } from "./accent-text.ts";
 import type { SwarmDashboardLayoutMode } from "./swarm-dashboard-model.ts";
 
 type PluginTheme = PluginSurfaceProps["theme"];
@@ -13,6 +14,9 @@ export function createDashboardStyles(
   { colors }: PluginTheme,
   layoutMode: SwarmDashboardLayoutMode,
 ) {
+  const pillTint = `${colors.accent}18`;
+  const selectedTint = `${colors.accent}20`;
+
   return StyleSheet.create({
     screen: {
       flex: 1,
@@ -108,7 +112,7 @@ export function createDashboardStyles(
     },
     pillAccent: {
       borderColor: `${colors.accent}48`,
-      backgroundColor: `${colors.accent}18`,
+      backgroundColor: pillTint,
     },
     pillSuccess: {
       borderColor: `${colors.statusSuccess}48`,
@@ -128,7 +132,11 @@ export function createDashboardStyles(
       fontWeight: "600",
     },
     pillTextAccent: {
-      color: colors.accent,
+      color: getAccentTextColor(
+        colors,
+        [colors.surface0, pillTint],
+        [colors.surface1, pillTint],
+      ),
       fontSize: 11,
       fontWeight: "600",
     },
@@ -221,7 +229,7 @@ export function createDashboardStyles(
       fontWeight: "600",
     },
     underlineTabTextActive: {
-      color: colors.accent,
+      color: getAccentTextColor(colors, [colors.surface1]),
       fontWeight: "700",
     },
     noticeBanner: {
@@ -345,7 +353,12 @@ export function createDashboardStyles(
     },
     filterPillActive: {
       borderColor: colors.accent,
-      backgroundColor: `${colors.accent}20`,
+      backgroundColor: selectedTint,
+    },
+    filterPillTextActive: {
+      fontSize: 11,
+      fontWeight: "600",
+      ...getMarkedTextStyle(colors, "bold", [colors.surface0, selectedTint]),
     },
     columnsGrid: {
       flexDirection: layoutMode === "narrow" ? "column" : "row",

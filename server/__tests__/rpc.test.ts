@@ -2072,6 +2072,66 @@ test("host identity, local Root and workspace checks reject spoofed pool writes 
   assert.partialDeepStrictEqual(await read({ ...scope, taskId: "work" }, { paseo }), { ok: false, code: "TASK_NOT_FOUND" });
 });
 
+test("sleeping dashboard reads and unauthorized writes never load a commander", async t => {
+  const { values, runtime, root, rows, paseo, store } = await swarmRpcFixture(t);
+  const original = paseo.agents.ref;
+  const reload = t.mock.fn(async () => {
+    rows[0] = root;
+    await runtime.onAgentOpened(paseo, root);
+  });
+  t.mock.method(paseo.agents, "ref", (id: string) => ({ ...original(id), reload }));
+  const handlers = registeredHandlers(undefined, undefined, () => values, undefined, runtime, undefined, paseo);
+  t.after(() => handlers.services.dispose());
+  const owner = { paseo, account: poolOwner };
+  const scope = { workspaceId: root.workspaceId, rootCommanderId: root.id };
+  const write = handlers.get(mutateSwarmPoolRpc.name)!;
+  const enqueue = { ...scope, action: "enqueue", operationId: "first", expectedVersion: 0, pool: [],
+    tasks: [{ taskId: "work", roleId: "backend", title: "Review", goal: "Check implementation" }] };
+  assert.partialDeepStrictEqual(await write(enqueue, owner), { ok: true });
+  const state = store.getState("local", root.id)!;
+  const { runId, generation } = state.board;
+  const task = { ...scope, runId, generation, taskId: "work" };
+  const update = { ...task, action: "reprioritize", priority: 7, operationId: "edit", expectedVersion: 1 };
+  const sleeping = { ...root, status: "closed" as const };
+  rows[0] = sleeping;
+  await runtime.onAgentEnded(paseo, sleeping);
+  assert.partialDeepStrictEqual(await handlers.get(getSwarmPoolDetailRpc.name)!(task, owner), { ok: true });
+  assert.partialDeepStrictEqual(await handlers.get(getSwarmBoardDetailRpc.name)!({ ...scope, dashboardVersion: 1 }, owner),
+    { ok: true, found: true });
+  const panel = getWorkspaceTeamStateRpc.output.parse(await handlers.get(getWorkspaceTeamStateRpc.name)!({
+    workspaceId: root.workspaceId, agentId: root.id,
+  }, owner));
+  assert.equal(panel.swarmBoard?.runId, runId);
+  const stop = await handlers.get(swarmUpdatesSubscription.name)!(scope, {
+    ...owner, signal: t.signal, push: async () => {},
+  });
+  assert.ok(typeof stop === "function");
+  stop();
+  for (const caller of [
+    { paseo }, { ...owner, origin: { agentId: "child" } }, { ...owner, origin: { scheduleId: "job" } },
+    { paseo, account: { ...poolOwner, service: true } }, { paseo, account: { ...poolOwner, permissions: ["workspace.read"] } },
+  ]) {
+    assert.partialDeepStrictEqual(await write(update, caller), { ok: false });
+    assert.partialDeepStrictEqual(await handlers.get("team.swarm_brief_decide")!({
+      ...scope, runId, generation, decision: "confirm", briefVersion: 1, operationId: "confirm", expectedVersion: 1,
+    }, caller), { ok: false });
+  }
+  for (const patch of [{ workspaceId: "foreign" }, { serverId: "other" }, { runId: "other" }]) {
+    assert.partialDeepStrictEqual(await write({ ...update, ...patch }, owner), { ok: false });
+  }
+  for (const patch of [{ archivedAt: recordedAt }, { background: true },
+    { metadata: { [METADATA_KEYS.teamEnabled]: false } }, { parentAgentId: "other" }]) {
+    rows[0] = { ...sleeping, ...patch };
+    assert.partialDeepStrictEqual(await write(update, owner), { ok: false });
+  }
+  rows.length = 0;
+  assert.partialDeepStrictEqual(await write(update, owner), { ok: false });
+  assert.equal(reload.mock.callCount(), 0);
+  rows.push(sleeping);
+  assert.partialDeepStrictEqual(await write(update, owner), { ok: true, mode: "applied" });
+  assert.equal(reload.mock.callCount(), 1);
+});
+
 test("a proposed pool write refreshes only the matching dashboard subscription", async t => {
   const { values, runtime, root, rows, paseo } = await swarmRpcFixture(t);
   const handlers = registeredHandlers(undefined, undefined, () => values, undefined, runtime, undefined, paseo);

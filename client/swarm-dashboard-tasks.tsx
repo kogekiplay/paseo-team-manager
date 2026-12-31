@@ -9,6 +9,7 @@ import type {
   SwarmBriefSummary,
   WorkspaceSwarmTaskSummary,
 } from "../shared/contracts.ts";
+import { getToneTextColor } from "./accent-text.ts";
 import {
   groupDashboardTasks,
   IDLE_SWARM_POOL_DETAIL,
@@ -19,6 +20,7 @@ import {
   type SwarmDashboardTaskFilter,
   type SwarmPoolDetailState,
   type SwarmWorkerStopReason,
+  SWARM_TASK_STATUS_LABEL_KEYS,
 } from "./swarm-dashboard-model.ts";
 import {
   StoppedNotice,
@@ -42,31 +44,6 @@ import {
 import { swarmMessages } from "./swarm-translations.ts";
 
 type PluginTheme = PluginSurfaceProps["theme"];
-
-function getTaskStatusLabelKey(
-  status: WorkspaceSwarmTaskSummary["status"],
-):
-  | "dashboard.taskStatusPending"
-  | "dashboard.taskStatusClaimed"
-  | "dashboard.taskStatusInProgress"
-  | "dashboard.taskStatusBlocked"
-  | "dashboard.taskStatusDone"
-  | "dashboard.taskStatusFailed" {
-  switch (status) {
-    case "pending":
-      return "dashboard.taskStatusPending";
-    case "claimed":
-      return "dashboard.taskStatusClaimed";
-    case "in_progress":
-      return "dashboard.taskStatusInProgress";
-    case "blocked":
-      return "dashboard.taskStatusBlocked";
-    case "done":
-      return "dashboard.taskStatusDone";
-    case "failed":
-      return "dashboard.taskStatusFailed";
-  }
-}
 
 function getTaskStatusColor(
   status: WorkspaceSwarmTaskSummary["status"],
@@ -257,6 +234,11 @@ const SwarmTaskCard = memo(function SwarmTaskCard({
 }: SwarmTaskCardProps) {
   const { t } = useTranslation(swarmMessages);
   const statusColor = getTaskStatusColor(task.status, theme.colors);
+  const statusTint = `${statusColor}18`;
+  const statusTextColor = getToneTextColor(theme.colors, statusColor, [
+    theme.colors.surface0,
+    statusTint,
+  ]);
   const poolCard = hasPool ? buildSwarmTaskCardModel(task) : null;
 
   return (
@@ -277,12 +259,12 @@ const SwarmTaskCard = memo(function SwarmTaskCard({
               styles.pill,
               {
                 borderColor: `${statusColor}55`,
-                backgroundColor: `${statusColor}18`,
+                backgroundColor: statusTint,
               },
             ]}
           >
-            <Text style={[styles.pillTextMuted, { color: statusColor }]}>
-              {t(getTaskStatusLabelKey(task.status))}
+            <Text style={[styles.pillTextMuted, { color: statusTextColor }]}>
+              {t(SWARM_TASK_STATUS_LABEL_KEYS[task.status])}
             </Text>
           </View>
           {poolCard ? (
@@ -595,6 +577,7 @@ const SwarmBriefBanner = memo(function SwarmBriefBanner({
         <Pressable
           accessibilityRole="button"
           disabled={busy}
+          accessibilityState={{ disabled: busy, busy: busyAction === "confirm" }}
           onPress={() => onDecide("confirm")}
           style={[
             styles.btn,
@@ -613,6 +596,7 @@ const SwarmBriefBanner = memo(function SwarmBriefBanner({
         <Pressable
           accessibilityRole="button"
           disabled={busy}
+          accessibilityState={{ disabled: busy, busy: busyAction === "cancel" }}
           onPress={() => onDecide("cancel")}
           style={[styles.btn, busy ? styles.btnDisabled : null]}
         >
@@ -725,7 +709,9 @@ export const SwarmTaskBoard = memo(function SwarmTaskBoard({
               ]}
             >
               <Text
-                style={active ? styles.pillTextAccent : styles.pillTextMuted}
+                style={
+                  active ? styles.filterPillTextActive : styles.pillTextMuted
+                }
               >
                 {item.label}
               </Text>

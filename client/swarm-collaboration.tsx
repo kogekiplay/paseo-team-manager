@@ -16,10 +16,12 @@ import type {
   WorkspaceSwarmMessageSummary,
   WorkspaceSwarmTaskSummary,
 } from "../shared/contracts.ts";
+import { getAccentTextColor, getToneTextColor } from "./accent-text.ts";
 import { compareBy, compareProps } from "./stable-data.ts";
 import { useStableCallback, useStableMemo } from "./stable-hooks.ts";
 import {
   buildBoardFileOccupancy,
+  isRedactedSwarmText,
   listBoardCollaborators,
   resolveBoardParticipantDisplay,
   type BoardAgentDisplayMap,
@@ -108,6 +110,17 @@ function getSeatStatusColor(
   }
 }
 
+/** The text of a pill that is tinted in the color of its status. */
+function getStatusTextColor(
+  statusColor: string,
+  colors: PluginTheme["colors"],
+): string {
+  return getToneTextColor(colors, statusColor, [
+    colors.surface0,
+    `${statusColor}18`,
+  ]);
+}
+
 function formatShortTime(tsMs: number): string {
   if (!Number.isFinite(tsMs) || tsMs <= 0) return "";
   try {
@@ -121,6 +134,9 @@ function formatShortTime(tsMs: number): string {
 }
 
 function createStyles(theme: PluginTheme) {
+  const pillTint = `${theme.colors.accent}18`;
+  const linkTint = `${theme.colors.accent}14`;
+
   return StyleSheet.create({
     root: {
       gap: 12,
@@ -216,7 +232,7 @@ function createStyles(theme: PluginTheme) {
       borderColor: theme.colors.border,
     },
     pillAccent: {
-      backgroundColor: `${theme.colors.accent}18`,
+      backgroundColor: pillTint,
       borderColor: `${theme.colors.accent}48`,
     },
     pillSuccess: {
@@ -237,7 +253,11 @@ function createStyles(theme: PluginTheme) {
       fontWeight: "600",
     },
     pillTextAccent: {
-      color: theme.colors.accent,
+      color: getAccentTextColor(
+        theme.colors,
+        [theme.colors.surface0, pillTint],
+        [theme.colors.surface0, linkTint],
+      ),
       fontSize: 10.5,
       fontWeight: "600",
     },
@@ -265,7 +285,7 @@ function createStyles(theme: PluginTheme) {
       borderRadius: 999,
       borderWidth: 1,
       borderColor: `${theme.colors.accent}48`,
-      backgroundColor: `${theme.colors.accent}14`,
+      backgroundColor: linkTint,
       flexShrink: 1,
       minWidth: 0,
       maxWidth: "100%",
@@ -297,6 +317,23 @@ function createStyles(theme: PluginTheme) {
       flexShrink: 0,
     },
   });
+}
+
+/** The start of a message or contract, or why it is hidden. The message board has all of it. */
+function renderText(
+  text: string,
+  placeholder: string,
+  styles: ReturnType<typeof createStyles>,
+) {
+  const isRedacted = isRedactedSwarmText(text);
+  return (
+    <Text
+      numberOfLines={3}
+      style={isRedacted ? styles.mutedText : styles.bodyText}
+    >
+      {isRedacted ? placeholder : text}
+    </Text>
+  );
 }
 
 interface CollaborationPartProps {
@@ -388,9 +425,9 @@ const ContractCard = memo(function ContractCard({
         ) : null}
       </View>
 
-      {contract.summary ? (
-        <Text style={styles.bodyText}>{contract.summary}</Text>
-      ) : null}
+      {contract.summary
+        ? renderText(contract.summary, t("board.privateMessagePlaceholder"), styles)
+        : null}
     </View>
   );
 });
@@ -521,7 +558,12 @@ const SharedTaskCard = memo(function SharedTaskCard({
             ]}
             testID={`swarm-collaboration-outcome-${task.taskId}`}
           >
-            <Text style={[styles.pillTextMuted, { color: outcome.color }]}>
+            <Text
+              style={[
+                styles.pillTextMuted,
+                { color: getStatusTextColor(outcome.color, theme.colors) },
+              ]}
+            >
               {outcome.label}
             </Text>
           </View>
@@ -577,7 +619,12 @@ const SharedTaskCard = memo(function SharedTaskCard({
                     },
                   ]}
                 >
-                  <Text style={[styles.pillTextMuted, { color: statusColor }]}>
+                  <Text
+                    style={[
+                      styles.pillTextMuted,
+                      { color: getStatusTextColor(statusColor, theme.colors) },
+                    ]}
+                  >
                     {t(`pool.participantStatus.${seat.status}`)}
                   </Text>
                 </View>
@@ -845,7 +892,7 @@ const CollaborationMessage = memo(function CollaborationMessage({
         {timeStr ? <Text style={styles.mutedText}>{timeStr}</Text> : null}
       </View>
 
-      <Text style={styles.bodyText}>{message.body}</Text>
+      {renderText(message.body, t("board.privateMessagePlaceholder"), styles)}
 
       {showDirectedTaskPill || showSourceTaskPill ? (
         <View style={styles.titleRow}>

@@ -1235,117 +1235,36 @@ describe("v0.20.0 Wave 3B: four-tab dashboard model, legacy migration, and retar
     );
   });
 
-  it("Wave 5B P1-5 / Wave 6B R2-3-P2-2: buildSwarmTaskMessageLinkMap indexes latest public jumpable task messages and skips private/directed/redacted messages", () => {
-    const links = buildSwarmTaskMessageLinkMap(
-      [
-        {
-          messageId: "m-1",
-          kind: "evidence",
-          fromAgentId: "a-1",
-          fromRoleId: "backend",
-          toAgentId: null,
-          toRoleId: null,
-          taskId: "task-1",
-          toTaskId: null,
-          body: "older public evidence",
-          createdAtMs: 1_000,
-        },
-        {
-          messageId: "m-2",
-          kind: "blocker",
-          fromAgentId: "a-1",
-          fromRoleId: "backend",
-          toAgentId: null,
-          toRoleId: null,
-          taskId: "task-1",
-          toTaskId: null,
-          body: "newer public blocker",
-          createdAtMs: 2_000,
-        },
-        {
-          messageId: "m-3-private",
-          kind: "blocker",
-          fromAgentId: "a-1",
-          fromRoleId: "backend",
-          toAgentId: "a-2",
-          toRoleId: "frontend",
-          taskId: "task-1",
-          toTaskId: "task-2",
-          body: "newest direct private message",
-          createdAtMs: 3_500,
-        },
-        {
-          messageId: "m-4-contract",
-          kind: "contract",
-          fromAgentId: "a-1",
-          fromRoleId: "backend",
-          toAgentId: null,
-          toRoleId: null,
-          taskId: "task-1",
-          toTaskId: null,
-          body: "contract body",
-          createdAtMs: 4_000,
-        },
-        {
-          messageId: "m-5-redacted",
-          kind: "finding",
-          fromAgentId: "a-1",
-          fromRoleId: "backend",
-          toAgentId: null,
-          toRoleId: null,
-          taskId: "task-1",
-          toTaskId: null,
-          body: "[PRIVATE_MESSAGE]",
-          createdAtMs: 4_500,
-        },
-        {
-          messageId: "m-6-private-only",
-          kind: "blocker",
-          fromAgentId: "a-1",
-          fromRoleId: "backend",
-          toAgentId: "a-2",
-          toRoleId: null,
-          taskId: "task-private-only",
-          toTaskId: null,
-          body: "private only",
-          createdAtMs: 5_000,
-        },
-      ],
-      [
-        {
-          messageId: "m-1",
-          revision: 1,
-          audience: "scoped",
-          toAgentIds: [],
-          recipientCount: 0,
-          recipientsTruncated: false,
-        },
-        {
-          messageId: "m-2",
-          revision: 2,
-          audience: "scoped",
-          toAgentIds: [],
-          recipientCount: 0,
-          recipientsTruncated: false,
-        },
-        {
-          messageId: "m-3-private",
-          revision: 3,
-          audience: "direct",
-          toAgentIds: ["a-2"],
-          recipientCount: 1,
-          recipientsTruncated: false,
-        },
-      ],
-    );
+  it("links each task to its latest message, directed or not, and skips the redacted ones", () => {
+    const message = {
+      kind: "finding",
+      fromAgentId: "a-1",
+      fromRoleId: "backend",
+      toAgentId: null,
+      toRoleId: null,
+      taskId: "task-1",
+      toTaskId: null,
+      body: "Progress",
+    } as const;
+    const links = buildSwarmTaskMessageLinkMap([
+      { ...message, messageId: "m-1", createdAtMs: 1_000 },
+      {
+        ...message,
+        messageId: "m-2",
+        kind: "blocker",
+        toAgentId: "a-2",
+        toTaskId: "task-2",
+        createdAtMs: 2_000,
+      },
+      { ...message, messageId: "m-3", kind: "contract", createdAtMs: 3_000 },
+      { ...message, messageId: "m-4", body: "[REDACTED]", createdAtMs: 4_000 },
+      { ...message, messageId: "m-5", taskId: "task-3", body: "[REDACTED]", createdAtMs: 5_000 },
+    ]);
 
-    assert.deepEqual(links.get("task-1"), {
-      count: 2,
-      latestMessageId: "m-2",
+    assert.deepEqual(Object.fromEntries(links), {
+      "task-1": { count: 3, latestMessageId: "m-3" },
+      "task-2": { count: 1, latestMessageId: "m-2" },
     });
-    assert.equal(links.get("task-2"), undefined);
-    assert.equal(links.get("task-private-only"), undefined);
-    assert.equal(links.get("task-missing"), undefined);
   });
 
   it("Wave 5B P1-6: canConsumeSwarmDashboardRetarget defers deep-link consumption until root resolution and initial scope settle", () => {
