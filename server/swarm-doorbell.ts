@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
-  hasUnsettledHelpers, readySwarmPoolTask, SWARM_SNAPSHOT_RETENTION_MS, type SwarmBoard, type SwarmClaim, type SwarmTask,
+  currentSwarmSubmissions, hasUnsettledHelpers, readySwarmPoolTask, SWARM_SNAPSHOT_RETENTION_MS,
+  type SwarmBoard, type SwarmClaim, type SwarmTask,
 } from "../shared/swarm-board.ts";
 import type { SwarmReservation } from "../shared/swarm-capacity.ts";
 import { isSafeSwarmPublicText, swarmUtf8ByteLength } from "../shared/swarm-plan.ts";
@@ -11,7 +12,8 @@ import {
 } from "../shared/swarm-events.ts";
 import {
   computeSwarmWakeRoutes, containsBlockedNotice, isSwarmTurnPaused, projectVisibleSwarmEvents, renderDoorbellWakeMessage, swarmAlertNotice,
-  isSwarmResident, memberFor, requiresSwarmParentAlert, submittedSwarmTask, swarmClaimTicket, swarmMemberDeliveryKey, swarmRoutingDirectory,
+  isSwarmResident, isUnfinishedSwarmTask, memberFor, requiresSwarmParentAlert, submittedSwarmTask,
+  swarmClaimTicket, swarmMemberDeliveryKey, swarmRoutingDirectory,
   SWARM_DOORBELL_LIMITS as limits, type SwarmRoutingContext, type SwarmRoutingMember as SwarmRunMember,
 } from "../shared/swarm-routing.ts";
 import {
@@ -48,11 +50,9 @@ export interface SwarmDoorbellAgentState {
 }
 
 export function isSwarmAgentBusy(state: SwarmDoorbellAgentState): boolean {
-  const work = state.backgroundWork;
   return state.status !== "idle" || !!(state.isBusy || state.activeTurn || state.nextTurnPending ||
     state.pendingPermission || state.pendingPermissions?.length || state.pendingPermissionsCount ||
-    state.waitingOn || state.localWaitingOn || (work?.runningCount ?? work?.count) ||
-    state.queue.held || state.queue.items.length);
+    state.waitingOn || state.localWaitingOn || state.queue.held || state.queue.items.length);
 }
 
 export interface SwarmDoorbellRoot extends SwarmRoutingContext, SwarmRuntimePrivateState {
@@ -148,6 +148,7 @@ function staleTaskWake(board: SwarmBoard, scope: WakeScope, reason: SwarmWakeRea
   if (!scope.taskId) return false;
   const task = board.tasks.find(item => item.taskId === scope.taskId);
   if (!task || (scope.attempt && task.attempt !== scope.attempt)) return true;
+  if (reason === "completion") return task.status !== "done" || !!task.dropped || !!task.cancelRequested;
   const rootContract = reason === "contract" && deliveryKey === swarmDeliveryKey(board);
   if (reason !== "blocker" && reason !== "mention" && !rootContract) return false;
   if (task.dropped || task.cancelRequested || task.status === "done") return true;
@@ -165,9 +166,16 @@ function staleCriticalAlert(board: SwarmBoard, alert: NonNullable<SwarmRuntimePr
 }
 
 function staleIntent(root: { board: SwarmBoard; journal?: SwarmJournal }, intent: Intent) {
+  // Returning a collaborative seat can reopen and settle the same task attempt.
+  if (intent.wakeReason === "completion") {
+    const latest = root.journal?.events.findLast(event => event.taskId === intent.taskId &&
+      event.kind === "status_changed" && event.toStatus === "done");
+    if (latest && (latest.seq > intent.throughSeq || (latest.actorAgentId && intent.actorAgentId &&
+        latest.actorAgentId !== intent.actorAgentId))) return true;
+  }
   if (intent.wakeReason === "stall" && root.journal?.events.some(event =>
     event.seq === intent.throughSeq && event.summary === "directed_request")) {
-    return root.board.tasks.every(task => task.dropped || task.status === "done" || task.status === "failed");
+    return !root.board.tasks.some(isUnfinishedSwarmTask);
   }
   const revision = intent.revision ?? (intent.escalation === "TASK_BLOCKED"
     ? root.journal?.events.find(event => event.seq === intent.fromSeq)?.revision : undefined);
@@ -186,7 +194,7 @@ interface Lane {
   canceled?: boolean;
   busy?: boolean;
   recheckAt?: number;
-  timer?: { handle: TimerHandle; at: number };
+  timer?: { handle: TimerHandle; at: number; waitingForCompletion: boolean };
   awaitingStart?: string;
   lastSuppressed?: { reason: string; throughSeq: number };
   redirect?: string;
@@ -198,7 +206,8 @@ interface Batch {
   throughSeq: number;
   count: number;
   reason: SwarmWakeReason;
-  actor: SwarmRunMember;
+  actor: Pick<SwarmRunMember, "agentId" | "roleId">;
+  senderKeys: string[];
   taskId?: string;
   attempt?: number;
   text: string;
@@ -319,6 +328,7 @@ function staleQueuedMessage(root: SwarmDoorbellRoot, message: QueuedMessage, ale
     const task = board.tasks.find(item => item.taskId === scope.taskId);
     if (!task || task.attempt !== scope.attempt || task.dropped || task.cancelRequested || task.awaitingRedispatch) return true;
     if (scope.ownerAgentId && task.ownerAgentId !== scope.ownerAgentId) return true;
+    if (scope.terminal === "done" && task.status !== "done") return true;
     if ((task.status === "done" || task.status === "failed") && task.status !== scope.terminal) return true;
     return !!scope.claimId && !board.claims?.some(claim => claim.taskId === scope.taskId &&
       claim.taskAttempt === scope.attempt && seatMatches(scope, claim));
@@ -1005,11 +1015,11 @@ export function retireSwarmTaskWakes(
   for (const task of board.tasks) {
     const prior = before.get(task.taskId);
     if (prior && (task.attempt !== prior.attempt || (task.dropped && !prior.dropped) ||
-        (task.status !== prior.status && (task.status === "done" || task.status === "failed")) ||
+        (task.status !== prior.status && (prior.status === "done" || task.status === "done" || task.status === "failed")) ||
         (stillBlocked(state.board, prior) && !stillBlocked(board, task)))) retired.add(task.taskId);
   }
   if (!retired.size) return patch;
-  const allEnded = board.tasks.every(task => task.dropped || task.status === "done" || task.status === "failed");
+  const allEnded = !board.tasks.some(isUnfinishedSwarmTask);
   const retiredSeqs = new Set<number>();
   for (const event of readSwarmJournal(state).events) {
     if ((event.taskId && retired.has(event.taskId)) || (event.toTaskId && retired.has(event.toTaskId))) retiredSeqs.add(event.seq);
@@ -1175,6 +1185,29 @@ function authorization(
   if (!peerWakeRequired || root.peerWakeEnabled) return { senderAgentId: sender.agentId, reason, peerWakeRequired };
 }
 
+function authorizeWake(
+  target: Target, directory: ReadonlyMap<string, SwarmRunMember>,
+  senderAgentId: string, reason: SwarmWakeReason, required: boolean | undefined, taskId?: string, attempt?: number,
+) {
+  const { root, member } = target;
+  // A pool completion belongs to the settled submission, not the worker's
+  // next seat. The same proof is available when replaying after retirement.
+  if (reason === "completion" && required === false && member.roleKind === "commander") {
+    const task = root.board.tasks.find(item => item.taskId === taskId);
+    if (!task?.claimMode || task.parentTaskId || task.attempt !== attempt || task.status !== "done") return;
+    const actor = currentSwarmSubmissions(task).find(entry => entry.agentId === senderAgentId &&
+      task.settledClaimIds?.includes(entry.claimId));
+    if (!actor) return;
+    const senderKey = swarmDeliveryKey({ ...root.board, agentId: senderAgentId,
+      dispatchId: actor.workerId, attempt: actor.workerEpoch });
+    return { actor, senderKey, grant: { senderAgentId, reason, peerWakeRequired: false } };
+  }
+  const actor = directory.get(senderAgentId);
+  if (!actor) return;
+  const grant = authorization(root, actor, member, reason, required, taskId, attempt);
+  if (grant) return { actor, senderKey: swarmMemberDeliveryKey(actor), grant };
+}
+
 function collect(target: Target, history: readonly Stamp[]) {
   const { root, member, key, cursor } = target;
   const journal = readSwarmJournal(root);
@@ -1209,12 +1242,14 @@ function collect(target: Target, history: readonly Stamp[]) {
   const alerts: SwarmEvent[] = [];
   let alertText: string | undefined;
   const authorizations: Authorizations = [];
+  const directory = swarmRoutingDirectory(root);
+  const senderKeys = new Set<string>();
   const senders = new Set<string>();
   const mentions = new Set<string>();
   const fingerprints = new Set<string>();
   const seen = new Set(history.filter(stamp => stamp.target === member.agentId).flatMap(stamp => stamp.fingerprints));
   let first: Intent | undefined;
-  let actor: SwarmRunMember | undefined;
+  let actor: Batch["actor"] | undefined;
   let throughSeq = 0;
   let needsResync = false;
   let suppressed = "STALE_INTENT";
@@ -1232,13 +1267,14 @@ function collect(target: Target, history: readonly Stamp[]) {
         (wakeReason === "stall" || (wakeReason === "blocker" && event.summary === "TASK_FAILED")))));
     const source = item.actorAgentId ?? events[0]?.actorAgentId ??
       root.board.messages.find(message => message.messageId === events[0]?.messageId)?.authorAgentId;
-    const sender = source && memberFor(root, source);
-    if (!sender) continue;
-    const grant = authorization(root, sender, member, wakeReason, item.peerWakeRequired, taskId, attempt);
-    if (!grant) {
+    if (!source) continue;
+    const authorized = authorizeWake(target, directory, source, wakeReason, item.peerWakeRequired, taskId, attempt);
+    if (!authorized) {
+      if (!directory.has(source)) continue;
       suppressed = "DELIVERY_OWNER";
       continue;
     }
+    const { actor: sender, senderKey, grant } = authorized;
     const evicted = item.fromSeq <= journal.evictedThroughSeq;
     if (!events.length && !evicted && wakeReason !== "dependency") continue;
     const content = events.map(event => {
@@ -1266,11 +1302,12 @@ function collect(target: Target, history: readonly Stamp[]) {
       alertText = rendered.text;
     }
     authorizations.push({ ...grant, seq: item.throughSeq, taskId, attempt });
-    if (!first || (item.escalation && !first.escalation)) {
+    if (!first || (item.escalation && !first.escalation) || (first.wakeReason === "completion" && wakeReason !== "completion")) {
       first = item;
       actor = sender;
     }
     throughSeq = Math.max(throughSeq, item.throughSeq);
+    senderKeys.add(senderKey);
     senders.add(sender.agentId);
     if (wakeReason === "mention") mentions.add(sender.agentId);
     fingerprints.add(fingerprint);
@@ -1285,7 +1322,8 @@ function collect(target: Target, history: readonly Stamp[]) {
   });
   // Ordinary updates can share a history pointer. Escalations need their own lines.
   const text = !rendered.inline && alertText ? alertText : rendered.text;
-  const batch: Batch = { authorizations, actor, senders, mentions, fingerprints: [...fingerprints], fromSeq, throughSeq,
+  const batch: Batch = { authorizations, actor, senders, senderKeys: [...senderKeys], mentions,
+    fingerprints: [...fingerprints], fromSeq, throughSeq,
     taskId: first.taskId, attempt: first.attempt, reason: first.wakeReason, text, count: events.length || 1 };
   return { batch, intents: ordered };
 }
@@ -1303,6 +1341,10 @@ function frozenReceipt(cursor: SwarmDeliveryState): WakeDetails | undefined {
 
 function staleGrant(target: Target, item: Authorizations[number]) {
   const { root, cursor, key } = target;
+  if (item.reason === "completion") {
+    return staleIntent(root, { ...item, deliveryKey: key, fromSeq: item.seq, throughSeq: item.seq,
+      actorAgentId: item.senderAgentId, wakeReason: item.reason });
+  }
   if (item.reason !== "blocker" && item.reason !== "stall") return staleTaskWake(root.board, item, item.reason, key);
   const alert = root.criticalAlerts?.find(alert => alert.eventSeq === item.seq && alert.deliveryKey === key);
   if (alert) return staleCriticalAlert(root.board, alert);
@@ -1322,35 +1364,37 @@ function staleGrant(target: Target, item: Authorizations[number]) {
 }
 
 function frozenBatch(target: Target): Batch | undefined {
-  const { cursor, root, member } = target;
+  const { cursor, root } = target;
   const payload = cursor.inFlightPayload;
   if (!payload || hash(payload.text) !== cursor.inFlightPayloadHash) return;
   const directory = swarmRoutingDirectory(root);
-  const actor = directory.get(payload.sourceAgentId);
-  if (!actor || !payload.authorizations?.some(grant =>
-    grant.senderAgentId === actor.agentId && grant.reason === payload.reason)) return;
+  if (!payload.authorizations?.length) return;
+  let actor: Batch["actor"] | undefined;
   const senders = new Set<string>();
-  for (const key of payload.senderKeys) {
-    const parts = JSON.parse(key);
-    const sender = directory.get(parts.length === 4 ? root.board.rootCommanderId : parts[2]);
-    if (!sender || swarmMemberDeliveryKey(sender) !== key) return;
-    senders.add(sender.agentId);
-  }
-  if (!senders.has(actor.agentId) || !payload.authorizations?.length) return;
+  const senderKeys = new Set(payload.senderKeys);
   for (const item of payload.authorizations) {
-    const sender = directory.get(item.senderAgentId);
-    if (!sender || !senders.has(item.senderAgentId) || (item.peerWakeRequired && !root.peerWakeEnabled) ||
-        !authorization(root, sender, member, item.reason, item.peerWakeRequired, item.taskId, item.attempt) ||
-        staleGrant(target, item)) return;
+    if ((item.peerWakeRequired && !root.peerWakeEnabled) || staleGrant(target, item)) return;
+    const sender = authorizeWake(target, directory, item.senderAgentId, item.reason, item.peerWakeRequired, item.taskId, item.attempt);
+    if (!sender || !senderKeys.has(sender.senderKey)) return;
+    senders.add(item.senderAgentId);
+    if (item.senderAgentId === payload.sourceAgentId && item.reason === payload.reason) actor = sender.actor;
   }
+  if (!actor) return;
   return { ...payload, authorizations: payload.authorizations, actor, senders,
     mentions: new Set(payload.mentions), throughSeq: cursor.inFlightThroughSeq!,
     fingerprints: [] };
 }
 
-function rateDeadline(batch: Pick<Batch, "senders" | "mentions">, target: Target, history: Stamp[], now: number) {
+function rateDeadline(
+  batch: Pick<Batch, "senders" | "mentions"> & { authorizations?: Authorizations },
+  target: Target, history: Stamp[], now: number,
+) {
   const { cursor, member, root } = target;
-  let deadline = cursor.lastWakeAtMs === null ? 0 : cursor.lastWakeAtMs + limits.minRecipientIntervalMs;
+  const completionOnly = member.roleKind === "commander" && !!batch.authorizations?.length &&
+    batch.authorizations.every(item => item.reason === "completion");
+  let interval: number = limits.minRecipientIntervalMs;
+  if (completionOnly) interval = root.board.tasks.some(isUnfinishedSwarmTask) ? limits.commanderCompletionIntervalMs : 0;
+  let deadline = cursor.lastWakeAtMs === null ? 0 : cursor.lastWakeAtMs + interval;
   const recipient = history.filter(stamp => stamp.target === member.agentId);
   function limit(stamps: Stamp[], max: number) {
     if (stamps.length >= max) deadline = Math.max(deadline, stamps[stamps.length - max].at + limits.rateWindowMs);
@@ -1376,7 +1420,7 @@ function rateDeadline(batch: Pick<Batch, "senders" | "mentions">, target: Target
       previous = reverse ? member.agentId : sender;
     }
   }
-  return { deadline, circuit: false };
+  return { deadline, circuit: false, completionOnly };
 }
 
 /** Consumes notification intents committed with the board. One lane per Root/recipient, never per sender. */
@@ -1552,7 +1596,7 @@ export class SwarmDoorbell {
   onAgentEnded(rootId: string, agentId: string) {
     this.forgetAgent(rootId, agentId);
     return this.withdrawStaleQueuedMessages(rootId, message => agentId === rootId || message.recipientId === agentId ||
-      message.tasks.some(task => task.sourceAgentId === agentId || task.ownerAgentId === agentId));
+      message.tasks.some(task => task.terminal !== "done" && (task.sourceAgentId === agentId || task.ownerAgentId === agentId)));
   }
 
   onBoardRead(rootId: string, agentId: string, upToSeq: number, deliveryKey?: string, covered?: (event: SwarmEvent) => boolean) {
@@ -1680,7 +1724,7 @@ export class SwarmDoorbell {
     this.pending(lane, false);
   }
 
-  private schedule(lane: Lane, at: number) {
+  private schedule(lane: Lane, at: number, waitingForCompletion = false) {
     if (this.disposed || lane.canceled || lane.timer?.at === at) return;
     this.cancelTimer(lane);
     const deliveryKey = lane.key;
@@ -1690,7 +1734,7 @@ export class SwarmDoorbell {
       // Timer failures leave the committed intent/freeze available for recovery on the next activity.
       void this.flush(lane.rootId, lane.agentId, { deliveryKey }).catch(() => {});
     }, Math.max(0, at - this.now()));
-    lane.timer = { at, handle };
+    lane.timer = { at, handle, waitingForCompletion };
     if (typeof handle !== "number") handle.unref?.();
   }
 
@@ -1912,6 +1956,7 @@ export class SwarmDoorbell {
       const journal = readSwarmJournal(root);
       let lastReadSeq = Math.min(upToSeq, journal.seq);
       const readSeqs = new Set<number>();
+      const completed = new Set<number>();
       if (covered) {
         const visible = projectVisibleSwarmEvents(root, agentId, journal.events);
         const readFailures = new Map<number, string>();
@@ -1920,6 +1965,7 @@ export class SwarmDoorbell {
         for (const event of visible) {
           if (event.seq > lastReadSeq || !covered(event)) continue;
           readSeqs.add(event.seq);
+          if (event.kind === "status_changed" && event.toStatus === "done") completed.add(event.seq);
           if (action !== "read" && event.kind === "peer_wake" && event.targetAgentId === rootId && event.summary) {
             readFailures.set(event.seq, event.summary);
           }
@@ -1954,8 +2000,10 @@ export class SwarmDoorbell {
       }
       lastReadSeq = Math.max(lastReadSeq, cursor.lastReadSeq);
       const unread = unreadRequests(cursor, lastReadSeq, [], readSeqs);
+      // An event page can include an individual completion across an earlier
+      // gap. Acknowledge only the returned tasks without advancing the gap.
       const remaining = cursor.inFlightMessageId ? undefined : prune(root, key, lastReadSeq, "read", this.unsentFrozen,
-        taskId || (agentId === rootId && action === "read") ? readSeqs : undefined);
+        taskId || (agentId === rootId && action === "read") ? readSeqs : completed);
       const existing = remaining?.parentAlerts ?? root.parentAlerts;
       const parentAlerts = readAlerts.size ? existing?.map(alert => {
         if (!readAlerts.has(alert.messageId) || !pendingParentAlert(alert) || needsParentReceipt(alert, this.unsentFrozen) ||
@@ -2272,7 +2320,9 @@ export class SwarmDoorbell {
   private async deliverNext(lane: Lane, options: SwarmDoorbellRingOptions, flush: boolean) {
     const { rootId, agentId } = lane;
     const changed = options.deliveryKey && lane.key && options.deliveryKey !== lane.key;
-    if (!changed && !flush && !options.turnEnded && lane.timer && lane.timer.at > this.now()) return;
+    // A new alert, mention or final result can lift a completion-only deadline.
+    if (!changed && !flush && !options.turnEnded && lane.timer && lane.timer.at > this.now() &&
+        !lane.timer.waitingForCompletion && !(agentId === rootId && lane.awaitingStart)) return;
     if (agentId !== rootId) await this.deps.refreshCapacity?.(rootId);
     const snapshot = this.deps.currentRootState ? this.deps.currentRootState(rootId)
       : await this.deps.withRootLock(rootId, async () => this.deps.readRootState(rootId));
@@ -2956,9 +3006,9 @@ export class SwarmDoorbell {
       return;
     }
     lane.busy = false;
-    const { deadline, circuit } = rateDeadline(batch, target, history, now);
+    const { deadline, circuit, completionOnly } = rateDeadline(batch, target, history, now);
     if (deadline > now) {
-      this.schedule(lane, deadline);
+      this.schedule(lane, deadline, completionOnly);
       if (circuit) {
         const next = { ...cursor, pausedReason: "circuit_breaker" as const, nextRetryAtMs: deadline };
         await emit("suppressed", "CIRCUIT_BREAKER", { deliveryState: { ...root.deliveryState, [key]: next } });
@@ -2986,7 +3036,7 @@ export class SwarmDoorbell {
     const inFlightPayload = {
       authorizations: batch.authorizations, text: batch.text, sourceAgentId: batch.actor.agentId, fromSeq: batch.fromSeq, reason: batch.reason,
       taskId: batch.taskId, attempt: batch.attempt, count: batch.count, mentions: [...batch.mentions],
-      senderKeys: [...batch.senders].map(sender => swarmMemberDeliveryKey(memberFor(root, sender)!)),
+      senderKeys: batch.senderKeys,
     };
     const frozen: SwarmDeliveryState = { ...cursor, inFlightPayload, inFlightMessageId: messageId, inFlightThroughSeq: batch.throughSeq,
       inFlightPayloadHash: payloadHash, nextRetryAtMs: null, pausedReason: null,

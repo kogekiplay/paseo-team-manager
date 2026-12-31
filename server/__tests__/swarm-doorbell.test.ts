@@ -355,21 +355,34 @@ test("100 busy events and concurrent rings flush once on completion with a compa
   assert.ok(Buffer.byteLength(f.sent[0].text) < limits.maxInlineBytes);
 });
 
+test("an idle commander or worker receives a mention once while background commands keep running", async t => {
+  for (const id of ["root", "w1"]) {
+    const f = fixture();
+    t.after(() => f.bell.dispose());
+    f.host.backgroundWork = id === "root" ? { count: 2, runningCount: 1, heartbeatCount: 1 } : { count: 1 };
+    f.intent(id);
+    await f.bell.flush("root", id);
+    await f.bell.flush("root", id);
+    assert.deepEqual(f.sent.map(item => item.agentId), [id]);
+    assert.equal(f.root.pendingNotifications?.length, 0);
+  }
+});
+
 test("host activity and held queues always defer, including during a turn.after callback", async () => {
   for (const activity of [
-    { status: "running" }, { isBusy: true }, { pendingPermissions: [{}] }, { backgroundWork: { count: 1 } },
+    { status: "running" }, { isBusy: true }, { pendingPermissions: [{}] },
     { nextTurnPending: true }, { activeTurn: {} }, { waitingOn: 1 }, { queue: { held: true, items: [] } },
     { queue: { held: false, items: [{ id: "other" }] } },
   ]) {
     const f = fixture();
     f.intent();
-    Object.assign(f.host, activity);
+    Object.assign(f.host, activity, { backgroundWork: { count: 1 } });
     await f.bell.ring("root", "w1", { turnEnded: true });
     assert.equal(f.sent.length, 0);
     assert.equal(f.events.at(-1)?.deliveryStatus, "deferred");
     assert.equal(f.root.pendingNotifications?.length, 1);
     assert.equal(f.timers.size, 1);
-    Object.assign(f.host, { status: "idle", isBusy: false, pendingPermissions: [], backgroundWork: null,
+    Object.assign(f.host, { status: "idle", isBusy: false, pendingPermissions: [],
       nextTurnPending: false, activeTurn: null, waitingOn: false, queue: { held: false, items: [] } });
     await f.advance(limits.minRecipientIntervalMs);
     assert.equal(f.sent.length, 1);
@@ -710,6 +723,97 @@ test("late turn.after cannot clear a newer turn, failed/canceled turns pause the
     assert.match(f.sent[0].text, outcome === "failed" ? /这一轮失败了/ : /这一轮已取消/);
   }
 });
+
+function completeBranch(f: ReturnType<typeof fixture>, index: number) {
+  const task = f.root.board.tasks[index];
+  task.status = "done";
+  const source = { actorAgentId: task.ownerAgentId!, taskId: task.taskId, attempt: task.attempt };
+  const seq = f.append({ ...source, kind: "status_changed", toStatus: "done" });
+  f.root.pendingNotifications!.push({ ...source, deliveryKey: f.key("root"), wakeReason: "completion",
+    fromSeq: seq, throughSeq: seq });
+  return seq;
+}
+
+test("completion alone waits five minutes after any Commander wake and coalesces across restart", async t => {
+  const f = fixture(4);
+  f.intent("root", "w3");
+  await f.bell.flush("root", "root");
+  assert.equal(f.cursor("root").lastWakeAtMs, 10);
+  await f.bell.dispose();
+  const restored = new SwarmDoorbell(f.deps);
+  t.after(() => restored.dispose());
+  await f.advance(10_000);
+  completeBranch(f, 0);
+  await restored.flush("root", "root");
+  assert.equal(f.sent.length, 1);
+  await f.advance(200_000);
+  completeBranch(f, 1);
+  completeBranch(f, 2);
+  await restored.ring("root", "root");
+  await f.advance(89_999);
+  assert.equal(f.sent.length, 1);
+  await f.advance(1);
+  assert.equal(f.sent.length, 2);
+  assert.match(f.sent[1].text, /T0 已完成.*T1 已完成.*T2 已完成/s);
+  assert.deepEqual(f.root.pendingNotifications, []);
+  await f.advance(300_000);
+  assert.equal(f.sent.length, 2);
+});
+
+test("reading one completion past a gap keeps only the unread branch", async t => {
+  const f = fixture();
+  t.after(() => f.bell.dispose());
+  completeBranch(f, 0);
+  const last = completeBranch(f, 1);
+  await f.bell.markAgentRead("root", "root", last, f.key("root"), event => event.seq === last, undefined, "events");
+  assert.equal(f.cursor("root").lastReadSeq, 0);
+  await f.bell.flush("root", "root");
+  assert.equal(f.sent.length, 1);
+  assert.match(f.sent[0].text, /T0 已完成/);
+  assert.doesNotMatch(f.sent[0].text, /T1/);
+});
+
+test("the final completion immediately flushes waiting branches and excludes obsolete attempts", async t => {
+  const f = fixture(4);
+  t.after(() => f.bell.dispose());
+  f.cursor("root").lastWakeAtMs = 10;
+  completeBranch(f, 0);
+  completeBranch(f, 1);
+  completeBranch(f, 2);
+  await f.bell.flush("root", "root");
+  assert.equal(f.sent.length, 0);
+  f.root.board.tasks[1].attempt++;
+  f.root.board.tasks[1].status = "failed";
+  f.root.board.tasks[2].status = "failed";
+  completeBranch(f, 3);
+  await f.bell.flush("root", "root");
+  assert.equal(f.sent.length, 1);
+  assert.match(f.sent[0].text, /T0 已完成.*T3 已完成/s);
+  assert.doesNotMatch(f.sent[0].text, /T1|T2/);
+});
+
+for (const reason of ["mention", "blocker", "completion"] as const) {
+  test("a pending completion timer yields to a new ring for " + reason, async t => {
+    const f = fixture();
+    t.after(() => f.bell.dispose());
+    f.cursor("root").lastWakeAtMs = 10;
+    await f.advance(10_000);
+    completeBranch(f, 0);
+    await f.bell.ring("root", "root");
+    await f.advance(5_000);
+    assert.equal(f.sent.length, 0);
+    if (reason === "completion") completeBranch(f, 1);
+    else f.intent("root", "w1", "please review", reason);
+    await f.bell.ring("root", "root");
+    await f.advance(limits.mergeWindowMs);
+    assert.equal(f.sent.length, 1);
+    assert.match(f.sent[0].text, /T0 已完成/);
+    assert.match(f.sent[0].text, reason === "completion" ? /T1 已完成/ : /please review/);
+    assert.deepEqual(f.root.pendingNotifications, []);
+    await f.advance(300_000);
+    assert.equal(f.sent.length, 1);
+  });
+}
 
 test("native suppresses generic completion but allows collaboration, doorbell owns managed completion", async () => {
   for (const owner of ["native", "doorbell"] as const) {

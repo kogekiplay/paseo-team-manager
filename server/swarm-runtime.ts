@@ -2549,6 +2549,18 @@ function notificationPatch(
       const target = routing.members.find(member => member.agentId === route.targetAgentId);
       if (!target || !deliveryReady(state, target)) continue;
       const { deliveryKey, wakeReason, taskId, attempt, peerWakeRequired } = route;
+      if (wakeReason === "completion") {
+        // A single commit can release a seat, finish a task and claim the next one.
+        // Reading the completed task alone must acknowledge this notification.
+        const index = next.findIndex(event => event.kind === "status_changed" && event.toStatus === "done" &&
+          event.taskId === taskId && event.attempt === attempt);
+        if (index >= 0) {
+          const seq = fromSeq + index;
+          remaining.push({ deliveryKey, wakeReason, taskId, attempt, peerWakeRequired, actorAgentId: actor.agentId,
+            fromSeq: seq, throughSeq: seq });
+        }
+        continue;
+      }
       if (wakeReason === "blocker" && route.deduplicationKey) {
         const key = ticketHash(route.deduplicationKey);
         const consumed = patch.failureKeys ?? state.failureKeys ?? [];

@@ -252,7 +252,7 @@ export function testV019Acceptance(kit: SwarmTestKit) {
     }
   });
 
-  test("completion only wakes newly ready bound tasks, and aggregates doorbell siblings once", () => {
+  test("completion wakes ready dependencies and reports independent branches to the Commander once", () => {
     const before = running(register([spec(), spec("T2", { dependsOn: ["T1"] }), spec("T3", { dependsOn: ["T1"], contractRefs: ["api"] }),
       spec("T4"), spec("T5", { dependsOn: ["T1", "T4"] })]));
     const after = success(updateSwarmTask(before, done)).board;
@@ -266,8 +266,17 @@ export function testV019Acceptance(kit: SwarmTestKit) {
     const update = { ...context(after), action: "update", taskId: "T1", previousBoard: before } as const;
     assert.deepEqual(targets(update), ["w2"]);
     assert.deepEqual(targets({ ...update, board: { ...after, status: "draining" }, swarmActive: false }), []);
+    assert.deepEqual(targets({ ...update, members: update.members.slice(0, 2) }), []);
     assert.deepEqual(targets({ ...update, previousBoard: after }), []);
     assert.deepEqual(targets({ ...update, board: { ...after, status: "completed" } }), []);
+    const independent = running(register([spec(), spec("T2")]));
+    const branch = success(updateSwarmTask(independent, done)).board;
+    const notify = { ...update, ...context(branch), previousBoard: independent };
+    assert.deepEqual(targets(notify), [root.agentId]);
+    assert.deepEqual(targets({ ...notify, previousBoard: branch }), []);
+    const ended = structuredClone(after);
+    for (const task of ended.tasks.filter(item => item.dependsOn.includes("T1"))) task.status = "failed";
+    assert.deepEqual(targets({ ...update, ...context(ended) }), [root.agentId]);
     const single = running();
     const finished = success(updateSwarmTask(single, done)).board;
     for (const owner of ["native", "legacy_unknown", "doorbell"] as const) {
