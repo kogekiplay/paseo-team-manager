@@ -871,6 +871,25 @@ test("a pool over the limit retires exhausted workers until a replacement fits",
   scheduler.dispose();
 });
 
+test("an exhausted worker still leaves after its idle period when the pool exceeds the limit", async () => {
+  const h = new Harness(2);
+  h.cap = 1;
+  h.policy.maxConsecutiveClaims = 1;
+  h.enqueue(task("one"));
+  const retired: string[] = [];
+  const scheduler = h.scheduler({ onRetireIdle(_key, workers) { retired.push(...workers.map(w => w.workerId)); } });
+  await scheduler.schedule("root");
+  const [claim] = h.board.claims!;
+  success(await scheduler.doneAndClaimNext("root", h.done(claim)));
+  await scheduler.flush();
+  assert.deepEqual(retired, []);
+  h.tick(h.policy.idleRetireMs);
+  await scheduler.flush();
+  assert.deepEqual(retired, [claim.workerId]);
+  assert.deepEqual(h.errors, []);
+  scheduler.dispose();
+});
+
 test("a healthy worker is replaced only when the pool fits the limit", async () => {
   const h = new Harness(3);
   h.cap = 2;
@@ -878,8 +897,15 @@ test("a healthy worker is replaced only when the pool fits the limit", async () 
   const targets: number[] = [];
   const scheduler = h.scheduler({ onScaleUp(_key, [target]) { targets.push(target.count); } });
   await scheduler.schedule("root");
-  assert.ok(h.pool.workers.every(w => w.state === "idle"));
+  const { reads } = h;
+  h.tick(1_000);
+  await scheduler.flush();
+  assert.equal(h.reads, reads);
   h.cap = 3;
+  h.beforeRoot = () => { h.agents = [running("direct")]; };
+  await scheduler.schedule("root");
+  assert.ok(h.pool.workers.every(w => w.state === "idle"));
+  h.agents = [];
   await scheduler.schedule("root");
   assert.deepEqual(h.pool.workers.map(w => w.state).sort(), ["idle", "idle", "retired"]);
   assert.deepEqual(targets, [1]);

@@ -28,7 +28,8 @@ import {
 } from "../shared/swarm-board.ts";
 import {
   bindSwarmReservation, consumeSwarmReservation, computeSwarmAuthoritativeCapacity, computeSwarmProtectedAgentIds,
-  holdsSwarmDispatchSlot, indexSwarmBindingEvidence, measureCapacity, reconcileSwarmReservations, releaseSwarmReservation, reserveSwarmSlots,
+  fitsSwarmCapacity, holdsSwarmDispatchSlot, indexSwarmBindingEvidence, measureCapacity, measureSwarmBusyCapacity,
+  reconcileSwarmReservations, releaseSwarmReservation, reserveSwarmSlots,
   resolveSwarmReservationDeadline, DEFAULT_SWARM_MANUAL_RESERVATION_TTL_MS,
   type SwarmAuthoritativeCapacity, type SwarmCapacityInput, type SwarmLiveAgent,
   type SwarmReservation, type SwarmReservationLedger, type SwarmReservationRequest,
@@ -696,6 +697,8 @@ function wakeCapacityReason(
   const { capacity, helpersByLead } = measureCapacity(input);
   const role = capacity.byRole[agent.roleId.toLowerCase()];
   if (!capacity.capacityKnown || capacity.totalCap === null || !role || !role.effectiveCap) return "provider_unavailable";
+  // A lower limit never interrupts a task that is already claimed.
+  if (state.workerPool?.workers.some(worker => worker.agentId === agentId && worker.assignment)) return;
   if (capacity.totalRunning + capacity.totalReserved + capacity.totalPendingWakeup > capacity.totalCap) return "total_cap";
   if (role.running + role.reserved > role.effectiveCap) return "role_cap";
   if (agent.parentAgentId !== state.rootCommanderId && (!agent.parentAgentId ||
@@ -2689,7 +2692,10 @@ export class SwarmRuntimeService {
           state = this.store.getState(view.localServerId, view.rootCommanderId);
           if (!state || state.board.status !== "active") return null;
         }
-        if (state.reconciled) await this.evaluateStall(state, view, nowMs);
+        if (state.reconciled) {
+          this.wakeIdleWorkers(view.paseo, state);
+          await this.evaluateStall(state, view, nowMs);
+        }
         state = this.store.getState(view.localServerId, view.rootCommanderId);
         if (!state || state.board.status !== "active") return null;
         let summary = this.evaluate(state, view, nowMs);
@@ -3337,13 +3343,17 @@ export class SwarmRuntimeService {
       idleWorkers.push(worker.workerId);
     }
     const key = rootKey(serverId, rootCommanderId);
+    const view = this.views.get(key);
+    const busy = view && measureSwarmBusyCapacity(capacityInput(view, state, this.now())).capacity;
     // A cold pool may have neither a worker nor an alert yet. Progress updates advance
     // board and pool versions even when the actionable seats and worker counts stay the same.
+    // A member that stops working makes room for an idle resident without touching either.
     const ready = rankSwarmPoolTasks(board, this.now()).flatMap(({ task, slot }) => {
       const roleId = slot?.roleId ?? task.roleId;
       const deficit = deficits.get(roleId) ?? 0;
       if (deficit <= 0 && !idleRoles.has(roleId)) return [];
-      return [[task.taskId, task.attempt, slot?.slotId, slot?.slotAttempt, roleId, deficit]];
+      return [[task.taskId, task.attempt, slot?.slotId, slot?.slotAttempt, roleId, deficit,
+        busy && fitsSwarmCapacity(busy, roleId, 1)]];
     });
     if (!ready.length) {
       this.lastPoolRecovery.delete(key);
@@ -7790,6 +7800,13 @@ export class SwarmRuntimeService {
           wakeWorkerPool();
         } else await bell.persistStop(current.rootId, agent.id, current.deliveryKey);
         await this.watchdog.notifyRootActivity(rootKey(current.serverId, current.rootId));
+      } else if (!result?.ok && currentTurn()) {
+        // A session without a role cannot be scanned as a member, but it did hold a slot.
+        for (const [key, view] of this.views) {
+          if (view.localServerId !== serverId || !view.agents.some(item => item.agentId === agent.id)) continue;
+          view.agents = view.agents.map(item => item.agentId === agent.id ? { ...item, status: "idle" } : item);
+          await this.watchdog.notifyRootActivity(key);
+        }
       }
       return result;
     } finally {
