@@ -4862,6 +4862,7 @@ export class SwarmRuntimeService {
     const { serverId, rootCommanderId, board } = state;
     const directory = routingContext(view.context, state);
     const bell = this.bells.get(serverId);
+    const busyCapacity = () => state.workerPool && measureSwarmBusyCapacity(capacityInput(view, state, nowMs)).capacity;
     const input = {
       ...state, swarmActive: this.enabled(), nowMs, pendingWakeupAgentIds: view.pendingWakeupAgentIds,
       activeTurnAgentIds: bell?.getActiveTurnAgentIds(rootCommanderId) ?? new Set<string>(),
@@ -4870,7 +4871,7 @@ export class SwarmRuntimeService {
         queue: { held: false, items: [] } })),
     };
     // Compute the deadline locally. A reminder always requires a fresh queue and status for every member.
-    const forecast = evaluateSwarmStall({ ...input, pendingWakeupAgentIds: new Set(),
+    const forecast = evaluateSwarmStall({ ...input, busyCapacity: busyCapacity(), pendingWakeupAgentIds: new Set(),
       members: input.members.map(member => ({ ...member, status: "idle" })) });
     if (forecast.triggerScheduler) {
       this.scheduler(view.paseo, serverId).markDirty(rootKey(serverId, rootCommanderId));
@@ -4898,7 +4899,7 @@ export class SwarmRuntimeService {
     ].filter(id => !this.isClosed(serverId, id)));
     view.pendingWakeupAgentIds = pending();
     const fresh = {
-      ...input, members, refreshFailed: members.length !== inspected.length ||
+      ...input, members, busyCapacity: busyCapacity(), refreshFailed: members.length !== inspected.length ||
         state.reservations.some(ticket => ticket.status === "bound" && ticket.runId === board.runId &&
           !members.some(member => member.agentId === ticket.boundAgentId)),
       activeTurnAgentIds: bell?.getActiveTurnAgentIds(rootCommanderId) ?? new Set<string>(),

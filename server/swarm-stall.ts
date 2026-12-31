@@ -2,7 +2,9 @@ import {
   currentSwarmSubmissions, isActiveSwarmClaim, isSwarmTaskReady, type SwarmBoard, type SwarmTask,
 } from "../shared/swarm-board.ts";
 import { checkSwarmBriefPlan } from "../shared/swarm-brief.ts";
-import { getSwarmReservationEffectiveExpiryMs, type SwarmReservationLedger } from "../shared/swarm-capacity.ts";
+import {
+  fitsSwarmCapacity, getSwarmReservationEffectiveExpiryMs, type SwarmAuthoritativeCapacity, type SwarmReservationLedger,
+} from "../shared/swarm-capacity.ts";
 import {
   SWARM_DOORBELL_LIMITS as limits, swarmMemberDeliveryKey, swarmRoutingDirectory, type SwarmRoutingMember,
 } from "../shared/swarm-routing.ts";
@@ -22,6 +24,7 @@ export interface SwarmStallInput extends Pick<SwarmRuntimePrivateState,
   "parentAlerts" | "parentAlertOverflows" | "capacityDeferrals" | "workerPool" | "assignmentOutbox" | "executionLeases"> {
   board: SwarmBoard;
   reservations: SwarmReservationLedger;
+  busyCapacity?: SwarmAuthoritativeCapacity;
   /** Fresh, host-verified directory including the Commander. A failed refresh vetoes this evaluation. */
   members: readonly StallMember[];
   refreshFailed?: boolean;
@@ -81,15 +84,18 @@ function progress(input: SwarmStallInput): SwarmStallState {
 }
 
 function canSchedule(input: SwarmStallInput, workers: readonly PoolWorker[]) {
-  const { board } = input;
+  const { board, busyCapacity } = input;
   if (!workers.length || board.brief?.status === "pending") return false;
   for (const { task, slot } of rankSwarmPoolTasks(board, input.nowMs)) {
+    const roleId = slot?.roleId ?? task.roleId;
+    // A full pool needs its current owners to resume before an idle worker can take a seat.
+    if (busyCapacity?.capacityKnown && !fitsSwarmCapacity(busyCapacity, roleId, 1)) continue;
     const parent = task.parentTaskId ? board.tasks.find(item => item.taskId === task.parentTaskId) : undefined;
     if (task.parentTaskId && (!parent?.allowLeadSpawn || parent.cancelRequested || terminal(parent))) continue;
     const submitted = currentSwarmSubmissions(task);
     if (task.settlement === "review" && submitted.length >= (task.quorum ?? 1)) continue;
     for (const worker of workers) {
-      if ((slot?.roleId ?? task.roleId) !== worker.roleId || worker.parentAgentId !== (parent?.ownerAgentId ?? board.rootCommanderId)
+      if (roleId !== worker.roleId || worker.parentAgentId !== (parent?.ownerAgentId ?? board.rootCommanderId)
         || task.returnedBy === worker.agentId || (task.workspaceId && task.workspaceId !== worker.workspaceId)
         || submitted.some(entry => entry.workerId === worker.workerId)
         || task.participations?.some(entry => entry.status === "revoked" && entry.workerId === worker.workerId &&

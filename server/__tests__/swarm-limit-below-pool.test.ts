@@ -125,6 +125,23 @@ for (const asleep of [false, true]) {
   });
 }
 
+test("an owner that stopped early is reminded while other tasks wait for its slot", async t => {
+  const host = await swarmHost(t, { timers: t.mock.timers, concurrency: 3 });
+  await openPool(host, 3);
+  host.setConcurrency(1);
+  success(await host.enqueue(0, 3));
+  await host.flushScheduler();
+  await deliver(host);
+  const [claim] = claimsOf(host);
+  const actor = ownerOf(host, claim);
+  await host.complete(actor);
+  const before = received(host, actor);
+  await host.advance(180_000);
+  await deliver(host);
+  assert.equal(received(host, actor), before + 1);
+  assert.deepEqual(claimsOf(host), [claim]);
+});
+
 for (const role of ["frontend", undefined]) {
   for (const end of ["completed", "failed", "canceled", "archive"] as const) {
     test("a waiting task starts once a member outside the pool ends: " + end + (role ? "" : ", without a role"), async t => {
