@@ -371,8 +371,12 @@ function needsParentReceipt(alert: SwarmParentAlertRecord, unsentFrozen?: Readon
     (!!alert.frozenRecipientId && !unsentFrozen?.has(alert.messageId));
 }
 
-function drainingParentReceipt(accepted: boolean, attempted: boolean, retry?: ReturnType<typeof drainingProbeRetry>) {
-  if (retry) return { ...retry, status: "outcome_unknown" as const, lastErrorCode: "RECEIPT_UNAVAILABLE" };
+export function needsDrainingProbe(alert: SwarmParentAlertRecord, unsentFrozen?: ReadonlySet<string>) {
+  if (alert.status === "deferred" && alert.lastErrorCode === "NOT_ENQUEUED") return false;
+  return pendingParentAlert(alert) && (alert.status === "queued" || needsParentReceipt(alert, unsentFrozen));
+}
+
+function drainingParentReceipt(accepted: boolean, attempted: boolean) {
   if (accepted) return { status: "settled" as const, nextRetryAtMs: undefined };
   return { status: "suppressed" as const, nextRetryAtMs: undefined,
     lastErrorCode: attempted ? "DELIVERY_UNKNOWN" : "RUN_DRAINING" };
@@ -429,7 +433,9 @@ function isPoolDispatchFailure(board: SwarmBoard, kind: SwarmParentAlertRecord["
 }
 
 function readyForRole(board: SwarmBoard, roleId: string) {
-  return board.tasks.find(row => readySwarmPoolTask(board, row) && (row.slots
+  // Validate an existing missing-model alert against the work it still blocks.
+  const work = board.status === "draining" ? { ...board, status: "active" as const } : board;
+  return board.tasks.find(row => readySwarmPoolTask(work, row) && (row.slots
     ? row.slots.some(slot => !slot.claimId && slot.roleId === roleId) : row.roleId === roleId));
 }
 
@@ -443,7 +449,7 @@ function validWorkerFailure(
   if (alert.kind === "dispatch_failed" && alert.lastErrorCode === "UNRESOLVED_MODEL") {
     const { roleId, dispatchId } = alert;
     const pool = root.workerPool;
-    if (!roleId || !pool || board.status !== "active" || !matchesSwarmRunScope(board, pool) ||
+    if (!roleId || !pool || board.status === "completed" || !matchesSwarmRunScope(board, pool) ||
         alert.sourceAgentId !== board.rootCommanderId || alert.recipientId !== board.rootCommanderId ||
         alert.deliveryOwner !== "doorbell" || !dispatchId || alert.taskId !== dispatchId ||
         !/^missing-model-[a-f0-9]{64}$/.test(dispatchId) || root.isModelMissing?.(roleId, dispatchId) === false) return false;
@@ -455,14 +461,14 @@ function validWorkerFailure(
   const welcome = root.workerDispatchJobs?.find(item => item.initialMessageId === alert.dispatchId);
   if (welcome) {
     const worker = root.workerPool?.workers.find(item => item.workerId === welcome.workerId);
-    return board.status === "active" && matchesSwarmRunScope(board, welcome) && welcome.openedWithSwarmTools &&
+    return board.status !== "completed" && matchesSwarmRunScope(board, welcome) && welcome.openedWithSwarmTools &&
       (welcome.phase === "queued" || welcome.inFlightMessageId === welcome.initialMessageId) &&
       worker?.agentId === welcome.preallocatedAgentId && !worker.assignment && !["retired", "retiring"].includes(worker.state) &&
       alert.taskId === welcome.workerId && alert.roleId === welcome.roleId && alert.attempt === 1 &&
       alert.deliveryOwner === "doorbell" && alert.sourceAgentId === board.rootCommanderId && alert.recipientId === board.rootCommanderId;
   }
   const job = root.workerDispatchJobs?.find(item => item.workerId === alert.dispatchId && item.phase === "failed");
-  if (!job || !matchesSwarmRunScope(board, job) || board.status !== "active" || job.roleId !== alert.roleId ||
+  if (!job || !matchesSwarmRunScope(board, job) || board.status === "completed" || job.roleId !== alert.roleId ||
       alert.deliveryOwner !== "doorbell" || alert.sourceAgentId !== board.rootCommanderId ||
       (alert.recipientId !== board.rootCommanderId && alert.recipientId !== job.parentAgentId)) return false;
   const desired = root.workerPool?.desiredByRole[job.roleId];
@@ -548,9 +554,12 @@ export function stageSwarmParentAlert(
   const { taskId, dispatchId, deliveryOwner, roleId, parentAgentId } = ticket;
   const attempt = ticket.taskAttempt ?? 1;
   const task = board.tasks.find(item => item.taskId === taskId);
-  if (board.status !== "active" || board.runId !== ticket.runId || board.generation !== ticket.generation ||
+  if (board.status === "completed" || board.runId !== ticket.runId || board.generation !== ticket.generation ||
       board.rootCommanderId !== ticket.rootCommanderId ||
       (deliveryOwner !== "doorbell" && deliveryOwner !== "native")) return;
+  // Probing an old dispatch while draining cannot initiate another dispatch alert.
+  if (board.status === "draining" && (kind === "reservation_timeout" || kind === "capacity_starved" ||
+      (kind.startsWith("dispatch_") && lastErrorCode !== "TURN_START_FAILED"))) return;
   const recipientId = input.recipientId ?? parentAgentId;
   const { peerWakeRequired } = input;
   const sourceAgentId = ticket.boundAgentId ?? board.rootCommanderId;
@@ -809,6 +818,15 @@ function indexedParentAlert(root: Pick<SwarmRuntimePrivateState, "criticalAlerts
     item.attempt === alert.attempt && item.senderAgentId === alert.sourceAgentId);
 }
 
+// A parent outbox record and its batched fallback share one directed event.
+function retireIndexedAlert(root: SwarmDoorbellRoot, patch: SwarmDoorbellPatch, alert: SwarmParentAlertRecord) {
+  const indexed = indexedParentAlert(root, alert);
+  if (!indexed) return;
+  patch.criticalAlerts = (patch.criticalAlerts ?? root.criticalAlerts)?.filter(item => item !== indexed);
+  patch.pendingNotifications = (patch.pendingNotifications ?? root.pendingNotifications)?.filter(item => item.needsResync ||
+    item.deliveryKey !== indexed.deliveryKey || item.fromSeq !== indexed.eventSeq);
+}
+
 // A summary covers multiple tasks. It must survive retirement of the particular task
 // whose slot or receipt released it, while still honoring the original wake policy.
 function overflowSummary(
@@ -826,27 +844,9 @@ function overflowSummary(
   };
 }
 
-function settleDrainingOverflows(root: SwarmDoorbellRoot, patch: SwarmDoorbellPatch) {
-  let suppressed = root.parentAlertOverflows?.reduce((count, row) => addOverflowCount(count, row.count), 0) ?? 0;
-  if (root.parentAlertOverflows?.length) patch.parentAlertOverflows = [];
-  if (root.capacityDeferrals?.length) patch.capacityDeferrals = [];
-  patch.parentAlerts = patch.parentAlerts?.map((alert, index) => {
-    if (alert === root.parentAlerts?.[index] || pendingParentAlert(alert) || alert.nextRetryAtMs !== undefined) return alert;
-    const remaining = releaseOverflow(alert, alert.status === "settled");
-    suppressed = addOverflowCount(suppressed, remaining.overflowCount);
-    return { ...alert, overflowCount: undefined, frozenOverflowCount: undefined };
-  });
-  if (suppressed) {
-    (patch.context ??= { explicitEvents: [] }).explicitEvents.push({
-      kind: "peer_wake", targetAgentId: root.board.rootCommanderId, wakeReason: "blocker",
-      deliveryStatus: "suppressed", summary: "PARENT_ALERT_OVERFLOW", count: suppressed,
-    });
-  }
-}
-
 function refillParentAlerts(root: SwarmDoorbellRoot, patch: ParentAlertPatch, now: number, retiredRecipient?: string) {
   const recipients = new Set<string>();
-  if (root.board.status !== "active") return recipients;
+  if (root.board.status === "completed") return recipients;
   const { rootCommanderId, generation, runId, serverId } = root.board;
   const retired: string[] = [];
   const records = patch.parentAlerts ?? root.parentAlerts ?? [];
@@ -865,7 +865,8 @@ function refillParentAlerts(root: SwarmDoorbellRoot, patch: ParentAlertPatch, no
     return overflowSummary(rootCommanderId, recipientId, digest, overflowCount, now,
       !!alert.escalatedToRoot || recipientId !== alert.recipientId, alert.peerWakeRequired);
   });
-  const rows = root.parentAlertOverflows ?? [];
+  // A cold receipt probe has no verified Lead directory for rerouting.
+  const rows = root.members.length ? root.parentAlertOverflows ?? [] : [];
   if (rows.length) {
     const retain = (alert: SwarmParentAlertRecord) => pendingParentAlert(alert) || alert.queuedReceiptPending;
     const available = MAX_SWARM_PARENT_ALERTS - next.filter(retain).length;
@@ -991,11 +992,17 @@ export function retireSwarmTaskWakes(
       return false;
     });
   }
-  if (state.parentAlerts && stale.size) {
+  if (state.parentAlerts?.some(alert => retired.has(alert.taskId) && pendingParentAlert(alert))) {
     patch.parentAlerts = state.parentAlerts.map(alert => {
       // Frozen receipts and overflow counts have their own settlement path.
-      if (alert.kind !== "task_stalled" || !stale.has(alert.progressEpoch) || !indexedParentAlert(state, alert) ||
-          !pendingParentAlert(alert) || needsParentReceipt(alert) || alert.overflowCount || alert.frozenOverflowCount) return alert;
+      if (!pendingParentAlert(alert) || needsParentReceipt(alert) || alert.overflowCount || alert.frozenOverflowCount) return alert;
+      // A paused parent may never enter a delivery lane before completing the
+      // run. Retire superseded turn and exit alerts along with the task itself.
+      const task = board.tasks.find(item => item.taskId === alert.taskId);
+      const obsolete = task && retired.has(task.taskId) && (task.dropped || task.attempt !== alert.attempt ||
+        task.status === "done" || (task.status === "failed" && alert.kind !== "task_failed"));
+      const resolved = alert.kind === "task_stalled" && stale.has(alert.progressEpoch) && indexedParentAlert(state, alert);
+      if (!obsolete && !resolved) return alert;
       return { ...alert, status: "suppressed", lastErrorCode: "STALE_INTENT", nextRetryAtMs: undefined };
     });
   }
@@ -1065,6 +1072,10 @@ function authorization(
   if (sender.agentId === recipient.agentId && !(reason === "stall" && sender.roleKind === "commander")) return;
   const ticket = root.reservations.find(item => item.dispatchId === sender.dispatchId);
   const parent = sender.parentAgentId === recipient.agentId;
+  if (root.board.status === "draining") {
+    if (!parent && recipient.roleKind !== "commander") return;
+    if (reason !== "completion" && reason !== "blocker" && !(reason === "mention" && recipient.roleKind === "commander")) return;
+  }
   const resident = isSwarmResident(root, sender);
   const managed = ticket?.deliveryOwner === "doorbell" || (!ticket && (!!sender.claimId || resident));
   // The existing journal encodes pool handoffs as exempt dependency intents.
@@ -1369,7 +1380,7 @@ export class SwarmDoorbell {
         ...cursor, queuedWithdrawals: remaining.length ? remaining : undefined,
       } };
     }
-    if (alert?.status === "suppressed" && alert.overflowCount && root.board.status === "active") {
+    if (alert?.status === "suppressed" && alert.overflowCount && root.board.status !== "completed") {
       await this.commitParentChanges(root, patch);
     } else if (patch.parentAlerts || patch.deliveryState) {
       await this.commit(rootId, patch, undefined, "withdrawal");
@@ -1434,11 +1445,14 @@ export class SwarmDoorbell {
       for (const message of entries.values()) {
         const alert = root?.parentAlerts?.find(item => item.messageId === message.messageId);
         const pending = alert && pendingParentAlert(alert);
-        // cancelRoot stops the live lanes on drain. A frozen parent ID still belongs
-        // to the receipt probe unless a close, read or task/claim change invalidates it.
+        // A frozen parent ID belongs to the receipt probe unless a close, read
+        // or task/claim change invalidates it. Keep accepted parent notices queued.
         const probing = root?.board.status === "draining" && pending && hasPendingParentReceipt(alert);
+        const directory = root;
+        const peer = directory?.board.status === "draining" && !alert && message.recipientId !== rootId &&
+          !message.tasks.some(task => task.sourceAgentId && memberFor(directory, task.sourceAgentId)?.parentAgentId === message.recipientId);
         const keepExit = alert && residentExit(alert) && alert.status === "settled";
-        const retired = !probing && ((this.disposed && !keepExit) || message.stale || (root && root.board.status !== "active") ||
+        const retired = !probing && ((this.disposed && !keepExit) || message.stale || root?.board.status === "completed" || peer ||
           this.now() - message.enqueuedAtMs >= SWARM_SNAPSHOT_RETENTION_MS);
         if (!retired && !matches?.(message) && (!root || !staleQueuedMessage(root, message, alert))) continue;
         message.stale = true;
@@ -1738,7 +1752,7 @@ export class SwarmDoorbell {
           }
           const { root, cursor, key } = target;
           const task = root.board.tasks.find(item => item.taskId === target.member.taskId);
-          if (root.board.status !== "active" || (task && (task.dropped || task.awaitingRedispatch ||
+          if (root.board.status === "completed" || (task && (task.dropped || task.awaitingRedispatch ||
               task.status === "done" || task.status === "failed" || task.attempt !== target.member.attempt))) return;
           const pausedReason = outcome === "failed" ? "turn_failed" : "user_canceled";
           if (turn.turnId && cursor.lastOutcomeTurnId === turn.turnId) return;
@@ -1912,7 +1926,10 @@ export class SwarmDoorbell {
     if (!snapshot || snapshot.board.status !== "draining" || this.disposed) return;
     const { board } = snapshot;
     const now = this.now();
-    const due = (alert: SwarmParentAlertRecord) => isSwarmParentAlertUnsettled(alert) && (alert.nextRetryAtMs ?? 0) <= now;
+    // Unsent alerts stay in the delivery lane. Only the host can settle a send
+    // that might already have reached its recipient.
+    const due = (alert: SwarmParentAlertRecord) => needsDrainingProbe(alert, this.unsentFrozen) &&
+      (alert.nextRetryAtMs ?? 0) <= now;
     const parents = snapshot.parentAlerts?.filter(due) ?? [];
     const dueIds = new Set(parents.map(alert => alert.messageId));
     const receipts = new Map<string, ReadonlySet<string> | undefined>();
@@ -1922,14 +1939,15 @@ export class SwarmDoorbell {
       receipts.set(recipient, await this.receiptIds(recipient));
       if (this.disposed) return;
     }
-    if (parents.length || snapshot.parentAlertOverflows?.length || snapshot.capacityDeferrals?.length) {
+    if (parents.length) {
       await this.deps.withRootLock(rootId, async () => {
         const root = await this.deps.readRootState(rootId);
         if (this.disposed || root?.board.status !== "draining" || root.board.runId !== board.runId ||
             root.board.generation !== board.generation) return;
         const explicitEvents: SwarmEventDraft[] = [];
+        const patch: SwarmDoorbellPatch = { context: { explicitEvents } };
         let changed = false;
-        const parentAlerts = root.parentAlerts?.map(alert => {
+        patch.parentAlerts = root.parentAlerts?.map(alert => {
           if (!dueIds.has(alert.messageId) || !due(alert)) return alert;
           const ids = receipts.get(alert.frozenRecipientId ?? alert.recipientId);
           const accepted = alert.status === "queued" || !!ids?.has(alert.messageId);
@@ -1938,12 +1956,14 @@ export class SwarmDoorbell {
           const attempted = needsParentReceipt(alert, this.unsentFrozen);
           changed = true;
           if (!accepted && attempted && ids === undefined) return { ...alert, ...parentProbeRetry(alert, now) };
-          const updated = { ...alert, ...drainingParentReceipt(accepted, attempted), updatedAtMs: now };
+          const updated = { ...alert, ...drainingParentReceipt(accepted, attempted),
+            ...releaseOverflow(alert, accepted), updatedAtMs: now };
+          retireIndexedAlert(root, patch, alert);
           explicitEvents.push(parentAlertEvent(updated));
           return updated;
         });
-        if (changed || root.parentAlertOverflows?.length || root.capacityDeferrals?.length) {
-          await this.commitParentChanges(root, { parentAlerts, context: { explicitEvents } });
+        if (changed) {
+          await this.commitParentChanges(root, patch);
         }
       });
     }
@@ -1999,9 +2019,10 @@ export class SwarmDoorbell {
     }
     const summary = failure === "permanent" ? "UNREACHABLE" : failure === "retryable" ? "NOT_ENQUEUED" :
       failure ? "DELIVERY_UNKNOWN" : "ACCEPTED";
-    await this.commit(root.board.rootCommanderId, { ...clearDeferral(root, key),
+    await this.commitParentChanges(root, { ...prune(root, key, throughSeq, batch.authorizations),
+      ...clearDeferral(root, key),
       deliveryState: { ...root.deliveryState, [key]: next } },
-      peerWake(member ?? { agentId }, batch, failure ? "failed" : "queued", summary), true);
+      peerWake(member ?? { agentId }, batch, failure ? "failed" : "queued", summary));
   }
 
   private stopLanes(rootId: string, matches?: (key?: string) => boolean) {
@@ -2203,7 +2224,9 @@ export class SwarmDoorbell {
         !(residentExit(item) && root?.resumingOwners?.has(item.sourceAgentId)));
       const alert = pending?.find(item => item.status === "queued" || receipts?.has(item.messageId)) ??
         pending?.find(item => root && !peerGateClosed(root, item)) ?? pending?.[0];
-      if (!this.disposed && !lane.canceled && root?.swarmActive && root.board.status === "active" && alert) {
+      if (root?.board.status === "draining" && (target?.cursor.inFlightMessageId ||
+          (alert && needsDrainingProbe(alert, this.unsentFrozen)))) return;
+      if (!this.disposed && !lane.canceled && root?.swarmActive && root.board.status !== "completed" && alert) {
         const live = target ?? targetFor(root, agentId);
         const task = root.board.tasks.find(item => item.taskId === live?.member.taskId);
         if (agentId === rootId && live && host !== "permanent" &&
@@ -2217,7 +2240,8 @@ export class SwarmDoorbell {
         }
       }
       if (changed && !target) return;
-      if (this.disposed || lane.canceled || !target || !target.root.swarmActive || target.root.board.status !== "active") {
+      if (this.disposed || lane.canceled || !target || !target.root.swarmActive || target.root.board.status === "completed" ||
+          (target.root.board.status === "draining" && !["commander", "lead"].includes(target.member.roleKind))) {
         this.clear(lane);
         return;
       }
@@ -2251,7 +2275,7 @@ export class SwarmDoorbell {
     if (this.disposed || lane.canceled) return;
     const current = targetFor(latest, agentId, flight.key);
     const revoked = !current || !current.root.swarmActive ||
-      current.root.board.status !== "active" || current.cursor.inFlightMessageId !== flight.messageId ||
+      current.root.board.status === "completed" || current.cursor.inFlightMessageId !== flight.messageId ||
       !frozenBatch(current) || current.cursor.lastReadSeq >= flight.batch.throughSeq;
     const accepted = typeof fresh !== "string" && fresh.queue.items.some(item => item.id === flight.messageId);
     const full = !accepted && !revoked && latest?.canAdmitWake?.(agentId) === false;
@@ -2282,9 +2306,10 @@ export class SwarmDoorbell {
     if (rejected) this.forgetQueued(rejected);
     await this.deps.withRootLock(rootId, async () => {
       const root = await this.deps.readRootState(rootId);
-      if (root?.board.status === "draining") {
+      if (root?.board.status === "draining" && failure &&
+          (failure !== "retryable" || snapshot?.board.status !== "draining")) {
         return this.commitDrainingReceipt(root, flight.key, agentId, flight.messageId,
-          flight.batch.throughSeq, flight.payloadHash, intercepted ? "retryable" : failure, probeUnavailable);
+          flight.batch.throughSeq, flight.payloadHash, failure, probeUnavailable);
       }
       const target = targetFor(root, agentId, flight.key);
       const cursor = target?.cursor;
@@ -2349,7 +2374,6 @@ export class SwarmDoorbell {
         };
       });
     }
-    if (root.board.status === "draining") settleDrainingOverflows(root, patch);
     const recipients = refillParentAlerts(root, patch, this.now(), retiredRecipient);
     // Settlements move existing counts between alert IDs, recipients and rows.
     if (patch.parentAlerts) patch.parentAlertOverflowAdded ??= 0;
@@ -2369,13 +2393,8 @@ export class SwarmDoorbell {
     const updated = { ...alert, ...changes, updatedAtMs: this.now() };
     const event = pendingParentAlert(updated) ? undefined : parentAlertEvent(updated);
     if (event) {
-      if (root.board.status === "active") Object.assign(updated, releaseOverflow(updated, updated.status === "settled"));
-      const indexed = indexedParentAlert(root, alert);
-      if (indexed) {
-        patch.criticalAlerts = root.criticalAlerts?.filter(item => item !== indexed);
-        patch.pendingNotifications = root.pendingNotifications?.filter(item => item.needsResync ||
-          item.deliveryKey !== indexed.deliveryKey || item.fromSeq !== indexed.eventSeq);
-      }
+      if (root.board.status !== "completed") Object.assign(updated, releaseOverflow(updated, updated.status === "settled"));
+      retireIndexedAlert(root, patch, alert);
       const member = memberFor(root, alert.recipientId);
       if (member) Object.assign(patch, clearDeferral(root, swarmMemberDeliveryKey(member)));
     }
@@ -2569,7 +2588,7 @@ export class SwarmDoorbell {
     lane: Lane, root: SwarmDoorbellRoot | null, flight: SwarmParentAlertRecord, fresh: SwarmDoorbellAgentState | Failure,
   ) {
     const { agentId } = lane;
-    if (this.disposed || lane.canceled || !root || root.board.status !== "active") return;
+    if (this.disposed || lane.canceled || !root || root.board.status === "completed") return;
     const current = root.parentAlerts?.find(item => item.digest === flight.digest);
     if (current?.status !== "frozen" || current.messageId !== flight.messageId || current.frozenText !== flight.frozenText ||
         current.frozenRecipientId !== agentId || current.frozenSourceAgentId !== flight.sourceAgentId) return;
@@ -2602,6 +2621,7 @@ export class SwarmDoorbell {
     const state = this.parentSendState(lane, this.deps.currentRootState ? this.deps.currentRootState(rootId) : prepared, flight, fresh);
     if (!state) return;
     const { root, current, target, accepted, revoked, gated, busy } = state;
+    const startedInDrain = root.board.status === "draining";
     let failure: Failure | undefined;
     let receipts: ReadonlySet<string> | undefined;
     const throughSeq = parentThroughSeq(root, current);
@@ -2648,13 +2668,8 @@ export class SwarmDoorbell {
         else this.schedule(lane, retry.nextRetryAtMs);
         return;
       }
-      if (latest.board.status === "draining") {
-        const confirmed = accepted || (sent && !failure) || !!receipts?.has(alert.messageId);
-        const unavailable = !confirmed && needsParentReceipt(alert, this.unsentFrozen) && !receipts &&
-          (failure === "ambiguous" || failure === "permanent" || (!sent && typeof fresh === "string"));
-        const retry = unavailable ? parentProbeRetry(alert, this.now()) : undefined;
-        await this.saveParentAlert(latest, alert, drainingParentReceipt(confirmed, sent, retry));
-        if (retry) void this.deps.onBusyDeadline?.(rootId);
+      if (latest.board.status === "draining" && sent && failure && (!startedInDrain || failure === "ambiguous")) {
+        await this.saveParentAlert(latest, alert, drainingParentReceipt(!!receipts?.has(alert.messageId), true));
         return;
       }
       if (redirect) {

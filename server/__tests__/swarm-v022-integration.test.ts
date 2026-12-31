@@ -1237,6 +1237,29 @@ test("a pool-only commander plan resumes after the last submission and validates
   assert.equal(f.afterCreate.mock.callCount(), 2);
 });
 
+for (const status of ["done", "failed", "blocked"] as const) {
+  test("a draining resident reports " + status + " to the commander with peer wakes off", async t => {
+    const f = await fixture(t);
+    f.settings.swarmMode.peerWake = false;
+    await f.plan({ operationId: "launch", pool: pool(1), tasks: [task("first")] });
+    const claim = await f.pull();
+    const agent = f.agent();
+    await toggleSwarm(f, false);
+    if (status === "done") {
+      const result = await f.done(claim, true);
+      assert.ok("next" in result && result.next === null);
+    } else {
+      success(await f.board({ action: "update", operationId: "report", taskId: claim.taskId, claimId: claim.claimId,
+        expectedVersion: claim.version, status, ...(status === "blocked" ? { blocker: "review" } : { evidence: "failed" }) }, agent));
+    }
+    await until(() => f.queue.size === 1 && !f.state().pendingNotifications?.length);
+    assert.deepEqual([...f.queue.values()].map(item => item.recipient), [f.root.id]);
+    assert.equal(f.state().board.status, "draining");
+    assert.equal(f.state().board.tasks[0].status, status);
+    assert.equal(f.afterCreate.mock.callCount(), 1);
+  });
+}
+
 test("a resumed run keeps the claim in progress and its worker goes on to the pending task", async t => {
   const f = await fixture(t);
   await f.plan({ operationId: "launch", pool: pool(1), tasks: [task("first"), task("next")] });

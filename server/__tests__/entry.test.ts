@@ -2170,12 +2170,29 @@ test("Paseo 0.22.4 opens bind labels once, route Helper cleanup to Root and resu
     assert.match(resumed!.appendSystemPrompt!.join(""), /高扇出.*每批≤32项/);
   }
   await fixture.dispose();
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
   fixture = boot();
   const draining = await open(root);
   assert.deepEqual(names(draining), [board]);
   assert.doesNotMatch(draining!.appendSystemPrompt!.join(""), /高扇出|每批≤32项|team_swarm_plan/);
   const read = await call(draining, root, board, { action: "read" });
   assert.partialDeepStrictEqual(read.structuredContent, { ok: true, status: "draining" });
+  t.mock.timers.tick(31 * 60_000);
+  fixture.updateSettings({ status: "ready", revision: "2", values: active });
+  await changed.mock.calls.at(-1)!.result;
+  const late = await open(root);
+  assert.deepEqual(names(late), [board, plan]);
+  assert.match(late!.appendSystemPrompt!.join(""), /排空中[\s\S]*team_swarm_plan.*pool.*newRun/);
+  const blocked = await call(late, root, board, {
+    action: "post", operationId: "late-post", messageKind: "finding", body: "pending",
+  });
+  assert.partialDeepStrictEqual(blocked.structuredContent, { ok: false, code: "RUN_DRAINING" });
+  assert.match(blocked.text!, /team_swarm_plan.*newRun/);
+  const more = await call(late, root, plan, { operationId: "more", tasks: [{ ...task, taskId: "more" }] });
+  assert.partialDeepStrictEqual(more.structuredContent, { ok: true, status: "active",
+    runId: (read.structuredContent as { runId: string }).runId });
+  fixture.updateSettings({ status: "ready", revision: "3", values: configured });
+  await changed.mock.calls.at(-1)!.result;
   const finished = await call(await open(lead), lead, board, {
     action: "update", operationId: "finish-lead", taskId: "lead", status: "done", expectedVersion: 2, evidence: "verified",
   });

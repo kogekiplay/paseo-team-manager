@@ -2781,6 +2781,75 @@ async function disableSwarm(f: Fixture) {
   assert.equal(f.state().board.status, "draining");
 }
 
+for (const status of ["done", "blocked", "failed"] as const) {
+  test("draining delivers a Helper's " + status + " report to the Lead once", async t => {
+    const f = await fixture(t);
+    const { lead, helper } = await planHelper(f);
+    await f.board({ action: "claim", taskId: "helper", operationId: "claim", expectedVersion: 1 }, helper);
+    await f.board({ action: "update", taskId: "helper", operationId: "work", status: "in_progress", expectedVersion: 2 }, helper);
+    await disableSwarm(f);
+    f.sends.length = 0;
+    const input = { action: "update", taskId: "helper", operationId: "report", expectedVersion: 3,
+      status, ...(status === "blocked" ? { blocker: "waiting for review" } : { evidence: "checked" }) };
+    await f.board(input, helper);
+    await until(() => f.sends.length > 0 && !f.state().pendingNotifications?.length);
+    await f.board(input, helper);
+    await f.runtime.flush();
+    assert.deepEqual(f.sends.map(send => [send.id, send.options.sourceAgentId]), [[lead.id, helper.id]]);
+    assert.deepEqual(f.withdrawals, []);
+    assert.ok(!f.state().criticalAlerts?.length);
+    assert.ok(f.state().parentAlerts?.every(alert => alert.status === "settled") ?? true);
+  });
+}
+
+for (const outcome of ["failed", "canceled", "closed"] as const) {
+  test("draining reports a member that stopped during an active turn, " + outcome, async t => {
+    const f = await fixture(t);
+    await f.plan([task("api")]);
+    const child = f.agent("api");
+    await f.runtime.onAgentTurnBefore(f.paseo, child, "busy");
+    await disableSwarm(f);
+    f.sends.length = 0;
+    if (outcome === "closed") {
+      f.rows.delete(child.id);
+      await f.runtime.onAgentEnded(f.paseo, child);
+    } else {
+      await f.runtime.onAgentTurnAfter(f.paseo, child, "busy", outcome);
+    }
+    await until(() => f.state().parentAlerts?.[0]?.status === "settled");
+    assert.deepEqual(f.sends.map(send => [send.id, send.options.sourceAgentId]), [[f.root.id, child.id]]);
+    assert.equal(f.state().parentAlerts![0].kind, outcome === "closed" ? "agent_exited_unsubmitted" : "turn_" + outcome);
+  });
+}
+
+for (const reload of [false, true]) {
+  test("an undelivered blocker survives draining and a busy parent, reload=" + reload, async t => {
+    const f = await fixture(t);
+    await f.plan([task("api")]);
+    const child = f.agent("api");
+    await f.board({ action: "claim", taskId: "api", operationId: "claim", expectedVersion: 1 }, child);
+    await f.board({ action: "update", taskId: "api", operationId: "start", status: "in_progress", expectedVersion: 2 }, child);
+    Object.assign(f.root, { status: "running" });
+    await f.board({ action: "update", taskId: "api", operationId: "report", status: "blocked",
+      blocker: "review", expectedVersion: 3 }, child);
+    const alert = f.state().parentAlerts![0];
+    await disableSwarm(f);
+    assert.equal(f.state().parentAlerts![0].digest, alert.digest);
+    assert.equal(f.state().criticalAlerts?.length, 1);
+    assert.equal(f.state().pendingNotifications?.length, 1);
+    f.sends.length = 0;
+    if (reload) await f.restart();
+    Object.assign(f.root, { status: "idle" });
+    if (reload) f.runtime.observePaseo(f.paseo);
+    else await f.runtime.onAgentOpened(f.paseo, f.root);
+    await until(() => f.state()?.parentAlerts?.[0]?.status === "settled");
+    await f.runtime.onAgentOpened(f.paseo, f.root);
+    assert.deepEqual(f.sends.map(send => [send.id, send.options.sourceAgentId]), [[f.root.id, child.id]]);
+    assert.deepEqual(f.state().pendingNotifications, []);
+    assert.deepEqual(f.state().criticalAlerts, []);
+  });
+}
+
 function queueEvidence(f: Fixture, t: TestContext, target: string, id: string) {
   const ref = f.paseo.agents.ref.bind(f.paseo.agents);
   t.mock.method(f.paseo.agents, "ref", (agentId: string) => {
@@ -2921,9 +2990,9 @@ test("runtime plan uses the generation floor after a 24-hour sweep", async t => 
   assert.equal(f.sends.length, 1);
 });
 
-test("QUEUE_FULL before Worker exit survives PARENT_CLOSED and cold draining with no active intent", async t => {
+test("QUEUE_FULL before Worker exit survives cold draining and only the exit alert is delivered", async t => {
   const f = await fixture(t, { async onSend() {
-    throw Object.assign(new Error("full"), { code: "QUEUE_FULL" });
+    if (f.sends.length === 1) throw Object.assign(new Error("full"), { code: "QUEUE_FULL" });
   } });
   const result = await f.plan([task("api")]);
   assert.equal(result.results?.[0].errorCode, "SEND_REJECTED");
@@ -2937,11 +3006,15 @@ test("QUEUE_FULL before Worker exit survives PARENT_CLOSED and cold draining wit
   await disableSwarm(f);
   const expectedVersion = f.state().board.revision;
   await f.restart();
+  f.runtime.observePaseo(f.paseo);
+  await until(() => f.state()?.parentAlerts?.some(alert => alert.status === "settled") === true);
   await f.board({ action: "complete_run", operationId: "finish", expectedVersion });
   assert.equal(f.state().board.status, "completed");
   assert.equal(f.state().dispatchJobs![0].phase, "failed");
   assert.deepEqual(f.state().reservations, []);
-  assert.deepEqual([f.creates.length, f.sends.length], [1, 1]);
+  assert.equal(f.creates.length, 1);
+  assert.deepEqual(f.sends.map(send => send.id), [worker.id, f.root.id]);
+  assert.equal(f.state().parentAlerts![0].kind, "agent_exited_unsubmitted");
 });
 
 test("draining accepts a matching Root queue receipt before the first complete_run while send is pending", async t => {
@@ -3546,8 +3619,8 @@ for (const entry of ["startup", "settings"]) {
     } else f.runtime.observePaseo(f.paseo);
     await f.runtime.flush();
     assert.deepEqual(f.state().parentAlerts?.map(a => a.status), ["settled", "suppressed"]);
-    assert.equal(f.state().parentAlertOverflows, undefined);
-    assert.equal(f.state().capacityDeferrals, undefined);
+    assert.equal(f.state().parentAlertOverflows?.[0].count, 2);
+    assert.equal(f.state().capacityDeferrals?.length, 1);
     assert.equal(f.state().dispatchJobs![0].phase, "queued");
     assert.ok(Object.values(f.state().deliveryState!).every(cursor => !cursor.inFlightMessageId));
     assert.equal(f.runtime["views"].size, 0);

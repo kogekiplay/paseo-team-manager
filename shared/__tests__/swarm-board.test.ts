@@ -198,9 +198,9 @@ test("ended workers use the pre-release binding even before claim or after the h
     const submitted = success(updateSwarmTask(active, { ...done, status })).board;
     assert.deepEqual(computeSwarmEndedAlerts(boundContext(submitted)), []);
   }
-  for (const status of ["draining", "completed"] as const) {
-    assert.deepEqual(computeSwarmEndedAlerts({ ...context, board: { ...active, status } }), []);
-  }
+  assert.deepEqual(computeSwarmEndedAlerts({ ...context, board: { ...active, status: "draining" }, swarmActive: false }),
+    computeSwarmEndedAlerts(context));
+  assert.deepEqual(computeSwarmEndedAlerts({ ...context, board: { ...active, status: "completed" } }), []);
 });
 
 test("the last exiting sibling wakes its direct Lead or falls back to Root, and a Lead reports unfinished children", () => {
