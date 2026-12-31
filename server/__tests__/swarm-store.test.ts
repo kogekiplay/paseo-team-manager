@@ -8,7 +8,7 @@ import { basename, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import {
-  claimSwarmTask, createSwarmBoard, MAX_SWARM_SNAPSHOT_BYTES, postSwarmMessage, registerSwarmTasks, setSwarmBrief,
+  claimSwarmTask, createSwarmBoard, MAX_SWARM_SNAPSHOT_BYTES, postSwarmMessage, registerSwarmTasks, resolveSwarmItem, setSwarmBrief,
   SWARM_SNAPSHOT_RETENTION_MS,
   type SwarmBoardSnapshot,
 } from "../../shared/swarm-board.ts";
@@ -1379,30 +1379,160 @@ test("claim recovery projects empty-path pre-reservations and fences deleted hol
   assert.equal((await store.readClaimRoots(server)).complete, false);
 });
 
-test("draining retires queued ordinary work and backoff but preserves unresolved send evidence", async t => {
-  const directory = await temporaryDirectory(t);
-  const store = new SwarmStore({ directory, now });
-  const initial = success(await store.getOrCreateRun(server, root, generation));
-  const key = JSON.stringify(["root", initial.board.runId, initial.runGeneration, root]);
+function notices(state: SwarmRootRuntimeState) {
+  const key = JSON.stringify(["root", state.board.runId, state.runGeneration, root]);
   const cursor = { lastReadSeq: 0, lastNudgedSeq: 0, lastWakeAtMs: null, inFlightMessageId: null,
     inFlightThroughSeq: null, inFlightPayloadHash: null, pausedReason: null, lastOutcomeTurnId: null,
     retryCount: 2, nextRetryAtMs: nowMs + 2000 };
-  const pendingNotifications = [
-    { fromSeq: 1, throughSeq: 1, needsResync: true as const },
-    { fromSeq: 2, throughSeq: 2, deliveryKey: key, wakeReason: "mention" as const },
-  ];
-  success(await store.saveState(initial, { deliveryState: { [key]: cursor }, pendingNotifications }));
+  return {
+    deliveryState: { [key]: cursor },
+    pendingNotifications: [
+      { fromSeq: 1, throughSeq: 1, needsResync: true as const },
+      { fromSeq: 2, throughSeq: 2, deliveryKey: key, wakeReason: "mention" as const },
+    ],
+    criticalAlerts: [{ kind: "TASK_FAILED" as const, senderAgentId: "worker", recipientAgentId: root, deliveryKey: key,
+      taskId: "work", attempt: 1, eventSeq: 3, revision: 1 }],
+    capacityDeferrals: [{ deliveryKey: key, reason: "total_cap" as const, firstDeferredAtMs: nowMs,
+      lastCheckedAtMs: nowMs, nextRetryAtMs: nowMs + 5000 }],
+  };
+}
+
+function enqueue(board: SwarmBoardSnapshot, taskId: string) {
+  const result = registerSwarmTasks(board, {
+    actor: actor(board), operationId: "add-" + taskId, nowMs,
+    tasks: [{ roleId: "backend", taskId, title: "Work", goal: "Finish" }],
+  });
+  assert.ok(result.ok);
+  return result.board;
+}
+
+function reactivate(board: SwarmBoardSnapshot) {
+  const result = resolveSwarmItem(board, {
+    actor: actor(board), operationId: "resume", nowMs, resolution: { kind: "transition_run", status: "active" },
+  });
+  assert.ok(result.ok);
+  return result.board;
+}
+
+test("draining keeps undelivered notices and backoff, and completion retires them but not an unresolved send", async t => {
+  const store = new SwarmStore({ directory: await temporaryDirectory(t), now });
+  t.after(() => store.dispose());
+  const initial = success(await store.getOrCreateRun(server, root, generation));
+  const pending = notices(initial);
+  success(await store.saveState(initial, pending));
   const draining = success(await store.markDraining(server, root));
-  assert.deepEqual(draining.pendingNotifications, []);
-  assert.equal(draining.deliveryState![key].nextRetryAtMs, null);
-  assert.equal(success(await store.completeRun(server, root)).board.status, "completed");
+  assert.partialDeepStrictEqual(draining, pending);
+  const completed = success(await store.completeRun(server, root));
+  assert.equal(completed.board.status, "completed");
+  assert.deepEqual([completed.pendingNotifications, completed.criticalAlerts, completed.capacityDeferrals], [[], [], undefined]);
+  assert.deepEqual(Object.values(completed.deliveryState!).map(item => [item.retryCount, item.nextRetryAtMs]), [[0, null]]);
+  assert.equal((await store.resumeRun(server, root)).ok, false);
+  assert.equal(store.getState(server, root), completed);
 
   const next = success(await store.getOrCreateRun(server, root, generation, { newRun: true }));
-  const flight = { ...cursor, inFlightMessageId: "unknown", inFlightThroughSeq: 1, inFlightPayloadHash: "a".repeat(64) };
-  const nextKey = JSON.stringify(["root", next.board.runId, next.runGeneration, root]);
-  success(await store.saveState(next, { deliveryState: { [nextKey]: flight } }));
-  assert.equal(success(await store.markDraining(server, root)).deliveryState![nextKey].inFlightMessageId, "unknown");
+  const [key, cursor] = Object.entries(notices(next).deliveryState)[0];
+  success(await store.saveState(next, { deliveryState: {
+    [key]: { ...cursor, inFlightMessageId: "unknown", inFlightThroughSeq: 1, inFlightPayloadHash: "a".repeat(64) },
+  } }));
+  assert.equal(success(await store.markDraining(server, root)).deliveryState![key].inFlightMessageId, "unknown");
   assert.deepEqual(await store.completeRun(server, root), { ok: false, code: "INVALID_TRANSITION" });
+});
+
+test("a draining run resumes with its tasks and undelivered notices", async t => {
+  const store = new SwarmStore({ directory: await temporaryDirectory(t), now });
+  t.after(() => store.dispose());
+  const initial = success(await store.getOrCreateRun(server, root, generation));
+  assert.equal(success(await store.resumeRun(server, root)), initial);
+  success(await store.saveState(initial, { board: enqueue(initial.board, "work"), ...notices(initial) }));
+  const draining = success(await store.markDraining(server, root));
+  assert.deepEqual(await store.resumeRun(server, root, phase => phase !== "afterRename"), { ok: false, code: "VERSION_CONFLICT" });
+  assert.equal(store.getState(server, root), draining);
+  const events: SwarmStoreChangeEvent[] = [];
+  store.subscribe(event => events.push(event));
+  const resumed = success(await store.resumeRun(server, root));
+  assert.deepEqual(events.map(event => [event.reason, event.status, event.runId]), [["lifecycle", "active", initial.board.runId]]);
+  assert.partialDeepStrictEqual(resumed, notices(initial));
+  assert.deepEqual(resumed.board.tasks, draining.board.tasks);
+  assert.deepEqual(resumed.journal!.events.filter(event => event.kind === "run_status_changed").map(event => event.runStatus),
+    ["draining", "active"]);
+  success(await store.saveState(resumed, { board: enqueue(resumed.board, "later") }));
+});
+
+test("a plan can resume its run in the same commit, but no other write changes the status", async t => {
+  const store = new SwarmStore({ directory: await temporaryDirectory(t), now });
+  t.after(() => store.dispose());
+  const initial = success(await store.getOrCreateRun(server, root, generation));
+  success(await store.saveState(initial, { board: enqueue(initial.board, "first") }));
+  const draining = success(await store.markDraining(server, root));
+  const board = enqueue(reactivate(draining.board), "second");
+  const patch = { board, reservations: [reservation(draining, "second")] };
+  for (const context of [undefined, { action: "enqueue" }]) {
+    assert.deepEqual(await store.saveState(draining, { ...patch, context }), { ok: false, code: "INVALID_TRANSITION" });
+  }
+  const events: SwarmStoreChangeEvent[] = [];
+  store.subscribe(event => events.push(event));
+  const resumed = success(await store.saveState(draining, { ...patch, context: { action: "resume_run" } }));
+  assert.deepEqual(events.map(event => [event.reason, event.status]), [["lifecycle", "active"]]);
+  assert.deepEqual(resumed.board.tasks.map(task => task.taskId), ["first", "second"]);
+  assert.equal(resumed.reservations.length, 1);
+  assert.deepEqual(await store.saveState(resumed, {
+    board: { ...resumed.board, revision: resumed.board.revision + 1, status: "draining" }, context: { action: "resume_run" },
+  }), { ok: false, code: "INVALID_TRANSITION" });
+});
+
+test("undelivered notices neither pin an abandoned draining run nor block an explicit new one", async t => {
+  const directory = await temporaryDirectory(t);
+  const store = new SwarmStore({ directory, now });
+  const alert = {
+    digest: "a".repeat(64), kind: "turn_failed", taskId: "work", sourceAgentId: "worker", recipientId: root,
+    deliveryOwner: "doorbell", progressEpoch: nowMs, status: "pending", messageId: "alert",
+    retryCount: 0, createdAtMs: nowMs, updatedAtMs: nowMs,
+  } as const;
+  for (const id of ["unsent", "sent"]) {
+    const initial = success(await store.getOrCreateRun(server, id, generation));
+    success(await store.saveState(initial, {
+      parentAlerts: [{ ...alert, recipientId: id, ...(id === "sent" && {
+        status: "frozen", sendAttempted: true, frozenText: "stopped", frozenRecipientId: id, frozenSourceAgentId: "worker",
+      }) }],
+      parentAlertOverflows: id === "unsent" ? [{ recipientId: id, count: 2, updatedAtMs: nowMs }] : [],
+    }));
+    success(await store.markDraining(server, id));
+  }
+  const initial = success(await store.getOrCreateRun(server, root, generation));
+  success(await store.saveState(initial, notices(initial)));
+  success(await store.markDraining(server, root));
+  const next = success(await store.getOrCreateRun(server, root, generation, { newRun: true }));
+  assert.equal(next.runGeneration, 2);
+  assert.equal(next.pendingNotifications, undefined);
+  // An unsent alert still belongs to the run until the runtime settles it.
+  assert.deepEqual(await store.getOrCreateRun(server, "unsent", generation, { newRun: true }), { ok: false, code: "INVALID_TRANSITION" });
+  assert.equal(await store.pruneExpiredSnapshots(nowMs + SWARM_SNAPSHOT_RETENTION_MS + 1), 1);
+  assert.equal(await store.ensureLoaded(server, "unsent"), null);
+  assert.ok(await store.ensureLoaded(server, "sent"));
+  await store.dispose();
+});
+
+test("startup recovery finds a draining run by its unfinished tasks", async t => {
+  const directory = await temporaryDirectory(t);
+  const store = new SwarmStore({ directory, now });
+  for (const id of ["unfinished", "empty", "dropped"]) {
+    const initial = success(await store.getOrCreateRun(server, id, generation));
+    let board = id === "empty" ? initial.board : enqueue(initial.board, "work");
+    if (id === "dropped") {
+      const result = resolveSwarmItem(board, { actor: actor(board), operationId: "drop", nowMs,
+        resolution: { kind: "drop_task", taskId: "work", expectedVersion: 1 } });
+      assert.ok(result.ok);
+      board = result.board;
+    }
+    success(await store.saveState(initial, { board }));
+    success(await store.markDraining(server, id));
+  }
+  await store.dispose();
+  const cold = new SwarmStore({ directory, now });
+  t.after(() => cold.dispose());
+  const signal = new AbortController().signal;
+  assert.deepEqual(await cold.listPermissionRoots(signal), []);
+  assert.deepEqual(await cold.listPermissionRoots(signal, true), [{ serverId: server, rootCommanderId: "unfinished" }]);
 });
 
 test("a cold run after the 24h sweep advances generation 2 to 3 for just that server and Root", async t => {

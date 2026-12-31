@@ -21,7 +21,7 @@ import {
 import { transitionPoolWorker, type PoolWorker } from "../shared/swarm-worker-pool.ts";
 import { prepareSwarmJournalCommit, prepareWatchdogJournalCommit, type JournalWarning } from "./swarm-journal.ts";
 import {
-  hasUnsettledParentAlerts, hasUnsettledPoolWorkers, hasUnsettledSwarmDispatch,
+  hasPendingParentReceipt, hasUnsettledParentAlerts, hasUnsettledPoolWorkers, hasUnsettledSwarmDispatch,
   swarmPrivateFields, SwarmRootSnapshotSchema, validateSwarmRootV017,
 } from "./swarm-snapshot-compat.ts";
 import {
@@ -73,6 +73,17 @@ export function hasPendingSwarmRuntimeWork(state: SwarmPersistedRootState): bool
     !!state.pendingNotifications?.length || !!state.criticalAlerts?.length ||
     Object.values(state.deliveryState ?? {}).some(item => item.inFlightMessageId || item.nextRetryAtMs !== null) ||
     hasUnsettledParentAlerts(state) || hasUnsettledSwarmDispatch(state);
+}
+
+// A closing run retires what was never sent. An unresolved send still blocks the boundary.
+function retireOutbox(state: SwarmPersistedRootState): SwarmRuntimePrivateState {
+  return {
+    ...(state.pendingNotifications && { pendingNotifications: [] }),
+    ...(state.capacityDeferrals && { capacityDeferrals: [] }),
+    ...(state.criticalAlerts && { criticalAlerts: [] }),
+    ...(state.deliveryState && { deliveryState: Object.fromEntries(Object.entries(state.deliveryState)
+      .map(([key, cursor]) => [key, cursor.inFlightMessageId ? cursor : { ...cursor, retryCount: 0, nextRetryAtMs: null }])) }),
+  };
 }
 
 // Only an explicit run boundary can discard an authorization request. If any
@@ -587,8 +598,11 @@ function withReceipt(board: SwarmBoardSnapshot, receipt?: LifecycleReceipt): Swa
 }
 
 function safeToPrune(state: SwarmPersistedRootState) {
-  if (state.permissionDeliveries?.length || hasPendingSwarmRuntimeWork(state)) return false;
   const { board, reservations } = state;
+  // Notices that nobody collected before the retention period cannot pin an abandoned run.
+  const remaining = board.status !== "draining" ? state : { ...state, ...retireOutbox(state),
+    parentAlertOverflows: undefined, parentAlerts: state.parentAlerts?.filter(hasPendingParentReceipt) };
+  if (state.permissionDeliveries?.length || hasPendingSwarmRuntimeWork(remaining)) return false;
   if (board.fileClaims?.length || board.returnedWorktrees?.length || board.brief?.status === "pending" || board.briefMode === "required") return false;
   if (board.status === "completed") return true;
   if (board.status !== "draining" || reservations.some(item => item.status === "reserved" || item.status === "bound")) return false;
@@ -816,6 +830,7 @@ export class SwarmStore {
               ticket.rootCommanderId === snapshot.rootCommanderId);
         const recover = includeRuntimeWork && snapshot.board.status !== "completed" &&
           (hasPendingSwarmRuntimeWork(snapshot) || snapshot.capacityDeferrals?.length ||
+            (snapshot.board.status === "draining" && snapshot.board.tasks.some(task => task.status !== "done" && task.status !== "failed")) ||
             snapshot.reservations.some(ticket => ticket.status === "reserved" || ticket.status === "bound"));
         if (!recover && !hasBindings && !snapshot.permissionDeliveries?.length) return;
         roots.push({ serverId: snapshot.serverId, rootCommanderId: snapshot.rootCommanderId });
@@ -1523,7 +1538,8 @@ export class SwarmStore {
       }
       const nowMs = Math.max(this.now(), prev?.updatedAtMs ?? 0);
       if (prev) {
-        const previous = mode === "new" ? { ...prev, ...settlePendingAuthWorkers(prev, nowMs) } : prev;
+        const previous = mode === "new" ? { ...prev, ...settlePendingAuthWorkers(prev, nowMs),
+          ...(prev.board.status === "draining" && retireOutbox(prev)) } : prev;
         if (hasPendingSwarmRuntimeWork(previous)) return { ok: false, code: "INVALID_TRANSITION" };
       }
       const runGeneration = await this.nextRunGeneration(serverId, rootCommanderId, prev).catch(() => null);
@@ -1666,7 +1682,8 @@ export class SwarmStore {
       }
       const cancelledBrief = patch?.context?.action === "decide_brief" && state.board.status === "active" &&
         state.board.brief?.status === "pending" && !state.board.tasks.length && !board.brief && board.status === "completed";
-      if (board.status !== state.board.status && !cancelledBrief) return { ok: false, code: "INVALID_TRANSITION" };
+      const resumed = patch?.context?.action === "resume_run" && state.board.status === "draining" && board.status === "active";
+      if (board.status !== state.board.status && !cancelledBrief && !resumed) return { ok: false, code: "INVALID_TRANSITION" };
       if (!cancelledBrief && board.status === "completed" && board !== state.board) return { ok: false, code: "RUN_DRAINING" };
       if ((!state.reconciled || board.status !== "active") && !onlyReconciles(state.reservations, reservations, patch?.markReconciled)) {
         return { ok: false, code: state.reconciled ? "RUN_DRAINING" : "NOT_RECONCILED" };
@@ -1675,7 +1692,7 @@ export class SwarmStore {
       return this.commit(key, {
         ...persisted, ...extensions, configGeneration, board, reservations: [...reservations],
         updatedAtMs: Math.max(state.updatedAtMs, board.updatedAtMs, this.now()),
-      }, reconciled || !!patch?.markReconciled, board !== state.board ? "board" :
+      }, reconciled || !!patch?.markReconciled, resumed ? "lifecycle" : board !== state.board ? "board" :
         patch?.context?.explicitEvents?.some(event => event.kind === "peer_wake") ? "peer_wake" : "capacity",
       patch?.shouldCommit, patch?.beforePublish, patch?.context, { parentAlertOverflowDelta: patch?.parentAlertOverflowAdded });
     }, expected);
@@ -1692,34 +1709,33 @@ export class SwarmStore {
     return this.transition(serverId, rootCommanderId, "draining", receipt, shouldCommit);
   }
 
+  /** Tasks, claims and undelivered notices continue where the drain left them. */
+  resumeRun(serverId: string, rootCommanderId: string, shouldCommit?: CommitGuard) {
+    return this.transition(serverId, rootCommanderId, "active", undefined, shouldCommit);
+  }
+
   completeRun(serverId: string, rootCommanderId: string, receipt?: LifecycleReceipt, shouldCommit?: CommitGuard) {
     return this.transition(serverId, rootCommanderId, "completed", receipt, shouldCommit);
   }
 
   private transition(
-    serverId: string, rootCommanderId: string, status: "draining" | "completed", receipt?: LifecycleReceipt, shouldCommit?: CommitGuard,
+    serverId: string, rootCommanderId: string, status: SwarmBoardSnapshot["status"], receipt?: LifecycleReceipt, shouldCommit?: CommitGuard,
   ): Promise<SwarmStoreResult> {
     return this.updateRoot(serverId, rootCommanderId, (key, state) => {
       if (state.board.status === status) return { ok: true, state };
       const nowMs = Math.max(this.now(), state.updatedAtMs);
       const settledAuth = status === "completed" ? settlePendingAuthWorkers(state, nowMs) : {};
-      // Once draining starts no ordinary notification can be sent. Preserve
-      // all unresolved host receipts, including initial dispatch handoffs.
-      const retired = {
-        ...settledAuth,
+      // A draining run still reports to its commander and can resume. Retire
+      // the outbox only when the run ends, keeping all unresolved host receipts.
+      const retired = status === "completed" ? {
+        ...settledAuth, ...retireOutbox(state), ...retirePermissions(state),
         // An accepted first message has no unresolved host effect. Draining
         // prevents any new claim. Retire the unclaimed assignment on close.
-        ...(status === "completed" && state.board.status === "draining" && state.dispatchJobs && {
+        ...(state.board.status === "draining" && state.dispatchJobs && {
           dispatchJobs: state.dispatchJobs.map(job => job.phase === "queued"
             ? { ...job, phase: "cancelled" as const, phaseUpdatedAtMs: Math.max(nowMs, job.phaseUpdatedAtMs) } : job),
         }),
-        ...(state.pendingNotifications && { pendingNotifications: [] }),
-        ...(state.capacityDeferrals && { capacityDeferrals: [] }),
-        ...(status === "completed" && retirePermissions(state)),
-        ...(state.criticalAlerts && { criticalAlerts: [] }),
-        ...(state.deliveryState && { deliveryState: Object.fromEntries(Object.entries(state.deliveryState)
-          .map(([key, cursor]) => [key, cursor.inFlightMessageId ? cursor : { ...cursor, retryCount: 0, nextRetryAtMs: null }])) }),
-      };
+      } : {};
       if (status === "completed" && (state.board.returnedWorktrees?.length ||
           hasPendingSwarmRuntimeWork({ ...state, ...retired }))) {
         return { ok: false, code: "INVALID_TRANSITION" };
