@@ -286,8 +286,10 @@ function* persistedQueuedMessages(root: SwarmDoorbellRoot): Generator<QueuedMess
   }
 }
 
-function residentExit(alert: SwarmParentAlertRecord) {
-  return !!alert.claimId && (alert.kind === "agent_exited_unsubmitted" || alert.kind === "lead_exited_with_children");
+const exitKinds = ["agent_exited_unsubmitted", "lead_exited_with_children"] as const;
+
+export function residentExit({ claimId, kind }: Pick<SwarmParentAlertRecord, "claimId" | "kind">) {
+  return !!claimId && exitKinds.some(item => item === kind);
 }
 
 function staleQueuedMessage(root: SwarmDoorbellRoot, message: QueuedMessage, alert?: SwarmParentAlertRecord) {
@@ -426,6 +428,38 @@ function parentDigest(board: SwarmBoard, ticket: Pick<ParentTicket, "taskId" | "
   const seat = claim ? [claim.claimId, claim.slotAttempt, claim.workerEpoch] : [];
   return hash(JSON.stringify([board.serverId, board.rootCommanderId, board.runId, board.generation,
     ticket.taskId, ticket.taskAttempt ?? 1, ticket.dispatchId, kind, progressEpoch, ...seat]));
+}
+
+// Marks share the bounded digest list, so they also cover a compacted alert.
+// "reopened" ends an exit for good and gives the claim's next exit a new digest.
+// "confirmed" keeps an unsent exit reported once its startup window has passed.
+const exitMark = (digest: string, mark: "reopened" | "confirmed") => hash(JSON.stringify([digest, mark]));
+
+/** The claim's exit that no verified reopen has ended. */
+export function currentSwarmExit(state: SwarmRuntimePrivateState, claimId: string) {
+  return state.parentAlerts?.findLast(alert => alert.claimId === claimId && residentExit(alert) &&
+    !state.parentAlertDedupKeys?.includes(exitMark(alert.digest, "reopened")));
+}
+
+export function swarmExitReported(state: SwarmRuntimePrivateState, alert: SwarmParentAlertRecord) {
+  return alert.status === "settled" || alert.status === "queued" ||
+    !!state.parentAlertDedupKeys?.includes(exitMark(alert.digest, "confirmed"));
+}
+
+function nextExit(
+  root: SwarmRuntimePrivateState & { board: SwarmBoard }, claim: Required<SeatContext>,
+  ticket: Pick<ParentTicket, "taskId" | "taskAttempt" | "dispatchId">, progressEpoch: number,
+) {
+  const keys = new Set(root.parentAlertDedupKeys);
+  for (;;) {
+    // A Lead's children can settle after it exits. Both kinds report the same exit.
+    const digests = exitKinds.map(kind => parentDigest(root.board, ticket, kind, progressEpoch, claim));
+    if (!digests.some(digest => keys.has(exitMark(digest, "reopened")))) {
+      return { progressEpoch, compacted: digests.find(digest => keys.has(digest)) };
+    }
+    // Repeated interruptions can share an unchanged progress clock.
+    progressEpoch = progressEpoch === Number.MAX_SAFE_INTEGER ? 0 : progressEpoch + 1;
+  }
 }
 
 function isPoolDispatchFailure(board: SwarmBoard, kind: SwarmParentAlertRecord["kind"]) {
@@ -579,6 +613,14 @@ export function stageSwarmParentAlert(
     if (task.slots && kind === "agent_exited_unsubmitted" &&
         (!claim || !requiresSwarmParentAlert(board, task, claim))) return;
     progressEpoch = input.progressEpoch ?? claim?.lastProgressAtMs ?? claim?.claimedAtMs ?? task.lastProgressAtMs ?? task.updatedAtMs;
+    if (claim && residentExit({ claimId: claim.claimId, kind })) {
+      const state = { ...root, ...patch };
+      // The Commander can advance a claim while its owner stays closed.
+      if (currentSwarmExit(state, claim.claimId)) return;
+      const exit = nextExit(state, claim, ticket, progressEpoch);
+      if (exit.compacted) return;
+      progressEpoch = exit.progressEpoch;
+    }
   }
   const digest = parentDigest(board, ticket, kind, progressEpoch, claim);
   const records = patch.parentAlerts ?? root.parentAlerts ?? [];
@@ -728,7 +770,8 @@ function currentParentAlert(root: SwarmDoorbellRoot, alert: SwarmParentAlertReco
     return other.claimId === claim.claimId || other.boundAgentId === claim.agentId;
   });
   if (superseded) return false;
-  if (residentExit(alert) && root.isLiveOwner?.(alert.sourceAgentId)) return false;
+  if (residentExit(alert) && (root.parentAlertDedupKeys?.includes(exitMark(alert.digest, "reopened")) ||
+      root.isLiveOwner?.(alert.sourceAgentId))) return false;
   if (alert.kind === "lead_exited_with_children") {
     return board.tasks.some(child => child.parentTaskId === task.taskId && !child.dropped && !child.awaitingRedispatch &&
       child.status !== "done" && child.status !== "failed");
@@ -1012,6 +1055,38 @@ export function retireSwarmTaskWakes(
     (patch.deliveryState ??= { ...state.deliveryState })[key] = { ...cursor, ...unread };
   }
   return patch;
+}
+
+/** Keeps an unsent exit reported across plugin reloads. */
+export function confirmSwarmExit(state: SwarmRuntimePrivateState, patch: ParentAlertPatch, claimId: string) {
+  const current = { ...state, ...patch };
+  const alert = currentSwarmExit(current, claimId);
+  if (alert && !swarmExitReported(current, alert)) rememberParentAlerts(state, patch, [exitMark(alert.digest, "confirmed")]);
+}
+
+/** A verified reopen ends this claim's exit for good, even if a stopped Commander never received it. */
+export function retireSwarmExitAlerts(
+  root: SwarmRuntimePrivateState & { board: SwarmBoard }, patch: ParentAlertPatch, claim: SwarmClaim, now: number,
+) {
+  const { claimId, taskId, taskAttempt } = claim;
+  const state = { ...root, ...patch };
+  const records = state.parentAlerts ?? [];
+  const exits = records.filter(alert => residentExit(alert) && alert.claimId === claimId);
+  if (!exits.length && !state.parentAlertDedupKeys?.length) return;
+  const { compacted } = nextExit(state, claim, { taskId, taskAttempt, dispatchId: claimId }, claim.lastProgressAtMs ?? claim.claimedAtMs);
+  const digests = new Set(exits.map(alert => alert.digest));
+  if (compacted) digests.add(compacted);
+  const reopened = [...digests].map(digest => exitMark(digest, "reopened"))
+    .filter(key => !state.parentAlertDedupKeys?.includes(key));
+  if (!reopened.length) return;
+  rememberParentAlerts(root, patch, reopened);
+  // Possible host receipts and overflow counts keep their own settlement path.
+  // The marker makes those alerts stale there as well.
+  const unsent = exits.filter(alert => pendingParentAlert(alert) && !needsParentReceipt(alert) &&
+    !alert.overflowCount && !alert.frozenOverflowCount);
+  if (!unsent.length) return;
+  patch.parentAlerts = records.map((alert): SwarmParentAlertRecord => unsent.includes(alert)
+    ? { ...alert, status: "suppressed", lastErrorCode: "STALE_INTENT", nextRetryAtMs: undefined, updatedAtMs: now } : alert);
 }
 
 function peerWake(member: { agentId: string; roleId?: string }, batch: WakeDetails, deliveryStatus: SwarmDeliveryStatus, summary: string): SwarmEventDraft {

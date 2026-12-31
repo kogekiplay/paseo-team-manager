@@ -35,6 +35,8 @@ export interface SwarmStallInput extends Pick<SwarmRuntimePrivateState,
   desktopLockAgentIds?: ReadonlySet<string>;
   desktopQueueAgentIds?: ReadonlySet<string>;
   pausedAgentIds?: ReadonlySet<string>;
+  /** The startup grace window and the dedicated exit notice own these interruptions. */
+  exitingOwners?: ReadonlySet<string>;
   /** Business progress only. Do not pass the journal head or the snapshot write time. */
   lastProgressAtMs?: number;
   lastProgressEventSeq?: number;
@@ -191,8 +193,9 @@ function chooseActor(
         task.waitingOn.some(id => tasks.get(id)?.status !== "done" && !accepted.has(id))) continue;
     return { agentId: root.agentId, reason: "unblock_task", taskId: task.taskId };
   }
-  const orphan = live.find(task => (task.ownerAgentId && !byAgent.has(task.ownerAgentId)) ||
-    claims.some(claim => claim.taskId === task.taskId && !byAgent.has(claim.agentId)) ||
+  const missingOwner = (id: string) => !byAgent.has(id) && !input.exitingOwners?.has(id);
+  const orphan = live.find(task => (task.ownerAgentId && missingOwner(task.ownerAgentId)) ||
+    claims.some(claim => claim.taskId === task.taskId && missingOwner(claim.agentId)) ||
     (task.parentTaskId && !eligible.some(member => member.taskId === task.parentTaskId)) ||
     task.dependsOn.some(id => tasks.get(id)?.status === "failed"));
   if (orphan) return { agentId: root.agentId, reason: "orphan_task", taskId: orphan.taskId };
@@ -250,7 +253,7 @@ export function evaluateSwarmStall(input: SwarmStallInput): SwarmStallResult {
         input.criticalAlerts?.some(alert => alert.deliveryKey === key) ||
         input.pendingNotifications?.some(item => !item.needsResync && item.deliveryKey === key &&
           item.throughSeq > Math.max(cursor?.lastReadSeq ?? 0, cursor?.lastNudgedSeq ?? 0))) return retry();
-    if (member.status !== "idle" || input.pausedAgentIds?.has(agentId)) continue;
+    if (member.status !== "idle" || input.pausedAgentIds?.has(agentId) || input.exitingOwners?.has(agentId)) continue;
     if (member.workerId && !member.claimId) {
       const worker = input.workerPool?.workers.find(item => item.workerId === member.workerId);
       if (worker && !input.assignmentOutbox?.some(record =>

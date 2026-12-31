@@ -106,8 +106,10 @@ import {
   isActiveSwarmWorkspace, substituteRebootDevice, verifyExistingSwarmWorkspace, verifySwarmCheckoutIdentity,
   type SwarmWorkspaceResult,
 } from "./swarm-workspace.ts";
-import { needsDrainingProbe, pendingParentAlert, retireSwarmTaskWakes, stageSwarmParentAlert, SwarmDoorbell, swarmMemberDeliveryKey,
-  type SwarmDoorbellAgentState } from "./swarm-doorbell.ts";
+import {
+  confirmSwarmExit, currentSwarmExit, needsDrainingProbe, pendingParentAlert, residentExit, retireSwarmExitAlerts, retireSwarmTaskWakes,
+  stageSwarmParentAlert, SwarmDoorbell, swarmExitReported, swarmMemberDeliveryKey, type SwarmDoorbellAgentState,
+} from "./swarm-doorbell.ts";
 import { captureSwarmTurnOrigin, inspectSwarmTurnOutput, type SwarmTurnErrorCode } from "./swarm-turn-error.ts";
 import {
   PERMISSION_RETRY_MS, SwarmPermissionAlerts, type SwarmPermissionRequest, type SwarmPermissionResolution,
@@ -1872,9 +1874,8 @@ function visibleTask(actor: SwarmActor, taskId: string | null, task: SwarmTask) 
     (!!actor.leadTaskId && task.parentTaskId === actor.leadTaskId);
 }
 
-// Keep closed sessions out of the caller directory. Only a verified resident
-// can receive a message through Paseo's resume-on-send path.
-function sleepingWorker(context: LiveSwarmContext, state: SwarmRootRuntimeState, id: string,
+// A turn pause prevents delivery but does not rule out a later interrupted turn.
+function closedWorkerBinding(context: LiveSwarmContext, state: SwarmRootRuntimeState, id: string,
   row = context.directory.get(id)) {
   if (!row || row.status !== "closed" || row.snapshot.status !== "closed" || row.interrupted ||
       row.archivedAt || row.archived || row.background || row.pendingPermissionsCount || row.nextTurnPending) return;
@@ -1883,11 +1884,17 @@ function sleepingWorker(context: LiveSwarmContext, state: SwarmRootRuntimeState,
   const chain = new Map<string, SwarmScopeAgentRecord>([
     [context.root.id, context.root], [parent.id, parent], [id, { ...row, status: "idle" }],
   ]);
-  const binding = resolveSwarmWorkerBinding(state, id, chain, context.swarm.maxDepth);
+  return resolveSwarmWorkerBinding(state, id, chain, context.swarm.maxDepth);
+}
+
+// Keep closed sessions out of the caller directory. Only a verified resident
+// can receive a message through Paseo's resume-on-send path.
+function sleepingWorker(context: LiveSwarmContext, state: SwarmRootRuntimeState, id: string,
+  row = context.directory.get(id)) {
+  const binding = closedWorkerBinding(context, state, id, row);
   if (binding?.worker.state === "idle" && !binding.claim) return binding;
   if (!binding?.claim || !isActiveSwarmClaim(binding.claim)) return;
-  const key = swarmDeliveryKey({ runId: state.board.runId, generation: state.runGeneration,
-    agentId: id, dispatchId: binding.claim.claimId, attempt: binding.workerEpoch });
+  const key = claimDeliveryKey(state, binding.claim);
   const pause = state.deliveryState?.[key]?.pausedReason;
   if (!pause || pause === "closed") return binding;
 }
@@ -1910,33 +1917,49 @@ function claimDeliveryKey(state: SwarmRootRuntimeState, claim: SwarmClaim) {
   return swarmDeliveryKey({ ...state.board, agentId: claim.agentId, dispatchId: claim.claimId, attempt: claim.workerEpoch });
 }
 
-function recoveredWorkerCursors(context: LiveSwarmContext, state: SwarmRootRuntimeState) {
+function clearWorkerExit(
+  state: SwarmRootRuntimeState, patch: SwarmRuntimePrivateState, key: string, claim: SwarmClaim | undefined, nowMs: number,
+) {
+  if (claim) retireSwarmExitAlerts(state, patch, claim, nowMs);
+  const cursor = state.deliveryState?.[key];
+  if (cursor?.pausedReason === "closed") {
+    (patch.deliveryState ??= { ...state.deliveryState })[key] = { ...cursor, pausedReason: null };
+  }
+}
+
+// The Commander can close before its workers, and a crash loses every close hook.
+// Stage the exits that no hook reported. A verified reopen ends them again.
+function recoverWorkerExits(
+  context: LiveSwarmContext, state: SwarmRootRuntimeState, patch: SwarmRuntimePrivateState,
+  peerWakeEnabled: boolean, nowMs: number, isConfirmed: (agentId: string) => boolean,
+) {
   if (!state.workerPool) return;
-  let restored: SwarmRootRuntimeState["deliveryState"];
   for (const claim of state.board.claims ?? []) {
     if (!isActiveSwarmClaim(claim) || !context.directory.get(claim.agentId)?.interrupted) continue;
+    if (!currentSwarmExit(state, claim.claimId)) {
+      stageEndedAlerts(state, context, claim.agentId, patch, peerWakeEnabled, nowMs);
+    }
+    if (isConfirmed(claim.agentId)) confirmSwarmExit(state, patch, claim.claimId);
     const key = claimDeliveryKey(state, claim);
     const cursor = state.deliveryState?.[key] ?? initialSwarmDeliveryState(state.journal?.seq ?? 0);
-    if (cursor.pausedReason) continue;
-    restored ??= { ...state.deliveryState };
-    restored[key] = { ...cursor, pausedReason: "closed" };
+    if (!cursor.pausedReason) {
+      (patch.deliveryState ??= { ...state.deliveryState })[key] = { ...cursor, pausedReason: "closed" };
+    }
   }
-  if (!Object.values(state.deliveryState ?? {}).some(cursor => cursor.pausedReason === "closed")) return restored;
+  if (!Object.values(state.deliveryState ?? {}).some(cursor => cursor.pausedReason === "closed") &&
+      !state.parentAlerts?.some(residentExit)) return;
   for (const worker of state.workerPool.workers) {
     const id = worker.agentId;
     if (!id) continue;
-    // Shutdown can itself emit a close hook while startup recovery is pending.
-    const binding = sleepingWorker(context, state, id) ?? (worker.assignment
-      ? resolveSwarmWorkerBinding(state, id, context.agentsById, context.swarm.maxDepth) : undefined);
-    if (!binding || context.resumingOwners?.has(id)) continue;
+    // A closed row can clear a legacy idle cursor, but cannot prove a claim resumed.
+    const binding = worker.assignment
+      ? resolveSwarmWorkerBinding(state, id, context.agentsById, context.swarm.maxDepth)
+      : sleepingWorker(context, state, id);
+    if (!binding) continue;
     const key = swarmDeliveryKey({ runId: state.board.runId, generation: state.runGeneration,
       agentId: id, dispatchId: binding.claim?.claimId ?? worker.workerId, attempt: binding.workerEpoch });
-    const cursor = state.deliveryState?.[key];
-    if (cursor?.pausedReason !== "closed") continue;
-    restored ??= { ...state.deliveryState };
-    restored[key] = { ...cursor, pausedReason: null };
+    clearWorkerExit(state, patch, key, binding.claim, nowMs);
   }
-  return restored;
 }
 
 function routingContext(context: LiveSwarmContext, state: SwarmRootRuntimeState): SwarmRoutingContext {
@@ -4738,15 +4761,14 @@ export class SwarmRuntimeService {
     await mapLaunchChecks(closed, async claim => {
       const { agentId } = claim;
       const row = context.directory.get(agentId)!;
-      if (sleepingWorker(bindingContext, state, agentId, row)?.claim !== claim) return;
-      // The cursor is cleared on a verified reopen, so an older alert on the
-      // same claim cannot turn a later idle cleanup into another exit.
+      if (closedWorkerBinding(bindingContext, state, agentId, row)?.claim !== claim) return;
+      // A paused turn retains its own reason. The exit record can stand alone.
+      // Older snapshots may have only the closed cursor and watchdog event.
       const marked = state.deliveryState?.[claimDeliveryKey(state, claim)]?.pausedReason === "closed";
-      const alert = marked && state.parentAlerts?.findLast(item => item.claimId === claim.claimId &&
-        (item.kind === "agent_exited_unsubmitted" || item.kind === "lead_exited_with_children"));
-      const reported = marked && (alert ? alert.status === "settled" || alert.status === "queued" :
-        state.journal?.events.some(event => event.claimId === claim.claimId && event.kind === "watchdog_flagged" &&
-          event.warningKind === "agent_exited_unsubmitted"));
+      const alert = currentSwarmExit(state, claim.claimId);
+      const reported = alert ? swarmExitReported(state, alert) :
+        marked && state.journal?.events.some(event => event.claimId === claim.claimId && event.kind === "watchdog_flagged" &&
+          event.warningKind === "agent_exited_unsubmitted");
       if (!reported && !alert && !await this.interruptedOwner(paseo, state, claim)) return;
       // A runtime close observed by this plugin is definitive. At startup
       // Paseo also lists interrupted owners as closed while queuing resumes.
@@ -5093,8 +5115,13 @@ export class SwarmRuntimeService {
     const directory = routingContext(view.context, state);
     const bell = this.bells.get(serverId);
     const busyCapacity = () => state.workerPool && measureSwarmBusyCapacity(capacityInput(view, state, nowMs)).capacity;
+    const exitingOwners = new Set(view.context.resumingOwners);
+    for (const claim of board.claims ?? []) {
+      if (isActiveSwarmClaim(claim) && currentSwarmExit(state, claim.claimId)) exitingOwners.add(claim.agentId);
+    }
     const input = {
       ...state, swarmActive: this.enabled(), nowMs, pendingWakeupAgentIds: view.pendingWakeupAgentIds,
+      exitingOwners,
       activeTurnAgentIds: bell?.getActiveTurnAgentIds(rootCommanderId) ?? new Set<string>(),
       desktopLockAgentIds: this.options.getDesktopProtectedAgentIds?.(),
       members: directory.members.map(member => ({ ...member, status: member.status ?? "idle",
@@ -5226,6 +5253,7 @@ export class SwarmRuntimeService {
     const agents = view.watchdogAgents.concat(owners.map(agentId => ({ agentId, status: "idle", updatedAtMs: nowMs })));
     const pausedAgentIds = members
       .filter(member => state.deliveryState?.[swarmMemberDeliveryKey(member)]?.pausedReason).map(member => member.agentId);
+    if (view.context.resumingOwners) pausedAgentIds.push(...view.context.resumingOwners);
     return evaluateSwarmWatchdog({
       claims: state.board.claims, fileClaims: state.board.fileClaims, workerPool: state.workerPool,
       nowMs, tasks, agents, liveAgentsById: view.liveAgentsById, reservations,
@@ -5309,12 +5337,14 @@ export class SwarmRuntimeService {
     const nowMs = Math.max(this.now(), state.updatedAtMs);
     const ledger = reconcileLedger(state, view, nowMs);
     const previous = state.reservations;
-    const deliveryState = recoveredWorkerCursors(view.context, state);
-    if (deliveryState || ledger.some((ticket, index) => ticket !== previous[index])) {
+    const patch = this.expiryAlerts(state, view, ledger, nowMs);
+    const { peerWakeEnabled } = resolveSwarmModeState(this.options.getSettings().swarmMode, nowMs);
+    // A close seen by this plugin can still belong to a shutdown.
+    recoverWorkerExits(view.context, state, patch, peerWakeEnabled, nowMs, agentId =>
+      this.now() >= this.startupResumeDeadline && !this.closedAgents.has(rootKey(state.serverId, agentId)));
+    if (Object.keys(patch).length || ledger.some((ticket, index) => ticket !== previous[index])) {
       return this.store.saveState(state, {
-        ...this.expiryAlerts(state, view, ledger, nowMs),
-        ...(deliveryState && { deliveryState }),
-        reservations: ledger, markReconciled: true, shouldCommit: () =>
+        ...patch, reservations: ledger, markReconciled: true, shouldCommit: () =>
           !signal?.aborted && !this.closedSince(view.context) && exitsStillValid(state, view, ledger, nowMs),
       });
     }
@@ -7674,10 +7704,41 @@ export class SwarmRuntimeService {
     return ids;
   }
 
+  // Worker calls cannot enter a closed Commander's board. Verify a reopen
+  // from its read-only directory and retire only that claim's private exit.
+  private async verifyWorkerReopen(paseo: HostPaseoApi, agent: SwarmCaller) {
+    if (!this.enabled() || agent.background || agent.archivedAt) return;
+    const scope = this.turnScope(paseo, agent);
+    const rootId = scope?.claimId ? scope.rootId : parseSwarmWorkerMarkers(agent.labels, agent.metadata)?.rootCommanderId;
+    if (!rootId || rootId === agent.id) return;
+    const options = { signal: this.signal, allowClosedRootRead: true };
+    const context = await this.discover(paseo, { id: rootId }, options);
+    if (!context.ok || context.root.status !== "closed" || !context.agentsById.has(agent.id) ||
+        (agent.parentAgentId && context.agentsById.get(agent.id)?.parentAgentId !== agent.parentAgentId) ||
+        (agent.parentServerId && context.localServerId !== agent.parentServerId) ||
+        context.localServerId !== swarmServerId(paseo, agent.id) || !await this.isCurrentCommander(paseo, context, options)) return;
+    const { localServerId, swarm } = context;
+    const { agentsById } = sleepingDashboardContext(context);
+    const current = () => !this.disposed && this.enabled() && !this.closedSince(context) &&
+      !this.isClosed(localServerId, agent.id, agent.openSeq);
+    await this.store.mutateRoot(localServerId, rootId, state => {
+      if (!current() || state.board.status !== "active") return null;
+      const claim = resolveSwarmWorkerBinding(state, agent.id, agentsById, swarm.maxDepth)?.claim;
+      if (!claim || !isActiveSwarmClaim(claim) || (scope?.claimId && scope.claimId !== claim.claimId)) return null;
+      const patch: SwarmRootPatch = { shouldCommit: current };
+      clearWorkerExit(state, patch, claimDeliveryKey(state, claim), claim, Math.max(state.updatedAtMs, this.now()));
+      return patch;
+    });
+  }
+
   private async refreshAgent(paseo: HostPaseoApi, agent: SwarmCaller, turn: boolean) {
     if (!this.isReady()) return;
     const context = await this.discover(paseo, agent, { signal: this.signal });
-    if (!context.ok || this.disposed) return;
+    if (this.disposed) return;
+    if (!context.ok) {
+      if (context.code === "FORBIDDEN_ROLE") await this.verifyWorkerReopen(paseo, agent);
+      return;
+    }
     const { localServerId, rootCommanderId } = context;
     if (!await this.store.ensureLoaded(localServerId, rootCommanderId, { readOnly: !this.enabled() })) return;
     const root = await this.prepare(paseo, context, { signal: this.signal });
@@ -8296,8 +8357,11 @@ export class SwarmRuntimeService {
         !state.workerPool?.workers.some(worker => worker.agentId === id && (worker.assignment || worker.state === "idle"))) return false;
     const key = rootKey(serverId, rootCommanderId);
     if (!this.views.has(key)) {
-      const observed = await this.discover(paseo, { id: rootCommanderId }, { signal: this.signal }).catch(() => null);
-      return !!observed?.ok && observed.localServerId === serverId && !!sleepingWorker(observed, state, id);
+      const observed = await this.discover(paseo, { id: rootCommanderId },
+        { signal: this.signal, allowClosedRootRead: true }).catch(() => null);
+      if (!observed?.ok || observed.localServerId !== serverId || isCloseStale()) return false;
+      const context = observed.root.status === "closed" ? sleepingDashboardContext(observed) : observed;
+      return !!sleepingWorker(context, state, id);
     }
     const host = await readAgentBounded(paseo, id, this.signal);
     const view = this.views.get(key);
@@ -8409,7 +8473,14 @@ export class SwarmRuntimeService {
         const uncertain = new Set(state.dispatchJobs?.filter(job => affected(job) &&
           holdsSwarmDispatchSlot(job)).map(job => job.dispatchId));
         const alerts: SwarmRuntimePrivateState = {};
-        if (!rootClosed && this.canNotify(state) && !this.isClosed(serverId, rootCommanderId)) {
+        // Shutdown closes sessions concurrently. A paused worker also exits
+        // through this path, keeping its original pause reason on the cursor.
+        const claim = state.board.claims?.find(item => item.agentId === agent.id && isActiveSwarmClaim(item));
+        const claimKey = claim && claimDeliveryKey(state, claim);
+        const cursor = claimKey ? state.deliveryState?.[claimKey] : undefined;
+        const interrupted = !archived && this.closedAgents.get(rootKey(serverId, agent.id))?.interrupted;
+        if (!rootClosed && this.canNotify(state) &&
+            ((claim && (interrupted || cursor?.pausedReason)) || !this.isClosed(serverId, rootCommanderId))) {
           const peerWakeEnabled = notificationPolicy(state.board, resolveSwarmModeState(this.options.getSettings().swarmMode, nowMs));
           const live = this.views.get(key)?.context;
           const context = coldContext && (!live || coldContext.scanSeq > live.scanSeq) ? coldContext : live;
@@ -8427,15 +8498,11 @@ export class SwarmRuntimeService {
           .map(ticket => swarmDeliveryKey({ runId: ticket.runId, generation: ticket.generation, agentId: agent.id,
             dispatchId: ticket.dispatchId, attempt: ticket.taskAttempt ?? 1 })));
         if (rootClosed) closed.add(swarmDeliveryKey({ runId: state.board.runId, generation: state.runGeneration, rootCommanderId }));
-        // A restart loses the in-memory turn evidence. Keep the exit on the
-        // interrupted claim's own cursor until a verified reopen or settlement.
-        const interrupted = !archived && this.closedAgents.get(rootKey(serverId, agent.id))?.interrupted &&
-          state.board.claims?.find(claim => claim.agentId === agent.id && isActiveSwarmClaim(claim));
         let delivery = state.deliveryState;
-        if (interrupted) {
-          const key = claimDeliveryKey(state, interrupted);
-          const cursor = delivery?.[key] ?? initialSwarmDeliveryState(state.journal?.seq ?? 0);
-          if (!cursor.pausedReason) delivery = { ...delivery, [key]: { ...cursor, pausedReason: "closed" } };
+        if (interrupted && claimKey && !cursor?.pausedReason) {
+          delivery = { ...delivery, [claimKey]: {
+            ...cursor ?? initialSwarmDeliveryState(state.journal?.seq ?? 0), pausedReason: "closed",
+          } };
         }
         let publishedSeq: number | undefined;
         if (delivery !== state.deliveryState || ledger !== state.reservations || uncertain.size || hasUnsettledParentAlerts(alerts) ||
