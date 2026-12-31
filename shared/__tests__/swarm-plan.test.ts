@@ -286,8 +286,9 @@ test("hidden characters are removed, and a secret is found with or without them"
   for (const text of ["x\x00AKIAEXAMPLE", "abc\x0b-u name:word", "x\x00sk-example"]) {
     assert.equal(redactSwarmReadableText(text), "[REDACTED]", JSON.stringify(text));
   }
-  // An older record can hold nothing but controls. Its readers still need a non-empty field.
-  for (const text of ["\x00", "\x01 \x02", "\u202e\n"]) assert.equal(redactSwarmReadableText(text), "[REDACTED]");
+  assert.equal(redactSwarmReadableText("\x00"), "");
+  assert.equal(redactSwarmReadableText("\x01 \x02"), " ");
+  assert.equal(redactSwarmReadableText("\u202e\n"), "\n");
   for (const text of ["", " \n"]) assert.equal(redactSwarmReadableText(text), text);
 });
 

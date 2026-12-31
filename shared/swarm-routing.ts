@@ -252,7 +252,7 @@ export function projectVisibleSwarmMessages(
 }
 
 function readableMessages(messages: SwarmMessage[], viewerAgentId: string, root: boolean, audience: "public" | "board") {
-  // A public dashboard must still recognize and reject a summary synthesized from a private body.
+  // The dashboard and the reader tool both request board prose after the visibility check.
   const sanitize = audience === "board" ? sanitizeSwarmReadableMessage : sanitizeSwarmPublicSummary;
   return messages.map(({ operationId, fingerprint, recipientBindings,
     ...message }: AddressedMessage) => ({

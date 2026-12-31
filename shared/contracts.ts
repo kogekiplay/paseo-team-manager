@@ -10,7 +10,8 @@ import {
 import { FeatureValueSchema, MAX_MEMBER_CONCURRENCY, SessionMemberOverridesMapSchema, TeamPresetSchema } from "./settings.ts";
 import { SessionTitleManagementStatusSchema } from "./session-title.ts";
 import {
-  detectSensitiveSwarmSecret, MAX_SWARM_MESSAGES, MAX_SWARM_TASKS, SwarmBoardSnapshotSchema, SwarmClaimStatusSchema, SwarmContractStatusSchema,
+  detectSensitiveSwarmSecret, MAX_SWARM_MESSAGE_CHARS, MAX_SWARM_MESSAGES, MAX_SWARM_TASKS,
+  SwarmBoardSnapshotSchema, SwarmClaimStatusSchema, SwarmContractStatusSchema,
   SwarmFailureSchema, SwarmIntegrationStatusSchema, SwarmMessageKindSchema, SwarmFeedbackSchema, SwarmHintSchema, SwarmRunStatusSchema, SwarmTaskStatusSchema,
 } from "./swarm-board.ts";
 import { refineSwarmId, SwarmAuthoritativeCapacitySchema } from "./swarm-capacity.ts";
@@ -422,6 +423,8 @@ export type SendBackOutput = z.infer<typeof SendBackOutputSchema>;
 export type SetBriefInput = z.input<typeof SetBriefInputSchema>;
 
 const publicSummary = swarmSummaryText.min(1).max(300).refine(isSafeSwarmPublicText);
+const readableText = z.string().refine(value => redactSwarmReadableText(value) === value);
+const collaborationSummary = readableText.max(300);
 const readableSummary = z.string().min(1).max(300).refine(value => sanitizeSwarmReadableSummary(value) === value);
 export const SwarmWaitingRefSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("task"), taskId: swarmId }),
@@ -467,7 +470,7 @@ const poolSummary = publicSummary.refine(value => !detectSensitiveSwarmUrlUserin
 const participantCount = swarmCount.max(DEFAULT_SWARM_MAX_PARTICIPANTS);
 export const SwarmTaskParticipantSummarySchema = z.strictObject({
   claimId, slotId: poolId.optional(), workerId: poolId, agentId: poolId, roleId: poolId, workspaceId: poolId.optional(),
-  status: SwarmClaimStatusSchema, summary: poolSummary.optional(), updatedAtMs: swarmCount,
+  status: SwarmClaimStatusSchema, summary: collaborationSummary.optional(), updatedAtMs: swarmCount,
 });
 export type SwarmTaskParticipantSummary = z.infer<typeof SwarmTaskParticipantSummarySchema>;
 const participants = z.array(SwarmTaskParticipantSummarySchema).max(DEFAULT_SWARM_MAX_PARTICIPANTS)
@@ -511,14 +514,14 @@ export const WorkspaceSwarmMessageSummarySchema = z.strictObject({
   toRoleId: swarmId.nullable(),
   toTaskId: swarmId.refine(isSafeSwarmPublicId).nullish(),
   taskId: swarmId.nullable(),
-  body: swarmSummaryText.max(300),
+  body: readableText.max(MAX_SWARM_MESSAGE_CHARS),
   createdAtMs: swarmCount,
 });
 export const WorkspaceSwarmContractSummarySchema = z.strictObject({
   contractKey: collaborationId,
   version: z.int().positive(),
   status: SwarmContractStatusSchema,
-  summary: swarmSummaryText.max(300).refine(isSafeSwarmPublicText),
+  summary: collaborationSummary,
   taskId: collaborationId.nullable(),
   breaking: z.boolean(),
   updatedAtMs: swarmCount,
@@ -972,7 +975,7 @@ const participation = SwarmTaskParticipantSummarySchema.extend({
 });
 const lateProposalSummary = z.strictObject({
   claimId: claimId.optional(), authorAgentId: poolId, attempt: z.int().positive(),
-  status: z.enum(["done", "failed"]), summary: poolSummary.optional(), createdAtMs: swarmCount, revision: z.int().positive(),
+  status: z.enum(["done", "failed"]), summary: collaborationSummary.optional(), createdAtMs: swarmCount, revision: z.int().positive(),
 });
 export const swarmPoolDetailOutputSchema = z.strictObject({
   ok: z.boolean(), taskId: poolId, claimMode: SwarmTaskClaimModeSchema, settlement: SwarmTaskSettlementSchema.optional(),

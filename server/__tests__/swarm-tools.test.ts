@@ -516,8 +516,7 @@ test("production instructions survive plan, post and read on both MCP channels a
   const receipt = textPayload(planned.text);
   assert.ok(receipt.ok);
   let revision = receipt.revision;
-  // Dashboard V1 displays independent summaries. Rotate them so each sentence
-  // is tested once as an independent summary and once as the full body.
+  // Distinct summaries make a projection that substitutes them for the body visible.
   const summaries = [...productionInstructions.slice(1), productionInstructions[0]];
   for (const [index, body] of productionInstructions.entries()) {
     const post = await board(commander, {
@@ -542,7 +541,7 @@ test("production instructions survive plan, post and read on both MCP channels a
   assert.partialDeepStrictEqual(panel, expected);
   assert.partialDeepStrictEqual(snapshot?.summary, expected);
   assert.deepEqual(panel?.recentMessages.map(message => message.body), productionInstructions);
-  assert.deepEqual(snapshot?.summary?.recentMessages.map(message => message.body), summaries);
+  assert.deepEqual(snapshot?.summary?.recentMessages.map(message => message.body), productionInstructions);
 });
 
 const ambiguousHostInstructions = [
@@ -692,7 +691,7 @@ test("automatic handoffs preserve paths regardless of punctuation, quoting or tr
   assert.partialDeepStrictEqual(await board(commander, { action: "read", taskId: index.tasks[0].taskId }), { tasks: [notes] });
 });
 
-test("independent Dashboard summaries exclude prompt data in path-bearing text", async t => {
+test("dashboard uses a message body even when its summary names a prompt field", async t => {
   const { dispatch, board, runtime, paseo } = await setup(t);
   let { revision } = await dispatch(commander, plan);
   const summaries = ["initialPrompt: see /api", "systemPrompt: /tmp/data", "handoff: /tmp/data", "contractValue: /tmp/data"];
@@ -704,7 +703,7 @@ test("independent Dashboard summaries exclude prompt data in path-bearing text",
     revision = posted.revision;
   }
   const snapshot = await runtime.getWorkspaceBoardSnapshot(paseo, commander.id, { dashboardVersion: 1 });
-  assert.deepEqual(snapshot?.summary?.recentMessages.map(message => message.body), summaries.map(() => "[REDACTED]"));
+  assert.deepEqual(snapshot?.summary?.recentMessages.map(message => message.body), summaries.map(() => "Details"));
 });
 
 test("board post and read preserve paths and user-authored diagnostics", async t => {

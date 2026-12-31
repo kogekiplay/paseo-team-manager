@@ -187,8 +187,10 @@ test("pool negotiation preserves v1 packets and includes shared task, file and w
 });
 
 test("public pool summaries reject private payloads, invalid limits and duplicate identities", () => {
+  const note = { ...participant, summary: "Read /Users/private\nTypeError: check process.env" };
+  assert.deepEqual(SwarmTaskParticipantSummarySchema.parse(note), note);
   rejectPatches(SwarmTaskParticipantSummarySchema, participant, [
-    { summary: "x".repeat(301) }, { summary: "token=private" }, { summary: "Read /Users/private" },
+    { summary: "x".repeat(301) }, { summary: "token=private" }, { summary: "https://user@example.test" },
     { workspaceId: "file:///private" }, { evidence: "raw" }, { workerEpoch: 1 }, { status: "invalid" },
   ]);
   rejectPatches(SwarmPoolProjectionSchema, projection, [
@@ -238,6 +240,6 @@ test("on-demand pool detail exposes current and historical participant summaries
   rejectPatches(output, { ok: true, taskId: "work", claimMode: "collaborative", settlement: "quorum", quorum: 1,
     participants: [participant], participations: [submitted], lateProposals: [late] }, [
     { participations: [participant] }, { participations: [{ ...submitted, evidence: "raw" }] },
-    { lateProposals: [{ ...late, summary: "/tmp/private" }] }, { lateProposals: [{ ...late, blocker: "raw" }] },
+    { lateProposals: [{ ...late, summary: "nonce=private" }] }, { lateProposals: [{ ...late, blocker: "raw" }] },
   ]);
 });

@@ -278,8 +278,8 @@ test("verified empty run shows trusted children in status order with no Swarm pr
   assert.equal(dashboard.otherAgents[3].pendingWakeup, true);
 });
 
-test("dashboard returns only independent safe public summaries, never private text or synthesized prefixes", () => {
-  const body = "Private instructions " + "x".repeat(330);
+test("dashboard uses the body for all audiences regardless of the summary", () => {
+  const body = "TypeError: /tmp/file\n\tdiff --git a/file b/file".padEnd(1500, "字");
   const input = fixture([
     message(1, { body, summary: body.slice(0, 300) }), message(2, { body, summary: "to B", toAgentIds: ["B"] }),
     message(3, { body, summary: "to role", toRoleIds: ["backend"] }),
@@ -290,8 +290,7 @@ test("dashboard returns only independent safe public summaries, never private te
     message(9, { body, summary: "public\n" + "字".repeat(400) }),
   ]);
   const projected = buildSwarmDashboardProjection(input);
-  assert.deepEqual(projected.recentMessages.slice(0, 8).map(item => item.body), Array(8).fill("[REDACTED]"));
-  assert.equal(projected.recentMessages[8].body, "public " + "字".repeat(293));
+  assert.deepEqual(projected.recentMessages.map(item => item.body), Array(9).fill(body));
   assert.doesNotMatch(JSON.stringify(projected), /private|internal note|password|initialPrompt|to role|to task|to B/i);
 });
 

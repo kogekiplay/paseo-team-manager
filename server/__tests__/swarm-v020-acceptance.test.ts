@@ -17,7 +17,7 @@ import type { HostPaseoApi } from "../paseo-types.ts";
 import { SWARM_LAUNCH_DIGEST_KEY } from "../swarm-dispatch.ts";
 import { SwarmLaunchRejected, SwarmPlanRequiredError, SwarmRuntimeService, type SwarmDispatch } from "../swarm-runtime.ts";
 import { scanSwarmHostAgents } from "../swarm-scope.ts";
-import { SwarmStore } from "../swarm-store.ts";
+import { fileName, SwarmStore } from "../swarm-store.ts";
 import { capabilities, commanderSnapshot, notifications } from "./test-helpers.ts";
 
 type Open = PluginHookRequests["agent.open.before"];
@@ -1553,7 +1553,111 @@ test("confirmed rename invalidates a lagging directory even when the management 
   stop();
 });
 
-test("persisted private traffic is redacted and cropped to 256 KiB across workspace, detail and changes", async t => {
+async function messageViews(f: Awaited<ReturnType<typeof fixture>>) {
+  const detail = await f.detail();
+  assert.ok(detail.board && detail.dashboard);
+  const { runId, generation } = detail.board;
+  const changes = async (afterSeq: number, limit = 100) => getSwarmChangesRpc.output.parse(
+    await f.handlers.get(getSwarmChangesRpc.name)!({ ...scope, runId, generation, afterSeq, limit, dashboardVersion: 1 }, f.context));
+  const workspace = getWorkspaceTeamStateRpc.output.parse(await f.handlers.get(getWorkspaceTeamStateRpc.name)!({
+    workspaceId: scope.workspaceId, agentId: f.root.id,
+  }, f.context));
+  const page = await changes(0);
+  assert.ok(page.ok && workspace.swarmBoard);
+  assert.deepEqual(workspace.swarmBoard.recentMessages, detail.board.recentMessages);
+  assert.deepEqual(page.recentMessages, detail.board.recentMessages);
+  assert.deepEqual(workspace.swarmBoard.contracts, detail.board.contracts);
+  assert.deepEqual(page.contracts, detail.board.contracts);
+  assert.deepEqual(detail.dashboard.messageRoutes.map(row => row.messageId), detail.board.recentMessages.map(row => row.messageId));
+  return { board: detail.board, dashboard: detail.dashboard, changes, page };
+}
+
+test("workspace, detail and event pages return directed, scoped and contract bodies with their original formatting", async t => {
+  const f = await fixture(t);
+  await f.plan([task("api")], true);
+  const deadline = performance.now() + 4000;
+  while (!f.sends.length && performance.now() < deadline) await delay(15);
+  assert.equal(f.created.length, 1);
+  const title = "TypeError: /tmp/schema.ts\n\tGET /api/v1";
+  const direct = "diff --git a/api b/api\n\t+process.env.MODE";
+  const scoped = "报错 KeyError: /Users/dev/log";
+  const contract = "契约正文 /api".padEnd(1500, "字");
+  const plain = "无摘要\nTypeError: \t/updates";
+  const post = (operationId: string, fields: object) => f.call("team_swarm_board", {
+    action: "post", messageKind: "finding", operationId, ...fields,
+  });
+  await post("direct", { messageKind: "mention", toAgentId: f.created[0], body: direct, summary: "摘要" });
+  await post("scoped", { taskId: "api", body: scoped });
+  await post("plain", { body: plain });
+  const beforeContract = (await f.detail()).board!;
+  await post("contract", { messageKind: "contract", contractKey: "schema", contractValue: contract,
+    summary: title, expectedVersion: beforeContract.revision });
+  const { board, page, changes } = await messageViews(f);
+  assert.deepEqual(board.recentMessages.map(message => message.body), [direct, scoped, plain, contract]);
+  assert.equal(board.contracts?.[0].summary, title);
+  assert.doesNotMatch(JSON.stringify(page.events), /TypeError|KeyError|diff --git|\/tmp\/schema/);
+  const idle = await changes(page.eventSeq);
+  assert.ok(idle.ok && !Object.hasOwn(idle, "recentMessages"));
+  let cursor = 0;
+  const kinds = new Set<string>();
+  while (cursor < page.eventSeq) {
+    const delta = await changes(cursor, 1);
+    assert.ok(delta.ok && delta.nextAfterSeq > cursor);
+    const [event] = delta.events;
+    kinds.add(event.kind);
+    if (event.kind === "message_posted" || event.kind === "contract_updated") {
+      assert.deepEqual(delta.recentMessages, board.recentMessages);
+    } else {
+      assert.equal(Object.hasOwn(delta, "recentMessages"), false, event.kind);
+    }
+    cursor = delta.nextAfterSeq;
+  }
+  assert.ok(kinds.has("task_created") && kinds.has("message_posted") && kinds.has("contract_updated"));
+});
+
+test("workspace, detail and changes keep the newest 50 full length Chinese messages", async t => {
+  const f = await fixture(t);
+  await f.plan([task("api")], false);
+  const bodies = Array.from({ length: 51 }, (_, i) => ("消息" + i).padEnd(1500, "文"));
+  for (const [index, body] of bodies.entries()) {
+    await f.call("team_swarm_board", { action: "post", operationId: "msg-" + index, messageKind: "finding", body });
+  }
+  const { board, dashboard } = await messageViews(f);
+  assert.deepEqual(board.recentMessages.map(message => message.body), bodies.slice(1));
+  assert.equal(dashboard.messageRoutes.length, 50);
+});
+
+test("workspace, detail and changes redact whole historical messages before truncation or cleaning", async t => {
+  const f = await fixture(t);
+  const { runtime } = await captureOuterScan(t, f);
+  await f.plan([task("api")], false);
+  const secrets = [
+    "api_key=fixture", "password=fixture", "Bearer fixture", "https://user@example.test", "nonce=fixture",
+    "ptm_swarm=fixture", "ticketDigest=" + "a".repeat(32), "pass\x00word=fixture", "Bea\u202erer fixture",
+    "x\x00sk-fixture", "api_\ud800key=fixture", "Authorization:\nBasic fixture",
+  ];
+  const bodies = [...secrets, ...secrets.map(value => "字".repeat(420) + " " + value),
+    "\x00\u202e\udfff", "保\x00留\ud800\t换行\n和\u2066路径 /tmp/log"];
+  for (const [index] of bodies.entries()) {
+    await f.call("team_swarm_board", { action: "post", operationId: "message-" + index, messageKind: "finding", body: "old" });
+  }
+  const current = (await f.detail()).board!;
+  await f.call("team_swarm_board", { action: "post", operationId: "contract", messageKind: "contract",
+    contractKey: "api", contractValue: "GET /api", expectedVersion: current.revision });
+  // Exercise the read boundary independently of the current write and snapshot validators.
+  const stored = runtime.getRootRunSnapshot("local", f.root.id)!;
+  const messages = stored.board.messages.map((message, index) => ({ ...message, body: bodies[index] ?? message.body }));
+  const contracts = stored.board.contracts.map(contract => ({ ...contract, title: "字".repeat(350) + " password=fixture" }));
+  const historical = { ...stored, board: { ...stored.board, messages, contracts } };
+  runtime["store"]["roots"].set(fileName("local", f.root.id), historical);
+  const { board } = await messageViews(f);
+  assert.equal(board.contracts?.[0].summary, "[REDACTED]");
+  assert.deepEqual(board.recentMessages.map(message => message.body), [
+    ...Array(secrets.length * 2).fill("[REDACTED]"), "", "保留\t换行\n和路径 /tmp/log", "GET /api",
+  ]);
+});
+
+test("persisted directed messages stay aligned with routes cropped to 256 KiB", async t => {
   const f = await fixture(t, { withHistory: true });
   f.rows.set("outside", f.agent("outside"));
   const detail = await f.detail();
@@ -1568,13 +1672,13 @@ test("persisted private traffic is redacted and cropped to 256 KiB across worksp
   }, f.context));
   assert.equal(workspace.dashboardVersion, 1);
   assert.deepEqual(workspace.swarmBoard?.recentMessages, detail.board.recentMessages);
-  assert.ok(workspace.swarmBoard?.recentMessages.every(message => message.body === "[REDACTED]"));
+  assert.ok(workspace.swarmBoard?.recentMessages.every(message => message.body === "Private body"));
   assert.deepEqual(page.dashboard, detail.dashboard);
   assert.equal(detail.dashboard.truncated, true);
   assert.ok(detail.dashboard.messageRoutes.length > 0 && detail.dashboard.messageRoutes.length < 50);
   assert.ok(Buffer.byteLength(JSON.stringify(detail.dashboard)) <= MAX_SWARM_DASHBOARD_PROJECTION_BYTES);
   assert.deepEqual(detail.agentTitles?.map(row => row.agentId), ["root", "outside"]);
-  assert.doesNotMatch(JSON.stringify([workspace, detail, page]), /Private body/);
+  assert.doesNotMatch(JSON.stringify([detail.dashboard, page.dashboard, page.events]), /Private body/);
   const denied = await f.detail({ workspaceId: "foreign" });
   assert.deepEqual(denied, { found: false, board: null, ok: false, error: "swarm-board-unavailable" });
 });

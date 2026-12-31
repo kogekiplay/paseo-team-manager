@@ -550,12 +550,14 @@ v0.22.7 起，已关闭但未归档的工作区顶层指挥仍可作为仪表盘
 | --- | --- |
 | `members` | Root 加当前运行、代次和任务尝试均匹配的有效 `bound` 成员，含已绑定但尚未认领者。先建立完整集合，再按 Root、直属成员、Helper 的顺序保留最多 129 人。每个展示的子节点均有对应父节点。 |
 | `otherAgents` | 从同宿主容量池扣除完整成员集合，再按真实 `agentId` 去重。仅保留可信父链的前台存活子会话，排除独立指挥及其子树、绑定中和归属冲突的会话。按运行中、初始化中、待唤醒、空闲排序，同组按 ID 升序，最多 96 人。只展示身份、角色、状态和导航信息。跳转须有宿主核验的工作区。板外会话按 R/P/W 计入总池，任务进度只取黑板任务。 |
-| `messageRoutes` | 最近最多 50 条，按 `messageId` 关联 `recentMessages`。路由带修订号、受众、收件人总数、最多 12 个去重收件人 ID（含历史成员）、截断标记和可选契约键及版本。工作区初始摘要、V1 详情与增量对定向内容、契约正文及缺少独立公开摘要的消息返回 `[REDACTED]`，其余摘要经脱敏后最多 300 字符。 |
+| `messageRoutes` | 最近最多 50 条，按 `messageId` 关联 `recentMessages`。路由带修订号、受众、收件人总数、最多 12 个去重收件人 ID（含历史成员）、截断标记和可选契约键及版本。工作区状态、详情与增量的 `body` 取黑板消息正文，最多 1,500 个字符。定向消息、契约、限定任务的消息和只写正文的消息适用同一规则。 |
 | `graph` | 一次遍历 `projectVisibleSwarmMessages` 中 Root 可见的最近 256 条保留消息，按消息 ID 去重。发件人和冻结收件人均在展示成员内时，每个不同且非自身的收件人累计一条有向关系，反向单计。仅 Root 发出、所有定向字段为空且无任务或契约限定的公告计入 `rootAnnouncementCount`。边按次数、最近修订号降序，再按起终点 ID 升序，最多 512 条。 |
 
 `membersTotal`、`otherAgentsTotal` 记录裁剪前数量。可选 `otherAgentsActiveCount` 在裁剪前统计状态为 `running`、`initializing` 或带 `pendingWakeup: true` 的已验证板外会话，每个会话最多计一次，上限为 `otherAgentsTotal`。`directoryComplete` 表明目录读取完整性。`MAX_SWARM_DASHBOARD_PROJECTION_BYTES` 将投影 JSON 的 UTF-8 大小限制为 **256 KiB（262,144 字节）**。超限依次删除排名靠后的边、最旧路由及其关联摘要、低优先级板外会话、最深层叶子成员，保留 Root，置 `truncated: true`。图边裁剪同时置 `edgesTruncated: true`。最终由 `SwarmDashboardProjectionV1Schema` 严格校验。标题和容量复用响应顶层的 `agentTitles` 与 `authoritativeCapacity`。
 
-未协商 V1 时，服务端在收件人字段压缩为单数前检查消息类型、受众、契约和全部定向字段。即使历史记录只含 `toTaskIds` 或 `toRoleIds`，定向消息和契约的 `body` 也统一返回 `[REDACTED]`。普通广播沿用 300 字符上限。
+未协商 V1 时，服务端沿用相同的正文规则。契约标题和参与者说明投影为最多 300 个字符的 `summary`。正文和说明保留路径、路由、报错、补丁、换行和制表符。清理其余控制字符、孤立代理项和双向控制字符前后都检查全文，命中密钥规则时将整个字段替换为 `[REDACTED]`，随后才应用长度上限。
+
+`team.swarm_changes` 仅在当前事件页含 `message_posted` 或 `contract_updated` 时返回最新的 `recentMessages` 列表。其他页面省略该字段，客户端保留已有列表。正文放在黑板响应内，256 KiB 仪表盘投影预算只计入路由等投影字段。事件及唤醒通知继续使用严格脱敏的摘要。
 
 Swarm 生效且已核验 Root 尚无运行时，详情返回 `ok: true, found: false, board: null`，投影为 `runId: null, generation: 0, revision: 0`，包含 Root 和可信板外会话，路由和图边为空。读取失败或无权访问返回 `ok: false`。增量查询仍需有效运行和代次。
 
@@ -791,7 +793,7 @@ v0.21.1 新增两项预检。
 3. **团队状态工作区/Agent 面板 (`client.addAgentPanel` / `client.addWorkspacePanel`)**：
    - v0.18.0 的「成员树 / 任务 / 动态」分别展示 Root → Lead → Helper 关系、任务与合入状态、近期脱敏通信。面板读取 `team.workspace_state` 的可选 `swarmBoard` 汇总容量与 Watchdog 状态。
    - 团队启用、面板可见且已选择工作区时，若 Swarm 生效或黑板处于 `active` / `draining`，订阅 `team.swarm_updates`。输入为 `{ workspaceId, rootCommanderId? }`，事件携带运行标识、代次、修订号、变更原因、状态、告警和容量计数。门控条件失效时解除订阅。
-   - 展开时缺少详情或手动刷新时，按需调用 `team.swarm_board_detail({ workspaceId, rootCommanderId })`。响应为 `{ found, board }`，`board` 可为 `null`，有值时含任务摘要、权威容量、Watchdog 及最近至多 50 条消息，每条摘要最多 300 字符。面板优先使用 `waitingRefs` 显示可点击依赖，兼容 `dependsOn` 和旧版 `waitingOn`。负责人跳转参考 `ownerNavigable` 和 `ownerWorkspaceId`，支持跨工作树打开会话。
+   - 展开时缺少详情或手动刷新时，按需调用 `team.swarm_board_detail({ workspaceId, rootCommanderId })`。响应为 `{ found, board }`，`board` 可为 `null`，有值时含任务摘要、权威容量、Watchdog 及最近至多 50 条消息，每条正文最多 1,500 个字符。面板优先使用 `waitingRefs` 显示可点击依赖，兼容 `dependsOn` 和旧版 `waitingOn`。负责人跳转参考 `ownerNavigable` 和 `ownerWorkspaceId`，支持跨工作树打开会话。
    - 面板刷新分为全量和轻量两种。全量刷新读取 `team.workspace_state`，服务端每次都要扫描会话、模型目录、黑板和排队消息。响应带有可选的 `liveRefresh` 时，面板平时只做轻量刷新：会话状态、标题、权限模式和更新时间取自 App 的会话列表，黑板和工人池取自 `team.swarm_changes`，排队消息和待唤醒名单取自 `team.member_queues`。轻量刷新失败时立即改为全量刷新。
    - 支持轻量刷新时，以下情况仍做全量刷新：
      - 打开面板、切换会话、手动刷新，或在面板中完成操作。

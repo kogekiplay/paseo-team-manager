@@ -279,9 +279,11 @@ test("full boards and incremental changes preserve optional collaboration summar
   }
 });
 
-test("collaboration summaries reject private fields, unsafe locations, credentials and invalid metadata", () => {
+test("collaboration summaries accept paths in titles and reject credentials and invalid metadata", () => {
+  const title = { ...contract, summary: "TypeError: Read /Users/private/key" };
+  assert.deepEqual(WorkspaceSwarmContractSummarySchema.parse(title), title);
   for (const extra of [
-    { summary: "x".repeat(301) }, { summary: "password=private" }, { summary: "Read /Users/private/key" },
+    { summary: "x".repeat(301) }, { summary: "password=private" }, { summary: "nonce=value" },
     { contractKey: "C:\\private" }, { taskId: "token=private" }, { version: 0 }, { status: "merged" },
     { breaking: "yes" }, { updatedAtMs: -1 }, { body: "raw" },
   ]) {
@@ -322,11 +324,13 @@ test("board summaries reject raw task, message and contract data and credential-
 test("panel text and recent messages accept exact limits and reject overflow", () => {
   const full = {
     ...board, tasks: [{ ...task, title: "测".repeat(160) }],
-    recentMessages: Array.from({ length: 50 }, (_, i) => ({ ...message, messageId: String(i), body: "文".repeat(300) })),
+    recentMessages: Array.from({ length: 50 }, (_, i) => ({ ...message, messageId: String(i), body: "文".repeat(1500) })),
   };
   assert.deepEqual(WorkspaceSwarmBoardSummarySchema.parse(full), full);
   assert.equal(WorkspaceSwarmTaskSummarySchema.safeParse({ ...task, title: "测".repeat(161) }).success, false);
-  assert.equal(WorkspaceSwarmMessageSummarySchema.safeParse({ ...message, body: "文".repeat(301) }).success, false);
+  for (const body of ["文".repeat(1501), "nonce=private", "https://user@example.test", "api_\x00key=example"]) {
+    assert.equal(WorkspaceSwarmMessageSummarySchema.safeParse({ ...message, body }).success, false);
+  }
   assert.equal(WorkspaceSwarmBoardSummarySchema.safeParse({
     ...full, recentMessages: [...full.recentMessages, message],
   }).success, false);

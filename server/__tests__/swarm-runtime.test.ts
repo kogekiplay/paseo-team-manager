@@ -2198,7 +2198,7 @@ test("summary, roster progress and filtered invalidations are strict, bounded an
   const summary = WorkspaceSwarmBoardSummarySchema.parse(await runtime.getWorkspaceBoardSummary(paseo, root.id));
   assert.equal(summary.recentMessages.length, 50);
   assert.ok(summary.recentMessages[0].body.startsWith("private-1 "));
-  assert.equal(summary.recentMessages[0].body.length, 300);
+  assert.equal(summary.recentMessages[0].body, "private-1 " + "x".repeat(350));
   assert.equal(JSON.stringify(summary).includes(task.goal), false);
   const progress = RosterSwarmProgressSchema.parse(await runtime.getRosterSwarmProgress(paseo, root.id));
   assert.equal(progress.reservedCount, 1);
@@ -2214,7 +2214,7 @@ test("summary, roster progress and filtered invalidations are strict, bounded an
   assert.equal(events.length, count);
 });
 
-test("legacy snapshots and changes redact historical plural targets before dropping recipient fields", async t => {
+test("legacy snapshots keep message bodies for historical plural targets", async t => {
   const { runtime, dispatch, state, env, paseo } = await fixture(t);
   success(await dispatch(plan("task-1")));
   let board = state().board;
@@ -2230,12 +2230,12 @@ test("legacy snapshots and changes redact historical plural targets before dropp
   assert.partialDeepStrictEqual(state().board.messages[0], { toTaskIds: ["task-1"], toAgentIds: [] });
   const summary = await runtime.getWorkspaceBoardSummary(paseo, root.id);
   assert.ok(summary);
-  assert.deepEqual(summary.recentMessages.map(message => message.body), ["[REDACTED]", "[REDACTED]"]);
+  assert.deepEqual(summary.recentMessages.map(message => message.body), Array(2).fill("Historical private message"));
   assert.equal(Object.hasOwn(summary.recentMessages[0], "toTaskIds"), false);
   const page = await runtime.changes(paseo, {
     workspaceId: root.workspaceId, rootCommanderId, runId, generation, afterSeq: summary.eventSeq!,
   });
-  assert.deepEqual(page?.recentMessages, summary.recentMessages);
+  assert.ok(page && !Object.hasOwn(page, "recentMessages"));
 });
 
 test("closed Root dashboards read the saved revision without recovery or write access", async t => {
@@ -2261,7 +2261,7 @@ test("closed Root dashboards read the saved revision without recovery or write a
   assert.equal(snapshot.dashboard.runId, planned.runId);
   assert.equal(snapshot.summary.revision, saved.board.revision);
   assert.equal(snapshot.summary.tasks[0].taskId, "sleeping");
-  assert.equal(snapshot.summary.recentMessages[0]?.body, "Work started");
+  assert.equal(snapshot.summary.recentMessages[0]?.body, "Private progress");
   assert.ok(load.mock.callCount() > 0);
   assert.ok(load.mock.calls.every(call => call.arguments[2]?.readOnly === true));
   assert.equal(recover.mock.callCount(), 0);
@@ -2321,7 +2321,7 @@ test("dashboard absence is authoritative only after an active Root and its works
   assert.equal(await read(), null);
 });
 
-test("detail and changes opt into the same verified membership and public messages at a single revision", async t => {
+test("detail and changes use the same verified membership and message bodies at a single revision", async t => {
   const { runtime, paseo, dispatch, attach, board, state, rows } = await fixture(t);
   const batch = success(await dispatch(plan("a")));
   const agent = await attach(batch.dispatches[0], "worker");
@@ -2343,7 +2343,7 @@ test("detail and changes opt into the same verified membership and public messag
   assert.equal(dashboard.otherAgentsTotal, 0);
   assert.equal(summary.tasks[0].status, "pending");
   assert.deepEqual(summary.recentMessages.map(message => message.body), [
-    "[REDACTED]", "Published /updates", "[REDACTED]", "[REDACTED]",
+    "Hidden body /updates", "Hidden details", "Hidden note", "Hidden contract value",
   ]);
   assert.deepEqual(dashboard.messageRoutes.map(route => route.messageId), summary.recentMessages.map(item => item.messageId));
   assert.equal(dashboard.graph.rootAnnouncementCount, 2);
@@ -2351,7 +2351,7 @@ test("detail and changes opt into the same verified membership and public messag
     { fromAgentId: root.id, toAgentId: agent.id, count: 1, lastRevision: dashboard.messageRoutes[2].revision },
   ]);
   const detail = swarmBoardDetailOutputSchema.parse({ ok: true, found: true, board: summary, dashboard });
-  assert.doesNotMatch(JSON.stringify(detail), /Hidden|Private instructions/);
+  assert.doesNotMatch(JSON.stringify(detail), /Hidden direct summary|Private instructions/);
   const query = { workspaceId: root.workspaceId, rootCommanderId: root.id, runId: batch.runId,
     generation: batch.generation, afterSeq: summary.eventSeq! };
   const legacy = await runtime.getWorkspaceBoardSnapshot(paseo, root.id);
@@ -2359,21 +2359,20 @@ test("detail and changes opt into the same verified membership and public messag
   assert.ok(legacy && previous);
   assert.equal(Object.hasOwn(legacy, "dashboard"), false);
   assert.equal(Object.hasOwn(previous, "dashboard"), false);
-  assert.deepEqual(legacy.summary.recentMessages.map(message => message.body), [
-    "Hidden body /updates", "Hidden details", "[REDACTED]", "[REDACTED]",
-  ]);
-  assert.equal(legacy.summary.contracts?.[0].summary, "[REDACTED]");
-  assert.doesNotMatch(JSON.stringify([legacy.summary, previous]), /Hidden contract value|Hidden note/);
-  assert.deepEqual(previous.recentMessages, legacy.summary.recentMessages);
+  assert.deepEqual(legacy.summary.recentMessages, summary.recentMessages);
+  assert.equal(legacy.summary.contracts?.[0].summary, "Hidden /api");
+  assert.equal(Object.hasOwn(previous, "recentMessages"), false);
+  const changed = await runtime.changes(paseo, { ...query, afterSeq: 0 });
+  assert.deepEqual(changed?.recentMessages, summary.recentMessages);
   rows.push({ ...root, id: "newcomer", parentAgentId: root.id });
   const page = swarmChangesOutputSchema.parse(await runtime.changes(paseo, { ...query, dashboardVersion: 1 }));
   assert.deepEqual(page.events, []);
   assert.equal(page.revision, summary.revision);
-  assert.deepEqual(page.recentMessages, summary.recentMessages);
+  assert.equal(Object.hasOwn(page, "recentMessages"), false);
   assert.deepEqual(page.dashboard?.graph, dashboard.graph);
   assert.deepEqual(page.dashboard?.members, dashboard.members);
   assert.deepEqual(page.dashboard?.otherAgents.map(agent => agent.agentId), ["newcomer"]);
-  assert.doesNotMatch(JSON.stringify(page), /Hidden|Private instructions/);
+  assert.doesNotMatch(JSON.stringify(page), /Hidden note|Hidden contract value|Private instructions/);
   assert.equal(await runtime.changes(paseo, { ...query, generation: query.generation + 1, dashboardVersion: 1 }), null);
 });
 

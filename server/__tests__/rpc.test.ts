@@ -2266,7 +2266,7 @@ for (const window of ["duration", "fixed", "manual"]) {
       if (!enabled) continue;
       assert.equal(state.swarmBoard?.runId, plan.runId);
       assert.equal(state.swarmBoard.tasks[0].taskId, "api");
-      assert.equal(state.swarmBoard.recentMessages[0].body, "Ready");
+      assert.equal(state.swarmBoard.recentMessages[0].body, "Private note");
       assert.equal(state.swarmBoard.agentTitlesAuthoritative, true);
       assert.deepEqual(state.swarmBoard.agentTitles, [{ agentId: root.id, title: "Team lead" }]);
       assert.deepEqual(state.swarmBoard.removedAgentTitleIds, []);
@@ -2945,7 +2945,12 @@ test("a peer_wake advances subscribed eventSeq and both registered RPC pages at 
   ]);
   assert.equal(Object.hasOwn(page, "agentTitles"), false);
   assert.ok(changes.events.some(event => event.seq === wake.seq));
-  assert.ok(changes.recentMessages?.some(message => message.kind === "blocker" && message.toTaskId === "api"));
+  assert.equal(Object.hasOwn(changes, "recentMessages"), false);
+  const posted = getSwarmChangesRpc.output.parse(await handlers.get(getSwarmChangesRpc.name)!({
+    ...query, afterSeq: post.eventSeq - 1,
+  }, { paseo }));
+  assert.ok(posted.events.some(event => event.kind === "message_posted"));
+  assert.ok(posted.recentMessages?.some(message => message.kind === "blocker" && message.toTaskId === "api"));
   assert.ok(!JSON.stringify([page, changes, updates]).includes(ptm_swarm));
   Object.assign(root, { title: "Root apiKey=example" });
   worker.title = "[backend] sk-example_key";

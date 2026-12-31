@@ -1447,6 +1447,22 @@ test("resident workers read literal prose for a collaborative slot, including no
   assert.partialDeepStrictEqual(result.structuredContent, { ok: true, claimId, tasks: [{ ...notes, slots }] });
 });
 
+test("pool detail preserves progress and submitted evidence as bounded participant summaries", async t => {
+  const f = await fixture(t);
+  await f.plan({ operationId: "launch", pool: pool(1), tasks: [
+    { ...task("review"), claimMode: "collaborative", maxParticipants: 2 },
+  ] });
+  const { taskId, claimId, version } = await f.pull();
+  const detail = () => f.runtime.getSwarmPoolDetail(f.paseo, f.root, { ...scope, taskId });
+  const update = { action: "update", taskId, claimId };
+  const summary = "TypeError: see /tmp/log\n\tprocess.env.MODE".padEnd(320, "字");
+  success(await f.board({ ...update, operationId: "progress", expectedVersion: version, status: "in_progress", summary }, f.agent()));
+  assert.partialDeepStrictEqual(await detail(), { ok: true, participants: [{ claimId, summary: summary.slice(0, 300) }] });
+  const evidence = "diff --git a/file b/file\n+GET /api";
+  success(await f.board({ ...update, operationId: "submit", expectedVersion: version + 1, status: "done", evidence }, f.agent()));
+  assert.partialDeepStrictEqual(await detail(), { ok: true, participations: [{ claimId, summary: evidence }] });
+});
+
 test("send_back replaces a sole worker and automatically assigns the second attempt", async t => {
   const f = await fixture(t);
   const acceptance = ["TypeError: check /tmp/report"];

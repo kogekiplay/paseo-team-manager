@@ -19,7 +19,7 @@ import type { SwarmReservation } from "../shared/swarm-capacity.ts";
 import { visibleSwarmWorkerAgentId } from "../shared/swarm-events.ts";
 import { MAX_SWARM_PENDING_PROPOSALS } from "../shared/swarm-mode.ts";
 import {
-  detectSensitiveSwarmUrlUserinfo, hasSwarmBatchConflict, sanitizeSwarmPublicSummary, swarmUtf8ByteLength,
+  detectSensitiveSwarmUrlUserinfo, hasSwarmBatchConflict, sanitizeSwarmPublicSummary, sanitizeSwarmReadableMessage, swarmUtf8ByteLength,
   type SwarmConflictTask,
 } from "../shared/swarm-plan.ts";
 import { projectVisibleSwarmMessages, swarmRoutingDirectory, type SwarmRoutingContext } from "../shared/swarm-routing.ts";
@@ -177,24 +177,7 @@ function publicText(summary: string): string {
   return !safe || /\b(?:systemPrompt|initialPrompt|prompt|contractValue|handoff)["']?\s*[:=]/i.test(safe) ? "[REDACTED]" : safe;
 }
 
-// boardWrite synthesizes a 300-character prefix when the author supplies no summary.
-// A prefix (including the whole body) cannot establish independent public text.
-export function dashboardPublicSummary(summary: string, body: string): string {
-  const safe = publicText(summary);
-  return body.replace(/[\r\n\t]+/g, " ").trim().startsWith(safe) ? "[REDACTED]" : safe;
-}
-
 type VisibleMessage = ReturnType<typeof projectVisibleSwarmMessages>[number];
-
-// Check the full target set before flattening it to the legacy singular fields.
-export function requiresSwarmMessageRedaction(message: VisibleMessage & {
-  audience?: string; toAgentId?: string | null; toRoleId?: string | null;
-}): boolean {
-  return message.kind === "contract" || !!message.contractKey || !!message.contractVersion ||
-    (message.audience !== undefined && message.audience !== "broadcast") ||
-    !!message.toAgentId || !!message.toRoleId || !!message.toTaskId ||
-    message.toAgentIds.length > 0 || message.toRoleIds.length > 0 || message.toTaskIds.length > 0;
-}
 
 function audience(message: VisibleMessage, rootCommanderId: string): SwarmDashboardMessageRoute["audience"] {
   if (message.toTaskId || message.toTaskIds.length) return "task";
@@ -206,7 +189,7 @@ function audience(message: VisibleMessage, rootCommanderId: string): SwarmDashbo
 
 function messages({ routing, rootCommanderId }: SwarmDashboardInput, members: SwarmDashboardMember[]) {
   const drawable = new Set(members.map(member => member.agentId));
-  const visible = routing ? projectVisibleSwarmMessages(routing, rootCommanderId) : [];
+  const visible = routing ? projectVisibleSwarmMessages(routing, rootCommanderId, "board") : [];
   const graph: SwarmDashboardGraph = {
     edges: [], edgesTruncated: false, rootAnnouncementCount: 0, retainedMessageCount: 0,
     evictedThroughRevision: routing?.board.oldestAvailableRevision ?? 0,
@@ -252,13 +235,11 @@ function messages({ routing, rootCommanderId }: SwarmDashboardInput, members: Sw
       ...(contractKey && { contractKey, ...(message.contractVersion && { contractVersion: message.contractVersion }) }),
     });
     const toTaskId = publicId(message.toTaskId);
-    const raw = routing?.board.messages[i];
     recentMessages.push({
       messageId, kind: message.kind, fromAgentId, fromRoleId, toAgentId: toAgentIds[0] ?? null,
       toRoleId: publicId(message.toRoleIds[0]), ...(toTaskId && { toTaskId }),
       taskId: publicId(message.taskId), createdAtMs: message.createdAtMs,
-      body: requiresSwarmMessageRedaction(message) || raw?.messageId !== messageId
-        ? "[REDACTED]" : dashboardPublicSummary(message.summary, raw.body),
+      body: message.body,
     });
   }
   const ordered = [...edges.values()].sort((a, b) =>
@@ -303,7 +284,7 @@ function participants(task: SwarmTask, claims: SwarmClaim[]) {
     const parsed = SwarmTaskParticipantSummarySchema.safeParse({
       claimId, slotId, workerId, agentId, workspaceId, roleId, status,
       updatedAtMs: "updatedAtMs" in row ? row.updatedAtMs : row.lastProgressAtMs ?? row.claimedAtMs,
-      ...(note && { summary: publicText(note) }),
+      ...(note && { summary: sanitizeSwarmReadableMessage(note, 300) }),
     });
     if (parsed.success) rows.push(parsed.data);
   }

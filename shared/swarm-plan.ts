@@ -222,10 +222,7 @@ export function sensitiveSwarmTextReason(text: string): string | undefined {
 }
 
 export function redactSwarmReadableText(text: string) {
-  if (sensitiveSwarmTextReason(text)) return "[REDACTED]";
-  const readable = stripSwarmControls(text);
-  // Older records can consist of nothing but controls. Output schemas refuse an empty field.
-  return readable.trim() || !text.trim() ? readable : "[REDACTED]";
+  return sensitiveSwarmTextReason(text) ? "[REDACTED]" : stripSwarmControls(text);
 }
 
 export function sanitizeSwarmReadableMessage(text: string, maxChars: number) {
