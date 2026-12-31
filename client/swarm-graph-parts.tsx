@@ -144,6 +144,7 @@ export function createGraphStyles(theme: PluginTheme) {
       gap: 6,
     },
     scopeRow: {
+      flexShrink: 1,
       flexDirection: "row",
       flexWrap: "wrap",
       alignItems: "center",
