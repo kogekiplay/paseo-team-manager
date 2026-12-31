@@ -5370,6 +5370,16 @@ export class SwarmRuntimeService {
     return alerts;
   }
 
+  // Plan-driven resume must stage cursor recovery and exit alerts in the same draft as the new work.
+  private reconciliationPatch(state: SwarmRootRuntimeState, view: RootView, ledger: SwarmReservationLedger, nowMs: number) {
+    const patch = this.expiryAlerts(state, view, ledger, nowMs);
+    const peerWakeEnabled = notificationPolicy(state.board, resolveSwarmModeState(this.options.getSettings().swarmMode, nowMs));
+    // A close seen by this plugin can still belong to a shutdown.
+    recoverWorkerExits(view.context, state, patch, peerWakeEnabled, nowMs, agentId =>
+      this.now() >= this.startupResumeDeadline && !this.closedAgents.has(rootKey(state.serverId, agentId)));
+    return patch;
+  }
+
   private async reconcileLocked(state: SwarmRootRuntimeState, view: RootView, signal?: AbortSignal): Promise<SwarmStoreResult> {
     if (state.corrupted) return { ok: true, state };
     // Recover the same automatic scale fence as stageWorkerFailure. A new plan
@@ -5387,11 +5397,7 @@ export class SwarmRuntimeService {
     const nowMs = Math.max(this.now(), state.updatedAtMs);
     const ledger = reconcileLedger(state, view, nowMs);
     const previous = state.reservations;
-    const patch = this.expiryAlerts(state, view, ledger, nowMs);
-    const { peerWakeEnabled } = resolveSwarmModeState(this.options.getSettings().swarmMode, nowMs);
-    // A close seen by this plugin can still belong to a shutdown.
-    recoverWorkerExits(view.context, state, patch, peerWakeEnabled, nowMs, agentId =>
-      this.now() >= this.startupResumeDeadline && !this.closedAgents.has(rootKey(state.serverId, agentId)));
+    const patch = this.reconciliationPatch(state, view, ledger, nowMs);
     if (Object.keys(patch).length || ledger.some((ticket, index) => ticket !== previous[index])) {
       return this.store.saveState(state, {
         ...patch, reservations: ledger, markReconciled: true, shouldCommit: () =>
@@ -6519,10 +6525,9 @@ export class SwarmRuntimeService {
         const projected = projectReconciledState(original, observed.view, nowMs);
         const resumed = resumeRun(projected, this.options.getSettings(), context.team.presetId, nowMs);
         if (!resumed.ok) return resumed;
-        const deliveryState = recoveredWorkerCursors(observed.view.context, projected);
-        const alerts = this.expiryAlerts(original, observed.view, projected.reservations, nowMs);
-        resumePatch = { ...resumed.patch, ...alerts, ...(deliveryState && { deliveryState }), markReconciled: true };
-        state = { ...projected, ...resumed.patch, ...alerts, ...(deliveryState && { deliveryState }) };
+        const recovery = this.reconciliationPatch(original, observed.view, projected.reservations, nowMs);
+        resumePatch = { ...resumed.patch, ...recovery, markReconciled: true };
+        state = { ...projected, ...resumed.patch, ...recovery };
         canResume = () => exitsStillValid(original, observed.view, projected.reservations, nowMs);
       }
       if (start) {
