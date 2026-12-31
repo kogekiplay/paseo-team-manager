@@ -1228,9 +1228,9 @@
       },
       "roleKinds": {
         "commander": "指挥",
-        "lead": "Lead",
-        "worker": "Worker",
-        "helper": "Helper"
+        "lead": "小组长",
+        "worker": "成员",
+        "helper": "助手"
       },
       "authoritativeCapacityBadge": "运行 {{running}} · 预留 {{reserved}} · 剩 {{available}} / {{cap}}",
       "authoritativeCapacityUncappedBadge": "运行 {{running}} · 预留 {{reserved}} · 待命 {{standby}}",

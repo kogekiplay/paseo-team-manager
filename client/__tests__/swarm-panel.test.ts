@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, it, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { createUseTranslation } from "./helpers/app.ts";
 import { sampleWorkspace } from "./helpers/samples.ts";
 import { collectNodesByPredicate as nodes, press, textContent, type VNode } from "./helpers/renderer.ts";
 import { act, createRenderer, settle as flushReact } from "./helpers/renderer.ts";
@@ -5684,6 +5685,42 @@ it("shows up to three lines of each message in the feed, or why it is hidden", a
     [text, "board.privateMessagePlaceholder"],
   );
   assert.doesNotMatch(textContent(view.tree), /REDACTED/);
+});
+
+it("names the kinds of members in the panel as the dashboard does", () => {
+  const ids = { commander: "root", lead: "the-lead", worker: "the-worker", helper: "the-helper" };
+  const kinds = Object.keys(ids) as (keyof typeof ids)[];
+  for (const [locale, expected] of [
+    ["en", ["Commander", "Lead", "Worker", "Helper"]],
+    ["zh-CN", ["指挥", "小组长", "成员", "助手"]],
+  ] as const) {
+    const { renderer, samples } = sampleWorkspace();
+    Object.assign(renderer.sdk, { useTranslation: createUseTranslation(locale) });
+    /** One text of the row of each member. */
+    function readRows(view: { tree: VNode }, isRow: (node: VNode, id: string) => boolean, position: number) {
+      return kinds.map(kind => {
+        const [row] = nodes(view.tree, node => isRow(node, ids[kind]));
+        return textContent(nodes(row!, node => node.type === "Text")[position]!);
+      });
+    }
+
+    const { SwarmMembersView } = renderer.load<{ SwarmMembersView: Surface }>("swarm-members.tsx");
+    const [, { dashboard, ...memberProps }] = samples.SwarmMembersView;
+    const members = kinds.map(kind => ({ ...dashboard.members[1]!, agentId: ids[kind], roleKind: kind }));
+    const page = renderer.mount(SwarmMembersView, { ...memberProps, dashboard: { ...dashboard, members } });
+    const isMemberRow = (node: VNode, id: string) => node.props.testID === `swarm-member-row-${id}`;
+    assert.deepEqual(readRows(page, isMemberRow, 2), expected);
+
+    const { SwarmPanelSection } = renderer.load<{ SwarmPanelSection: Surface }>("swarm-panel-section.tsx");
+    const [, panelProps] = samples.SwarmPanelSection;
+    const agents = kinds.map(kind => ({
+      ...panelProps.agents[1]!, agentId: ids[kind], title: ids[kind], isCommander: kind === "commander",
+      parentAgentId: kind === "helper" ? ids.lead : ids.commander, swarmRoleKind: kind,
+    }));
+    const panel = renderer.mount(SwarmPanelSection, { ...panelProps, agents });
+    const isPanelRow = (node: VNode, id: string) => node.type === "Pressable" && textContent(node).endsWith(id);
+    assert.deepEqual(readRows(panel, isPanelRow, 0), expected);
+  }
 });
 
 it("refreshes stale picker candidates before selection and bounds the 32-row scroll area", async () => {
