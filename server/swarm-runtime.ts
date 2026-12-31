@@ -5349,7 +5349,7 @@ export class SwarmRuntimeService {
     return {
       board, workerPool: workerPool!, reservations, dispatchJobs, policy,
       workerEpochs: new Map(state.workerDispatchJobs?.map(job => [job.workerId, job.workerEpoch])),
-      capacity: computeSwarmAuthoritativeCapacity(capacityInput(view, state, this.now())),
+      capacityInput: capacityInput(view, state, this.now()),
       authorizationVersion: this.authorizationVersion(state),
     };
   }

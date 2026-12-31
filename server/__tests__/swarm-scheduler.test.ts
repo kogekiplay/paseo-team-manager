@@ -5,7 +5,7 @@ import { revokeSwarmClaim, sendBackSwarmPoolTask } from "../../shared/swarm-assi
 import {
   createSwarmBoard, SwarmBoardSnapshotSchema, type SwarmActor, type SwarmBoard, type SwarmClaim,
 } from "../../shared/swarm-board.ts";
-import { computeSwarmAuthoritativeCapacity } from "../../shared/swarm-capacity.ts";
+import { computeSwarmAuthoritativeCapacity, type SwarmCapacityAgent } from "../../shared/swarm-capacity.ts";
 import { appendSwarmEvents, readSwarmJournal, type SwarmJournal } from "../../shared/swarm-events.ts";
 import { resolveSwarmPoolPolicy } from "../../shared/swarm-mode.ts";
 import type { SwarmPlanTaskSpec } from "../../shared/swarm-plan.ts";
@@ -39,6 +39,10 @@ function worker(index: number): PoolWorker {
   };
 }
 
+function running(agentId: string, roleId = "backend"): SwarmCapacityAgent {
+  return { agentId, rootCommanderId: "root", parentAgentId: "root", roleId, status: "running" };
+}
+
 class Harness {
   now = 100;
   board: SwarmBoard = success(createSwarmBoard({ ...scope, nowMs: 1 })).board;
@@ -48,6 +52,8 @@ class Harness {
   policy = resolveSwarmPoolPolicy();
   authorizationVersion = "v1";
   cap = 8;
+  agents: SwarmCapacityAgent[] = [];
+  pendingWakeupAgentIds: string[] = [];
   journal: SwarmJournal = readSwarmJournal(null);
   log: string[] = [];
   sent: SwarmClaim[] = [];
@@ -97,14 +103,24 @@ class Harness {
     };
   }
 
+  // Counted here rather than by the scheduler, so that every commit can be checked against the limit.
+  busy() {
+    const { workers } = this.pool;
+    return new Set([
+      ...this.agents.filter(a => a.status === "running").map(a => a.agentId), ...this.pendingWakeupAgentIds,
+      ...workers.filter(w => w.assignment || w.state === "opening").map(w => w.agentId),
+    ]).size;
+  }
+
   root(): SwarmSchedulerRoot {
-    const capacity = computeSwarmAuthoritativeCapacity({
+    const capacityInput = {
       localServerId: scope.serverId, rootCommanderId: scope.rootCommanderId, currentGeneration: scope.generation,
-      currentRunId: scope.runId, agents: [], capacityKnown: true, totalCap: this.cap, nowMs: this.now,
+      currentRunId: scope.runId, agents: this.agents, capacityKnown: true, totalCap: this.cap, nowMs: this.now,
+      pendingWakeupAgentIds: this.pendingWakeupAgentIds,
       roleCaps: { backend: this.cap, qa: 2 }, poolWorkers: this.pool.workers, workerLeases: this.pool.leases,
-    });
+    };
     return {
-      board: this.board, workerPool: this.pool, workerEpochs: new Map(this.epochs), capacity,
+      board: this.board, workerPool: this.pool, workerEpochs: new Map(this.epochs), capacityInput,
       policy: this.policy, authorizationVersion: this.authorizationVersion,
     };
   }
@@ -204,8 +220,10 @@ class Harness {
             h.journal = appendSwarmEvents(h.journal, context.explicitEvents ?? [], {
               revision: board.revision, atMs: h.now,
             });
+            const busy = h.busy();
             h.board = board;
             h.pool = workerPool;
+            assert.ok(h.busy() <= Math.max(busy, h.cap), "A commit exceeded the limit");
             return { ok: true };
           }));
         } finally {
@@ -233,6 +251,123 @@ class Harness {
     }
   }
 }
+
+for (const cap of [8, 15, 20]) {
+  test("15 residents finish 20 tasks with a limit of " + cap, async () => {
+    const h = new Harness(15);
+    h.cap = cap;
+    h.enqueue(...Array.from({ length: 20 }, (_, i) => task("task-" + i)));
+    const scheduler = h.scheduler();
+    const limit = Math.min(15, cap);
+    await scheduler.schedule("root");
+    assert.equal(h.reads, 1);
+    for (let left = 20; left; left--) {
+      const [claim, ...others] = h.board.claims!;
+      assert.equal(others.length + 1, Math.min(left, limit));
+      h.agents = [running(claim.agentId)];
+      const result = success(await scheduler.doneAndClaimNext("root", h.done(claim)));
+      assert.equal(!!result.claim, left > limit);
+      h.agents = [];
+      await scheduler.flush();
+    }
+    assert.ok(h.board.tasks.every(t => t.status === "done"));
+    assert.equal(new Set(h.sent.map(c => c.taskId)).size, 20);
+    assert.deepEqual(h.errors, []);
+    scheduler.dispose();
+  });
+}
+
+test("a role below its limit keeps working while another role is full", async () => {
+  const h = new Harness(5);
+  h.pool.desiredByRole = { qa: 4, backend: 1 };
+  for (const w of h.pool.workers.slice(0, 4)) w.roleId = "qa";
+  h.enqueue(...Array.from({ length: 4 }, (_, i) => task("test-" + i, { roleId: "qa" })), task("implement"));
+  const scheduler = h.scheduler();
+  await scheduler.schedule("root");
+  assert.deepEqual(h.sent.map(c => c.roleId), ["qa", "qa", "backend"]);
+  assert.equal(success(await scheduler.claimNextForWorker("root", h.request(2, "extra"))).status, "WAITING_RESOURCE");
+  assert.equal(success(await scheduler.doneAndClaimNext("root", h.done(h.sent[0]))).claim?.roleId, "qa");
+  await scheduler.flush();
+  assert.equal(h.board.claims?.length, 3);
+  assert.deepEqual(h.errors, []);
+  scheduler.dispose();
+});
+
+test("12 active tasks finish after the limit drops to 8 before a new one starts", async () => {
+  const h = new Harness(15);
+  h.cap = 128;
+  h.enqueue(...Array.from({ length: 12 }, (_, i) => task("active-" + i)));
+  const scheduler = h.scheduler();
+  await scheduler.schedule("root");
+  const active = h.board.claims!;
+  assert.equal(active.length, 12);
+  h.cap = 8;
+  h.enqueue(task("handoff"), task("assigned"));
+  await scheduler.schedule("root");
+  assert.deepEqual(h.board.claims, active);
+  for (const claim of active.slice(0, 4)) {
+    assert.equal(success(await scheduler.doneAndClaimNext("root", h.done(claim))).claim, null);
+    await scheduler.flush();
+    assert.equal(h.sent.length, 12);
+  }
+  assert.equal(success(await scheduler.doneAndClaimNext("root", h.done(active[4]))).claim?.taskId, "handoff");
+  h.policy.maxConsecutiveClaims = 1;
+  assert.equal(success(await scheduler.doneAndClaimNext("root", h.done(active[5]))).claim, null);
+  await scheduler.flush();
+  assert.equal(h.sent.at(-1)?.taskId, "assigned");
+  assert.equal(h.board.claims?.length, 8);
+  assert.deepEqual(h.errors, []);
+  scheduler.dispose();
+});
+
+test("two concurrent pulls for the last slot are granted once", async () => {
+  const h = new Harness(3);
+  h.cap = 2;
+  h.enqueue(task("one"), task("two"), task("three"));
+  const scheduler = h.scheduler();
+  assert.ok(success(await scheduler.claimNextForWorker("root", h.request(0, "first"))).claim);
+  const results = await Promise.all([1, 2].map(i => scheduler.claimNextForWorker("root", h.request(i, "pull-" + i))));
+  assert.deepEqual(results.map(result => success(result).status).sort(), ["CLAIMED", "WAITING_RESOURCE"]);
+  await scheduler.flush();
+  assert.equal(h.board.claims?.length, 2);
+  assert.deepEqual(h.errors, []);
+  scheduler.dispose();
+});
+
+test("direct runs, workers being opened and pending wakeups each hold one slot", async () => {
+  const h = new Harness(5);
+  h.cap = 4;
+  h.pool.workers[4] = { ...worker(4), state: "opening", idleSinceMs: null };
+  h.agents = [running("direct"), running("agent-0")];
+  h.pendingWakeupAgentIds = ["agent-0", "agent-3"];
+  h.enqueue(task("pull"), task("push"), task("waiting"));
+  const scheduler = h.scheduler();
+  // The caller is one of the four already counted, so its own pull fits.
+  assert.ok(success(await scheduler.claimNextForWorker("root", h.request(0, "first"))).claim);
+  h.verify = w => w.agentId !== "agent-3";
+  await scheduler.schedule("root");
+  assert.equal(h.sent.length, 1);
+  h.agents = [running("agent-0"), { ...running("agent-4"), status: "initializing" }];
+  await scheduler.schedule("root");
+  assert.equal(h.sent.length, 2);
+  assert.deepEqual(h.errors, []);
+  scheduler.dispose();
+});
+
+test("an assignment that loses the last slot before its commit waits without an error", async () => {
+  const h = new Harness();
+  h.cap = 1;
+  h.enqueue(task("one"));
+  h.beforeRoot = () => { h.agents = [running("direct")]; };
+  const scheduler = h.scheduler();
+  await scheduler.schedule("root");
+  assert.equal(h.sent.length, 0);
+  assert.deepEqual(h.errors, []);
+  h.agents = [];
+  await scheduler.schedule("root");
+  assert.deepEqual(h.sent.map(c => c.taskId), ["one"]);
+  scheduler.dispose();
+});
 
 test("seven resident workers continuously consume 32 tasks plus 12 added during execution", async () => {
   const h = new Harness(7);
@@ -683,7 +818,7 @@ for (const reason of ["claim cap", "shared checkout"] as const) {
         h.unlocked();
         assert.deepEqual(targets, [{ roleId: "backend", count: 1 }]);
         assert.equal(h.pool.workers[0].state, "retired");
-        assert.equal(h.root().capacity.totalAvailableSlots, 1);
+        assert.equal(computeSwarmAuthoritativeCapacity(h.root().capacityInput).totalAvailableSlots, 1);
         const fresh = worker(1);
         if (worktree) {
           fresh.workspaceId = "tree";
@@ -708,6 +843,49 @@ for (const reason of ["claim cap", "shared checkout"] as const) {
     scheduler.dispose();
   });
 }
+
+test("a pool over the limit retires exhausted workers until a replacement fits", async () => {
+  const h = new Harness(4);
+  h.cap = 2;
+  h.policy.maxConsecutiveClaims = 1;
+  h.enqueue(...Array.from({ length: 6 }, (_, i) => task("task-" + i)));
+  const residents: number[] = [];
+  const scheduler = h.scheduler({
+    onScaleUp(_key, targets) {
+      assert.deepEqual(targets, [{ roleId: "backend", count: 1 }]);
+      residents.push(h.pool.workers.filter(w => w.state !== "retired").length);
+      const fresh = worker(h.pool.workers.length);
+      h.epochs.set(fresh.workerId, 1);
+      h.pool = { ...h.pool, workers: [...h.pool.workers, fresh], poolVersion: h.pool.poolVersion + 1 };
+    },
+  });
+  await scheduler.schedule("root");
+  while (h.board.claims?.length) {
+    assert.equal(success(await scheduler.doneAndClaimNext("root", h.done(h.board.claims[0]))).claim, null);
+    await scheduler.flush();
+  }
+  assert.ok(h.board.tasks.every(t => t.status === "done"));
+  // Creation keeps its own rule: idle residents hold a slot until they retire.
+  assert.deepEqual(residents, [1, 1]);
+  assert.deepEqual(h.errors, []);
+  scheduler.dispose();
+});
+
+test("a healthy worker is replaced only when the pool fits the limit", async () => {
+  const h = new Harness(3);
+  h.cap = 2;
+  h.enqueue(task("tree", { isolation: "worktree" }));
+  const targets: number[] = [];
+  const scheduler = h.scheduler({ onScaleUp(_key, [target]) { targets.push(target.count); } });
+  await scheduler.schedule("root");
+  assert.ok(h.pool.workers.every(w => w.state === "idle"));
+  h.cap = 3;
+  await scheduler.schedule("root");
+  assert.deepEqual(h.pool.workers.map(w => w.state).sort(), ["idle", "idle", "retired"]);
+  assert.deepEqual(targets, [1]);
+  assert.deepEqual(h.errors, []);
+  scheduler.dispose();
+});
 
 test("send_back rotates the only worker and requests a replacement for the returned task", async () => {
   const h = new Harness();
