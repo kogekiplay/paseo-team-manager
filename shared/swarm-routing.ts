@@ -13,6 +13,7 @@ import { isSwarmRunMember, matchesSwarmRunScope, type SwarmRunMember } from "./s
 export const SWARM_DOORBELL_LIMITS = Object.freeze({
   mergeWindowMs: 500,
   minRecipientIntervalMs: 8_000,
+  commanderCompletionIntervalMs: 300_000,
   recipientPerMinute: 6,
   senderMentionsPerMinute: 8,
   rootSenderMentionsPerMinute: 32,
@@ -379,8 +380,12 @@ export type SwarmWakeResult =
     flushAgentId?: string;
   };
 
+export function isUnfinishedSwarmTask(task: SwarmTask) {
+  return task.status !== "failed" && task.status !== "done" && !task.dropped;
+}
+
 function actionable(task: SwarmTask) {
-  return task.status !== "failed" && task.status !== "done" && !task.awaitingRedispatch && !task.cancelRequested && !task.dropped;
+  return isUnfinishedSwarmTask(task) && !task.awaitingRedispatch && !task.cancelRequested;
 }
 
 export function swarmMemberDeliveryKey(member: SwarmRoutingMember) {
@@ -689,13 +694,20 @@ export function computeSwarmWakeRoutes(input: SwarmWakeInput): SwarmWakeResult {
         notifyTask(candidate.taskId, "dependency", candidate);
       }
     }
-    // Pending pool siblings do not yet have a bound agent. Include them in
-    // the last-task check even when the submitting resident just became idle.
-    const settled = completedByResident
-      ? !board.tasks.some(item => item.parentTaskId === task.parentTaskId && actionable(item))
-      : settledSiblings(board, task, byTask);
-    if (owner === "doorbell" && settled) {
-      const parent = recipients.find(member => member.agentId === actor.parentAgentId);
+    // The Commander reviews independent results. A Lead still waits for its
+    // whole group, including pending pool tasks without a bound worker.
+    const parent = recipients.find(member => member.agentId === actor.parentAgentId);
+    if (owner !== "doorbell" || !parent) return result;
+    let settled: boolean;
+    if (parent.roleKind === "commander") {
+      settled = !board.tasks.some(item => isUnfinishedSwarmTask(item) &&
+        (item.dependsOn.includes(task.taskId) || item.waitingOn.includes(task.taskId)));
+    } else {
+      settled = completedByResident
+        ? !board.tasks.some(item => item.parentTaskId === task.parentTaskId && actionable(item))
+        : settledSiblings(board, task, byTask);
+    }
+    if (settled) {
       notify(parent, "completion", task, undefined, undefined, !completedByResident);
     }
     return result;

@@ -804,15 +804,52 @@ test("resident completion routes survive release of the last seat and reject sta
   }], { atMs: 6, revision: root.board.revision });
   const { deliveryKey, taskId, attempt, wakeReason, peerWakeRequired } = result.routes[0];
   const intent = { deliveryKey, taskId, attempt, wakeReason, peerWakeRequired, actorAgentId: "b", fromSeq: 1, throughSeq: 1 };
-  root.pendingNotifications = [{ ...intent, actorAgentId: "idle" }];
-  await bell.flush("root", "root");
-  assert.equal(queue.size, 0);
+  for (const actorAgentId of ["idle", "a"]) {
+    root.pendingNotifications = [{ ...intent, actorAgentId }];
+    await bell.flush("root", "root");
+    assert.equal(queue.size, 0);
+  }
   root.pendingNotifications = [intent];
   const restored = await restart();
   await restored.flush("root", "root");
   assert.deepEqual([...queue.values()].map(item => item.recipient), ["root"]);
   assert.deepEqual(root.pendingNotifications, []);
 });
+
+for (const state of ["sleeping", "retired", "retired after freeze"]) {
+  test("a settled completion survives restart with the sender " + state, async t => {
+    const root = pool();
+    submitSeat(root, "a");
+    submitSeat(root, "b");
+    const { bell, deps, queue, restart } = host(t, root);
+    const deliveryKey = swarmMemberDeliveryKey(parent);
+    const source = { taskId: spec.taskId, attempt: 1, actorAgentId: "b" };
+    root.journal = appendSwarmEvents(readSwarmJournal(root), [{ ...source, kind: "status_changed", toStatus: "done" }],
+      { atMs: 6, revision: root.board.revision });
+    root.pendingNotifications = [{ ...source, deliveryKey, fromSeq: 1, throughSeq: 1,
+      wakeReason: "completion", peerWakeRequired: false }];
+    let messageId: string | undefined;
+    if (state === "retired after freeze") {
+      const send = deps.sendAgentMessage;
+      deps.sendAgentMessage = async () => { throw new Error("TIMEOUT"); };
+      await bell.flush("root", "root");
+      messageId = root.deliveryState![deliveryKey].inFlightMessageId!;
+      assert.ok(messageId);
+      deps.sendAgentMessage = send;
+      deps.now = () => 60_010;
+    }
+    root.members = [parent];
+    if (state !== "sleeping") root.workerPool!.workers = [];
+    await bell.onAgentEnded("root", "b");
+    const restored = await restart();
+    await restored.flush("root", "root");
+    assert.deepEqual([...queue.values()].map(row => row.recipient), ["root"]);
+    if (messageId) assert.ok(queue.has(messageId));
+    assert.deepEqual(root.pendingNotifications, []);
+    await restored.onAgentEnded("root", "b");
+    assert.equal(queue.size, 1);
+  });
+}
 
 test("peerWake off admits authenticated assignments for resident and idle workers with background commands", async t => {
   const root = pool();

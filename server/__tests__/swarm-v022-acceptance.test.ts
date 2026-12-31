@@ -649,7 +649,7 @@ test("pool completion immediately assigns an unlocked dependency to another idle
   assert.equal(f.queue.size, 0);
 });
 
-test("an atomic dependency handoff wakes the parent only when its final sibling settles", async t => {
+test("an atomic dependency handoff reports the downstream completion to the Commander", async t => {
   const f = await fixture(t);
   f.settings.swarmMode.peerWake = false;
   await f.plan({ operationId: "chain", pool: pool(1), tasks: [task("origin"), { ...task("downstream"), dependsOn: ["origin"] }] });
@@ -661,6 +661,87 @@ test("an atomic dependency handoff wakes the parent only when its final sibling 
   assert.deepEqual(f.state().journal!.events.filter(event => event.wakeReason === "completion")
     .map(event => [event.taskId, event.deliveryStatus]), [["downstream", "queued"]]);
   assert.equal(f.queue.size, 1);
+});
+
+function pendingCompletions(f: Awaited<ReturnType<typeof fixture>>) {
+  return f.state().pendingNotifications?.filter(item => !item.needsResync && item.wakeReason === "completion") ?? [];
+}
+
+for (const read of ["task", "events", "none"]) {
+  test("an independent completion follows its own event across done + next, read=" + read, async t => {
+    const f = await fixture(t);
+    f.settings.swarmMode.peerWake = false;
+    await f.plan({ operationId: "fork", pool: pool(1), tasks: [task("finished"), task("unrelated")] });
+    const first = await f.pull();
+    const receipt = await f.done(first, true);
+    assert.ok("next" in receipt && receipt.next?.taskId === "unrelated");
+    const event = f.state().journal!.events.find(row => row.kind === "status_changed" && row.toStatus === "done")!;
+    assert.ok(event.seq < f.state().journal!.seq);
+    assert.partialDeepStrictEqual(pendingCompletions(f), [{
+      taskId: "finished", actorAgentId: first.agentId, fromSeq: event.seq, throughSeq: event.seq,
+    }]);
+    if (read === "task") success(await f.board({ action: "read", taskId: "finished" }));
+    if (read === "events") success(await f.board({ action: "events", afterSeq: event.seq - 1, limit: 1 }));
+    const bell = f.runtime["bells"].get(scope.serverId)!;
+    await bell.flush(f.root.id, f.root.id);
+    assert.equal(f.queue.size, Number(read === "none"));
+    if (read === "none") {
+      const [wake] = f.queue.values();
+      assert.match(wake.text, /finished 已完成/);
+      assert.doesNotMatch(wake.text, /unrelated/);
+    }
+    assert.deepEqual(pendingCompletions(f), []);
+    assert.ok("replayed" in await f.done(first, true));
+    assert.deepEqual(pendingCompletions(f), []);
+  });
+}
+
+for (const change of ["blocked", "failed", "mention"]) {
+  test("a Commander wake includes an earlier completion alongside a " + change, async t => {
+    const f = await fixture(t);
+    f.settings.swarmMode.peerWake = true;
+    await f.plan({ operationId: "launch", pool: pool(2), tasks: [task("ready"), task("other"), task("later")] });
+    const first = await f.pull();
+    const second = await f.pull(1);
+    await f.done(first);
+    if (change === "mention") {
+      success(await f.board({ action: "post", taskId: second.taskId, messageKind: "mention", toAgentId: f.root.id,
+        body: "Need help", operationId: "mention" }, f.agent(1)));
+    } else {
+      success(await f.board({ action: "update", taskId: second.taskId, claimId: second.claimId, status: change,
+        expectedVersion: second.version, blocker: "Need help", operationId: change }, f.agent(1)));
+    }
+    const bell = f.runtime["bells"].get(scope.serverId)!;
+    await bell.flush(f.root.id, f.root.id);
+    assert.equal(f.queue.size, 1);
+    const [wake] = f.queue.values();
+    assert.match(wake.text, /ready 已完成/);
+    assert.match(wake.text, /other/);
+    assert.deepEqual(pendingCompletions(f), []);
+    assert.ok(!f.state().parentAlerts?.some(item => item.status === "pending"));
+  });
+}
+
+test("a collaborative return invalidates the whole completion even when its task attempt stays the same", async t => {
+  const f = await fixture(t);
+  await f.plan({ operationId: "launch", pool: pool(2), tasks: [
+    { ...task("joint"), claimMode: "collaborative", maxParticipants: 2, settlement: "all" }, task("other"),
+  ] });
+  const first = await f.pull();
+  const second = await f.pull(1);
+  await f.done(first);
+  assert.deepEqual(pendingCompletions(f), []);
+  await f.done(second);
+  assert.equal(pendingCompletions(f).length, 1);
+  success(await f.board({ action: "send_back", taskId: "joint", claimId: first.claimId,
+    feedback: "Revise", operationId: "return", attempt: 1, expectedVersion: f.state().board.tasks[0].version }));
+  assert.equal(f.state().board.tasks[0].attempt, 1);
+  assert.deepEqual(pendingCompletions(f), []);
+  await f.done(await f.pull());
+  assert.equal(pendingCompletions(f).length, 1);
+  await f.runtime["bells"].get(scope.serverId)!.flush(f.root.id, f.root.id);
+  const [wake] = f.queue.values();
+  assert.equal(wake.text.match(/joint 已完成/g)?.length, 1);
 });
 
 async function directedRequests(t: TestContext) {
