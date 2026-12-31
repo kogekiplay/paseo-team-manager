@@ -6,6 +6,7 @@ import {
 } from "../shared/swarm-board.ts";
 import { resolveSwarmReservationDeadline, SwarmReservationSchema } from "../shared/swarm-capacity.ts";
 import { MAX_SWARM_EVENT_BYTES, MAX_SWARM_EVENTS, SwarmEventSchema, SwarmJournalSchema } from "../shared/swarm-events.ts";
+import { isSafeSwarmPublicText } from "../shared/swarm-plan.ts";
 import {
   isSwarmParentAlertUnsettled, isUnsettledAssignment, SWARM_V0211_PRIVATE_ARRAYS,
   SwarmDeliveryStateSchema, SwarmParentAlertRecordSchema, swarmRuntimePrivateFields, SwarmRuntimePrivateStateSchema,
@@ -99,8 +100,16 @@ export const SwarmRootSnapshotSchema = envelope.safeExtend({
   journal: SwarmJournalSchema.optional(), ...swarmRuntimePrivateFields,
 }).refine(validPrivateState).refine(validPoolBindings);
 
+// 0.21 rejects the whole snapshot when review feedback names a host path or a nonce.
+function v021Feedback<T extends { feedback?: string | null }>(item: T): T {
+  const { feedback } = item;
+  return !feedback || isSafeSwarmPublicText(feedback.replace(/[\n\r\t]/g, " ")) ? item : { ...item, feedback: "[REDACTED]" };
+}
+
 function isV021Board(board: SwarmBoardSnapshot) {
   return !hasExtension(board, poolBoardFields)
+    && [...board.tasks, ...board.operationReceipts, ...board.tasks.flatMap(task => task.reviewHistory ?? [])]
+      .every(item => v021Feedback(item) === item)
     && !board.fileClaims?.some(file => hasExtension(file, ["claimId", "slotAttempt"]))
     && board.tasks.every(task => !hasExtension(task, poolTaskFields)
       && task.lateProposals.every(proposal => !Object.hasOwn(proposal, "claimId")))
@@ -310,7 +319,8 @@ function unsettledV022Issues(root: z.infer<typeof SwarmRootSnapshotSchema>) {
 }
 
 function projectTaskV021(task: SwarmTask) {
-  const projected = without(task, poolTaskFields);
+  const projected = without(v021Feedback(task), poolTaskFields);
+  if (task.reviewHistory) projected.reviewHistory = task.reviewHistory.map(v021Feedback);
   if (task.claimScopes?.length === 0) delete projected.claimScopes;
   // Old late proposals can only refer to a previous attempt's actual owner.
   if (task.lateProposals.some(item => item.claimId)) {
@@ -378,7 +388,7 @@ export function downgradeSwarmRootV022ToV021(
         .map(([key, cursor]) => [key, v021DeliveryState.parse(cursor)])),
       board: {
         ...without(root.board, poolBoardFields), tasks,
-        operationReceipts: root.board.operationReceipts.map(receipt => without(receipt, poolReceiptFields)),
+        operationReceipts: root.board.operationReceipts.map(receipt => without(v021Feedback(receipt), poolReceiptFields)),
       },
     };
     const json = JSON.stringify(snapshot);

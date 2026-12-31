@@ -303,8 +303,8 @@ test("board CAS, durable operation replay and a 256-message cursor reject confli
   });
   const message = { actor: lead, taskId: api.taskId, kind: "finding" as const, summary: "Progress", nowMs };
   for (const body of sensitive) {
-    assert.deepEqual(postSwarmMessage(won.board, { ...message, operationId: "private", body }),
-      { ok: false, code: "SENSITIVE_CONTENT_REJECTED" });
+    assert.partialDeepStrictEqual(postSwarmMessage(won.board, { ...message, operationId: "private", body }),
+      { ok: false, code: "SENSITIVE_CONTENT_REJECTED", issues: [{ field: "body" }] });
     assert.equal(sanitizeSwarmText(body, 300), "[REDACTED]");
   }
   let latest = won.board;

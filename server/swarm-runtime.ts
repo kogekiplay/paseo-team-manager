@@ -39,9 +39,11 @@ import {
   resolveSwarmManagedTotalCap, resolveSwarmModeState, type SwarmMaxDepth,
 } from "../shared/swarm-mode.ts";
 import {
-  hasSwarmBatchConflict, buildSwarmNativeDispatchSpec, detectSensitiveSwarmUrlUserinfo, expandSwarmPlanInput, isSwarmMemberDispatchable,
+  hasSwarmBatchConflict, buildSwarmNativeDispatchSpec, containsPrivateDiagnostic, detectSensitiveSwarmUrlUserinfo,
+  expandSwarmPlanInput, isSwarmMemberDispatchable, redactSwarmReadableText,
   SWARM_TICKET_LABEL_KEY, type SwarmDispatchResultItem, type SwarmPoolTarget,
-  isSafeSwarmPublicText, sanitizeSwarmHint, sanitizeSwarmPublicSummary, sanitizeSwarmReadableMessage, sanitizeSwarmReadableSummary,
+  isSafeSwarmPublicText, isSensitiveSwarmIssue, sanitizeSwarmHint, sanitizeSwarmPublicSummary, sanitizeSwarmReadableMessage,
+  sanitizeSwarmReadableSummary, sensitiveSwarmTextReason,
   serializeSwarmPlanRequest, validateSwarmTaskDag, type ExpandedSwarmTask, type SwarmNativeDispatchSpec,
 } from "../shared/swarm-plan.ts";
 import {
@@ -333,7 +335,8 @@ const MAX_SCAN_REFRESHES = 3;
 const MAX_CLOSED_AGENTS = 4096;
 
 function inputFailure(issues: readonly z.core.$ZodIssue[]): SwarmRuntimeFailure {
-  if (issues.some(issue => issue.message === "SENSITIVE_CONTENT_REJECTED")) return fail("SENSITIVE_CONTENT_REJECTED");
+  const sensitive = issues.filter(isSensitiveSwarmIssue);
+  if (sensitive.length) return { ...fail("SENSITIVE_CONTENT_REJECTED"), issues: swarmInputIssues(sensitive) };
   const code = issues.some(issue => issue.code === "too_big") ? "PAYLOAD_TOO_LARGE" : "INVALID_INPUT";
   return { ...fail(code), issues: swarmInputIssues(issues) };
 }
@@ -349,6 +352,16 @@ function invalidPlan(input: SwarmPlanToolInput, actor: SwarmActor) {
   }
   return input.fanout ? invalidField("fanout", "请检查 targets 是否重复，缩短展开后的标题和目标并核对分支名。")
     : invalidField("tasks", "请使用唯一的 taskId、有效的分支名和工作区相对写入范围。");
+}
+
+// Every field was checked on its own. A shared goal or a fanout template joins two of them, which can complete a secret.
+function sensitivePlanText({ fanout }: SwarmPlanToolInput, task: PlanTask, index: number): SwarmRuntimeFailure | undefined {
+  for (const field of ["title", "goal"] as const) {
+    const reason = sensitiveSwarmTextReason(task[field]);
+    if (!reason) continue;
+    const source = field === "title" ? "fanout.titlePrefix" : "fanout.goalTemplate";
+    return { ...fail("SENSITIVE_CONTENT_REJECTED"), issues: [{ field: fanout ? source : `tasks.${index}.${field}`, reason }] };
+  }
 }
 
 type CapacityScope = Omit<SwarmCapacityInput, "reservations" | "currentGeneration" | "nowMs">;
@@ -408,10 +421,12 @@ type DispatchWindow = { activatedAt: number | null; expiresAt: number | null };
 type DispatchStatusListener = (status: SwarmAutoDispatchRuntimeStatusOutput | null) => void;
 
 export function safeSessionTitle(raw?: string | null) {
-  if (typeof raw !== "string") return null;
-  const line = sanitizeSwarmReadableMessage(raw, raw.length).replace(/\s+/gu, " ").trim();
-  if (!line || line === "[REDACTED]" || detectSensitiveSwarmSecret(line)) return null;
-  return sanitizeSwarmText(line, 160).trimEnd() || null;
+  // A host title can be an error. Treat an unsafe value as a title clear, including on a cached row.
+  if (typeof raw !== "string" || redactSwarmReadableText(raw) !== raw) return null;
+  const line = raw.replace(/\s+/gu, " ").trim();
+  if (!line || containsPrivateDiagnostic(line)) return null;
+  const title = sanitizeSwarmReadableMessage(line, 160).trimEnd();
+  return title === "[REDACTED]" ? null : title;
 }
 
 function rootKey(serverId: string, rootCommanderId: string) {
@@ -1382,6 +1397,30 @@ function applyPlanWorkspace(task: PlanTask, index: number, checks: ReadonlyMap<s
   return reject("same", "暂时无法核对工作树，请稍后原样重试，沿用同一个 operationId。");
 }
 
+type HandoffTask = { taskId: string } & Partial<Pick<PlanTask, "blueprintRefs" | "decisions" | "acceptance" | "forbidden">>;
+
+function handoffNotes({ taskId, blueprintRefs = [], decisions = [], acceptance = [], forbidden = [] }: HandoffTask, attempt = 1) {
+  if (!blueprintRefs.length && !decisions.length && !acceptance.length && !forbidden.length) return [];
+  return [{ taskId, attempt, blueprintRefs: [...blueprintRefs], decisions: [...decisions],
+    acceptance: [...acceptance], forbidden: [...forbidden] }];
+}
+
+// A pool run keeps accepting work, so the notes of finished tasks make room for new ones, oldest first.
+function stagePoolHandoffs(state: SwarmRootRuntimeState, patch: SwarmRootPatch, tasks: readonly HandoffTask[]) {
+  const notes = tasks.flatMap(task => handoffNotes(task));
+  if (!notes.length) return { ok: true as const };
+  const finished = new Set(state.board.tasks.filter(task => !activeTask(task)).map(task => task.taskId));
+  const handoffs = [...state.handoffs ?? [], ...notes];
+  let excess = Buffer.byteLength(JSON.stringify(swarmPrivateFields({ ...state, ...patch, handoffs }))) -
+    SWARM_RUNTIME_PRIVATE_SOFT_LIMIT_BYTES;
+  const kept = handoffs.filter(item => {
+    if (excess <= 0 || !finished.has(item.taskId)) return true;
+    excess -= Buffer.byteLength(JSON.stringify(item)) + 1;
+    return false;
+  });
+  return excess > 0 ? fail("SNAPSHOT_TOO_LARGE") : { ok: true as const, patch: { handoffs: kept } };
+}
+
 function stagePoolPlan(root: PreparedRoot, state: SwarmRootRuntimeState, actor: SwarmActor,
   input: SwarmPlanToolInput, nowMs: number, workspaces: ReadonlyMap<string, SwarmWorkspaceResult>) {
   const { context } = root;
@@ -1410,9 +1449,8 @@ function stagePoolPlan(root: PreparedRoot, state: SwarmRootRuntimeState, actor: 
     return fail("ROLE_MISMATCH", "请用 team_get_roster 查询可用角色，再更正 pool 中的 roleId。");
   }
   for (const [index, task] of tasks.entries()) {
-    if (detectSensitiveSwarmUrlUserinfo(task.title) || detectSensitiveSwarmUrlUserinfo(task.goal)) {
-      return fail("SENSITIVE_CONTENT_REJECTED");
-    }
+    const unsafe = sensitivePlanText(input, task, index);
+    if (unsafe) return unsafe;
     if (task.allowLeadSpawn && (context.swarm.maxDepth < 2 || actor.leadTaskId)) {
       return fail("FORBIDDEN_ROLE", "仅允许两层派发时，根指挥可设置 allowLeadSpawn，请省略此字段。");
     }
@@ -1457,7 +1495,8 @@ function stagePoolPlan(root: PreparedRoot, state: SwarmRootRuntimeState, actor: 
     reservations: state.reservations, ...resized,
     poolPolicyGeneration: computeSwarmPoolPolicyGeneration(context.swarm.configured),
   };
-  return { ok: true as const, patch, receipt };
+  const noted = stagePoolHandoffs(state, patch, tasks);
+  return noted.ok ? { ok: true as const, patch: { ...patch, ...noted.patch }, receipt } : noted;
 }
 
 function replayPlan(
@@ -1568,11 +1607,7 @@ function stagePlan(
   try {
     tasks = expandTasks(input, actor, context);
     for (const [index, task] of tasks.entries()) {
-      // Fanout interpolation can join a scheme and authority from separate fields.
-      if (detectSensitiveSwarmUrlUserinfo(task.title) || detectSensitiveSwarmUrlUserinfo(task.goal)) {
-        return fail("SENSITIVE_CONTENT_REJECTED");
-      }
-      const failure = applyPlanWorkspace(task, index, launch.workspaces);
+      const failure = sensitivePlanText(input, task, index) ?? applyPlanWorkspace(task, index, launch.workspaces);
       if (failure) return failure;
     }
   } catch (error) {
@@ -1616,7 +1651,7 @@ function stagePlan(
   const requests: SwarmReservationRequest[] = [];
   const native: NativeCreate[] = [];
   const copies = new Map<string, number>();
-  for (const task of tasks) {
+  for (const [index, task] of tasks.entries()) {
     const previous = board.tasks.find(item => item.taskId === task.taskId);
     const member = members.get(task.roleId);
     if (!member) return fail("ROLE_MISMATCH");
@@ -1632,11 +1667,14 @@ function stagePlan(
       ? fail("FORBIDDEN_ROLE", "桌面 QA 任务请由根指挥直接派给具备操作权限的角色。") : fail("UNRESOLVED_MODEL");
     if (spec.kind === "reuse") return invalidField("tasks", "请为派发任务选择可新建会话的角色。");
     // Handoff lists join independently validated items with 、. An adjacent
-    // item's URL must not extend the preceding item's contact address.
+    // item's URL must not extend the preceding item's contact address. Only a
+    // six-label host sends the joined text, which its commander reads as a whole.
+    const { initialPrompt } = spec.createAgentParams;
     if (detectSensitiveSwarmSecret(JSON.stringify(spec)) ||
         [previous?.feedback, input.brief ?? board.brief?.goal, actor.leadTaskId].some(value => value && detectSensitiveSwarmUrlUserinfo(value)) ||
-        spec.createAgentParams.initialPrompt.split("、").some(detectSensitiveSwarmUrlUserinfo)) {
-      return fail("SENSITIVE_CONTENT_REJECTED");
+        initialPrompt.split("、").some(detectSensitiveSwarmUrlUserinfo) || (!launch.compact && sensitiveSwarmTextReason(initialPrompt))) {
+      return { ...fail("SENSITIVE_CONTENT_REJECTED"), issues: [{ field: input.fanout ? "fanout" : `tasks.${index}`,
+        reason: "各项内容连在一起后疑似包含密钥或带账号的链接，请检查目标、备注和运行说明。" }] };
     }
     if (spec.kind === "worktree") task.branchName = spec.createWorkspaceParams.branchName;
     if (task.allowLeadSpawn && !spec.createAgentParams.labels[SWARM_LABEL_KEYS.lead]) return fail("FORBIDDEN_ROLE");
@@ -1691,11 +1729,7 @@ function stagePlan(
     }
     let ticket = batch.granted.find(item => item.dispatchId === spec.dispatchId)!;
     const attempt = ticket.taskAttempt ?? 1;
-    const { blueprintRefs, decisions, acceptance, forbidden } = task;
-    if (launch.compact && (blueprintRefs.length || decisions.length || acceptance.length || forbidden.length)) {
-      handoffs.push({ taskId: task.taskId, attempt, blueprintRefs: [...blueprintRefs], decisions: [...decisions],
-        acceptance: [...acceptance], forbidden: [...forbidden] });
-    }
+    handoffs.push(...handoffNotes(task, attempt));
     if (launch.compact && decision) {
       const staged = stageSwarmDispatch({
         board: registered.board, reservation: ticket, operationId: input.operationId, nowMs,
@@ -1988,12 +2022,13 @@ function readBoard(root: PreparedRoot, state: SwarmRootRuntimeState, actor: Swar
       const summary = taskSummary(task, waitingRefs(task.waitingOn, task.taskId));
       if (indexOnly) return taskIndexEntry(task, summary, board.claims ?? []);
       if (dependencyId) {
-        const { taskId, roleId, title, status, version, integrationStatus, branchName } = summary;
-        return { taskId, roleId, title, status, version, attempt: task.attempt, integrationStatus, branchName,
+        const { taskId, roleId, status, version, integrationStatus, branchName } = summary;
+        return { taskId, roleId, title: task.title, status, version, attempt: task.attempt, integrationStatus, branchName,
           evidence: task.evidence, ...evidenceNotice(task) };
       }
       return {
-        ...state.handoffs?.find(entry => entry.taskId === task.taskId && entry.attempt === task.attempt),
+        // A pool task keeps its notes when it is sent back. Other runs replan it with new ones.
+        ...state.handoffs?.find(entry => entry.taskId === task.taskId && (task.claimMode || entry.attempt === task.attempt)),
         ...(task.claimMode && { claimMode: task.claimMode, priority: task.priority, slots: task.slots,
           quorum: task.quorum, maxParticipants: task.maxParticipants, settlement: task.settlement,
           approvalState: task.approvalState, cancelRequested: task.cancelRequested,
@@ -2003,7 +2038,7 @@ function readBoard(root: PreparedRoot, state: SwarmRootRuntimeState, actor: Swar
           }),
         }),
         claimScopes: task.claimScopes, feedback: task.feedback, returnedBy: task.returnedBy, reviewedBy: task.reviewedBy,
-        ...summary, goal: task.goal, writePaths: task.writePaths, resources: task.resources,
+        ...summary, title: task.title, goal: task.goal, writePaths: task.writePaths, resources: task.resources,
         attempt: task.attempt, progressNote: task.progressNote, evidence: task.evidence, blocker: task.blocker,
         ...evidenceNotice(task),
         contractRefs: task.contractRefs, needsContractReview: task.needsContractReview,
@@ -2121,7 +2156,7 @@ function boardWrite(
       }
       const body = input.contractValue ?? input.body ?? summary!;
       const result = postSwarmMessage(board, {
-        ...write, kind: input.messageKind!, taskId, body, summary: summary ?? sanitizeSwarmText(body, 300),
+        ...write, kind: input.messageKind!, taskId, body, summary: summary ?? sanitizeSwarmReadableMessage(body, 300),
         contractKey, breaking: input.breaking, toTaskId, toAgentIds: toAgentId ? [toAgentId] : [], toRoleIds: toRoleId ? [toRoleId] : [],
       }, targets?.toAgentIds, board.poolProtocol ? targets?.recipientBindings : undefined);
       if (result.ok && !result.replayed && input.expectedVersion !== undefined && input.expectedVersion !== (task?.version ?? board.revision)) {
@@ -2151,7 +2186,7 @@ function boardWrite(
         case "settle_task": {
           const settledClaimIds = input.claimId ? [input.claimId] :
             currentSwarmSubmissions(task!).map(item => item.claimId);
-          return settleSwarmTask(board, { ...poolTarget, settledClaimIds, settlementSummary: sanitizeSwarmText(input.evidence!, 300) });
+          return settleSwarmTask(board, { ...poolTarget, settledClaimIds, settlementSummary: input.evidence! });
         }
       }
       if (kind === "settle_returned_worktree") {
@@ -6394,8 +6429,12 @@ export class SwarmRuntimeService {
           return fail("INVALID_TRANSITION", "请等待派发结束，核对当前负责人和 attempt 后再操作。");
         }
         const reservations = "reservations" in result && Array.isArray(result.reservations) ? result.reservations : state.reservations;
+        // A dashboard split carries full plan tasks, whose notes the worker tool does not accept.
+        const noted = resolution === "split_task" ? stagePoolHandoffs(state, { board: result.board },
+          input.tasks!.map((task, index) => ({ ...task, taskId: result.receipt.taskIds![index] }))) : undefined;
+        if (noted && !noted.ok) return noted;
         const save = () => this.store.saveState(state, {
-          board: result.board, reservations,
+          board: result.board, reservations, ...noted?.patch,
           ...notificationPatch(observed.context, state, actor, input, result, reservations, nowMs),
           shouldCommit: () => shouldCommit() && (resolution !== "drop_task" || exitsStillValid(state, root.view, reservations, nowMs)),
         });

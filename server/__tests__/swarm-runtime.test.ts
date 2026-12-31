@@ -143,7 +143,7 @@ async function fixture(t: TestContext, cap = 5, overrides: Partial<SwarmRuntimeS
   };
 }
 
-test("waiting refs preserve nonce-named IDs and same-host paths while redacting private assignments", async t => {
+test("waiting refs preserve nonce-named IDs and same-host paths while rejecting private assignments", async t => {
   const { dispatch, attach, board, runtime, paseo } = await fixture(t);
   const created = success(await dispatch({ operationId: "waiting", tasks: [
     { ...task, taskId: "target-nonce" }, { ...task, taskId: "blocked" },
@@ -156,12 +156,15 @@ test("waiting refs preserve nonce-named IDs and same-host paths while redacting 
   }, worker));
   success(await board({ action: "update", taskId: "blocked", status: "in_progress", operationId: "go", expectedVersion: 2 }, worker));
   const blockerPrefix = "等待 /updates 和 /api/v1".padEnd(299, "。");
-  success(await board({
+  const block = {
     action: "update", taskId: "blocked", status: "blocked", operationId: "block", expectedVersion: 3,
     blocker: blockerPrefix + " more details",
     waitingOn: ["target-nonce", "api-nonce", "api-nonce@1", "请检查/Users/fixture/private.txt", "external-nonce",
-      "/reports/m4/factory-twin", "createNonce:abc"],
-  }, worker));
+      "/reports/m4/factory-twin"],
+  };
+  assert.partialDeepStrictEqual(await board({ ...block, waitingOn: [...block.waitingOn, "createNonce:abc"] }, worker),
+    { ok: false, code: "SENSITIVE_CONTENT_REJECTED", issues: [{ field: "waitingOn.6" }] });
+  success(await board(block, worker));
   const snapshot = await runtime.getWorkspaceBoardSnapshot(paseo, root.id, { dashboardVersion: 1 });
   const blocked = snapshot?.summary?.tasks.find(item => item.taskId === "blocked");
   assert.deepEqual(blocked?.waitingRefs, [
@@ -171,11 +174,10 @@ test("waiting refs preserve nonce-named IDs and same-host paths while redacting 
     { kind: "external", label: "请检查/Users/fixture/private.txt" },
     { kind: "external", label: "external-nonce" },
     { kind: "external", label: "/reports/m4/factory-twin" },
-    { kind: "external", label: "[REDACTED]" },
   ]);
   assert.equal(blocked?.blockerSummary, blockerPrefix);
   assert.equal(blocked?.waitingOn,
-    "target-nonce, api-nonce, api-nonce@1, 请检查/Users/fixture/private.txt, external-nonce, /reports/m4/factory-twin, [REDACTED]");
+    "target-nonce, api-nonce, api-nonce@1, 请检查/Users/fixture/private.txt, external-nonce, /reports/m4/factory-twin");
   const result = success(await board({ action: "read" }));
   assert.ok("tasks" in result);
   const indexed = result.tasks.find(item => item.taskId === "blocked");

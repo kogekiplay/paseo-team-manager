@@ -24,7 +24,7 @@ import { SwarmWatchdogSummarySchema } from "./swarm-watchdog.ts";
 import {
   detectSensitiveSwarmUrlUserinfo, isSafeSwarmPublicId, isSafeSwarmPublicText, redactSwarmReadableText,
   sanitizeSwarmReadableSummary, SwarmCollaborativeSlotInputSchema, SwarmPlanRequestSchema, SwarmPlanTaskSchema,
-  SwarmPoolTargetSchema, swarmMessageText, swarmUtf8ByteLength, validSwarmWorkspaceTargets,
+  SwarmPoolTargetSchema, swarmContractKeyInput, swarmMessageText, swarmUtf8ByteLength, validSwarmWorkspaceTargets,
 } from "./swarm-plan.ts";
 import { SwarmBriefFieldsSchema, SwarmBriefSummarySchema } from "./swarm-brief.ts";
 import { MAX_SWARM_CLAIM_PATHS, SwarmClaimPathSchema, SwarmClaimPathsInputSchema, SwarmFileConflictSchema } from "./swarm-claims.ts";
@@ -273,15 +273,14 @@ export const swarmBoardV022ExtensionFields = {
   ...swarmBoardExtensionFields, claimId: claimId.optional(), priority: planTask.priority, next: z.boolean().optional(),
   tasks: z.array(SwarmWorkerPostTaskSchema).min(1).max(MAX_SWARM_WORKER_POST_BATCH).optional(),
 };
-function withoutUrlUserinfo(value: unknown): boolean {
-  if (typeof value === "string") return !detectSensitiveSwarmUrlUserinfo(value);
-  return !value || typeof value !== "object" || Object.values(value).every(withoutUrlUserinfo);
-}
 
-const boardId = SwarmPlanRequestSchema.shape.operationId;
+const { operationId: boardId, runId, brief, briefAcceptance, briefNonGoals, briefWritePaths } = SwarmPlanRequestSchema.shape;
 export const swarmBoardV022InputSchema = z.strictObject({
   action: SwarmBoardActionV022Schema,
   ...swarmBoardV022ExtensionFields,
+  // Both MCP tools refuse or clean the same text, and name the field at fault.
+  runId, brief, briefAcceptance, briefNonGoals, briefWritePaths,
+  toTaskId: boardId.optional(), feedback: swarmMessageText("feedback").optional(),
   operationId: boardId.optional(), taskId: boardId.optional(), expectedVersion: swarmCount.optional(),
   attempt: z.int().positive().optional(), status: SwarmTaskStatusSchema.optional(),
   waitingOn: z.array(boardId).max(64).optional(),
@@ -290,11 +289,11 @@ export const swarmBoardV022InputSchema = z.strictObject({
   blocker: swarmMessageText("blocker").optional(), body: swarmMessageText("body").optional(),
   messageKind: SwarmMessageKindSchema.optional(),
   toAgentId: boardId.optional(), toRoleId: planTask.roleId.optional(),
-  contractKey: boardId.optional(), contractValue: planTask.goal.optional(), breaking: z.boolean().optional(),
+  contractKey: swarmContractKeyInput.optional(), contractValue: planTask.goal.optional(), breaking: z.boolean().optional(),
   resolution: SwarmResolutionV022Schema.optional(),
   sinceRevision: swarmCount.optional(), beforeRevision: z.int().positive().optional(),
   includeCompleted: z.boolean().optional(), limit: z.int().min(1).max(MAX_SWARM_MESSAGES).optional(),
-}).refine(withoutUrlUserinfo, "SENSITIVE_CONTENT_REJECTED").superRefine((data, ctx) => {
+}).superRefine((data, ctx) => {
   const { action, operationId, taskId, expectedVersion, messageKind, resolution } = data;
   function invalid(field: keyof typeof data, message = `${action} 需要填写 ${field}。`) {
     ctx.addIssue({ code: "custom", path: [field], message });
@@ -452,7 +451,7 @@ export function createSwarmWaitingRefResolver(
       else if (value !== self && keys.has(value)) ref = { kind: "contract", contractKey: value, version: null };
       else if (value !== self && contract) ref = { kind: "contract", contractKey: contract.contractKey, version: contract.version };
       else ref = { kind: "external", label: sanitizeSwarmReadableSummary(value) };
-      if (ref.kind !== "external" && (!isSafeSwarmPublicId(value) || redactSwarmReadableText(value, false) !== value)) {
+      if (ref.kind !== "external" && (!isSafeSwarmPublicId(value) || redactSwarmReadableText(value) !== value)) {
         ref = { kind: "external", label: "[REDACTED]" };
       }
       refs.set(JSON.stringify(ref), ref);
@@ -934,8 +933,8 @@ export const swarmPoolMutateInputSchema = z.strictObject({
   pool: swarmPlanV022ExtensionFields.pool,
   tasks: z.array(poolTask).min(1).max(MAX_SWARM_PLAN_BATCH).refine(validSwarmWorkspaceTargets).optional(),
   taskId: poolId.optional(), claimId: claimId.optional(), attempt: z.int().positive().optional(),
-  priority: planTask.priority, evidence: planTask.title.optional(), feedback: SwarmFeedbackSchema.optional(),
-}).refine(withoutUrlUserinfo, "SENSITIVE_CONTENT_REJECTED").superRefine((input, ctx) => {
+  priority: planTask.priority, evidence: swarmMessageText("evidence").optional(), feedback: swarmMessageText("feedback").optional(),
+}).superRefine((input, ctx) => {
   const { action, tasks } = input;
   function invalid(field: keyof typeof input) {
     ctx.addIssue({ code: "custom", path: [field], message: "Missing or incompatible pool mutation field" });
@@ -958,8 +957,8 @@ export const swarmPoolMutateOutputSchema = z.strictObject({
 export const swarmPoolDecideInputSchema = z.strictObject({
   ...poolWrite,
   decision: z.enum(["approve_task", "reject_task", "approve_authorization", "reject_authorization"]),
-  taskId: poolId.optional(), authorizationId: poolId.optional(), reason: SwarmFeedbackSchema.optional(),
-}).refine(withoutUrlUserinfo, "SENSITIVE_CONTENT_REJECTED").refine(input =>
+  taskId: poolId.optional(), authorizationId: poolId.optional(), reason: swarmMessageText("reason").optional(),
+}).refine(input =>
   input.decision === "approve_task" || input.decision === "reject_task"
     ? !!input.taskId && !input.authorizationId
     : !!input.authorizationId && !input.taskId, "Decision requires the matching target");

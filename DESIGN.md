@@ -407,7 +407,7 @@ v0.20.1 中，空 Root 的工作区摘要读盘后直接返回。V1 详情在 Ro
 
 - 工作区 `status` 汇总会话活动，`failed` 表示有未读报错。派发和复用通过 `archivingAt`、`archivedAt` 及实际目录核验工作区。宿主异步执行初始化，`setupStatus` 为空、`running`、`completed` 或 `failed` 时都可启动会话。`blocked` 表示来源尚未受信任，用户在 Paseo 中批准初始化后才能继续。
 - 单次派发和常驻工人按幂等键核对工作区创建回执。Paseo 0.23.2 在创建前解析来源时可能将 `unknown_branch` 等错误标为结果未知。`branch-off` 缺少基准分支时，只有失败快照中 `unknown` 的完整错误文本与 `Base branch not found: ` 加本次发出的 `refName` 精确相等，才返回 `BASE_BRANCH_NOT_FOUND`。确认创建前拒绝后释放预留或工人租约，指挥可更正参数后重新派发。其他结果未知的请求保留容量等待核对。
-- MCP 入参、共享任务和私有 `handoffs` 共用 `swarmHandoffFields`，`blueprintRefs`、`decisions`、`acceptance`、`forbidden` 各限 64 条，每条最多 1,500 个字符。逐条去除两端空白，允许绝对路径与普通 `nonce` 文本，拒绝空值、NUL、双向文本控制字符和敏感凭证。交接备注计入 512 KiB 私有状态预算，公开摘要和事件省略备注。MCP 读取时仍对路径脱敏。
+- 手动派发、SDK 直派和常驻工人的交接备注保存在私有 `handoffs` 中，计入 512 KiB 私有状态预算。池任务退回后保留备注，预算紧张时按写入顺序释放已结束任务的备注。`blueprintRefs`、`decisions`、`acceptance`、`forbidden` 各限 64 条，每条最多 1,500 个字符。逐条去除两端空白，拒绝空值、不可见控制字符和敏感凭证。公开摘要和事件省略备注，获授权的工人通过黑板读取完整交接。
 - `swarmMode.autoDispatch` 控制宿主授权，计划顶层 `autoDispatch: false` 可单批转为手动。锁外调用 `evaluateSwarmLaunchPolicy`，核验调用者与 Root 实时身份、工具开关、授权模式、模型和选项，并按目标目录读取提供商能力。Lead 同时受 Root 上限约束。跨提供商或模式要求两者各自具备经核实的无限制 unattended 模式，逐项比较沙盒、审批、计划模式及工具约束。两级主体的会话与宿主 `disabledTools` 均参与核验，Claude 的 `allowedTools`、`disallowedTools`、`sandbox` 和 `settings` 也纳入安全选项。无法证明目标遵守限制时交回原生流程。`auto_accept` 只描述审批选项。创建新工作树还需要独立的 `workspace.manage` 授权证据。权限不足时由宿主的原生流程接手，响应给出 `fallbackReason` 和 `hint`，手动参数仅使用提供商、标题、必要的工作区、短引导和标签。
 - v0.19.2 在成员省略模式且跨提供商启动时，先校验调用者与 Root 的权限上限。所有主体都具备已核验的无人值守权限且目标目录中恰有一个 `isUnattended === true` 的模式时，按该 ID 重新读取目标能力、控件与有效安全选项，复核模式唯一性和每一层权限上限。审批摘要覆盖实际启动模式。显式指定的成员模式优先。
 - `launchConfig.modeId` 已指定时，实开模式须精确匹配。省略时，`allowedDefaultModeIds` 默认只接纳目录的 `defaultModeId`。目录缺省模式为 `null` 时实开模式也须为 `null`。仅 Codex 的目录默认 `auto-review` 可单向兼容 `auto`，需在目录和实开会话可用列表中同时确认该模式、核验非无人值守标记，并通过 Root 和 Lead 双重权限上限及沙盒、审批选项检查。该集合仅用于核验，启动参数与摘要仍按原请求计算。首次交接前发现 `LAUNCH_POLICY_DRIFT` 时停止投递，释放预留并返回脱敏提示。
@@ -483,6 +483,10 @@ Root 可随首批计划提交 `brief`，Root 黑板持久保存 `briefMode`，�
 `set_brief` 或首批计划指定 `briefApproval: "required"` 会持久化 `briefMode: "required"`。首批计划触发必审时先建立修订号为 0 的空黑板，随后由 Root 调用 `set_brief`。`pending` 或必审模式下当前运行尚未确认时，`checkSwarmBriefPlan` 阻止计划和新运行，预留数为零。SDK 0.22.3 的 `agent.create.before` 在元数据提供归属时可提前检查。原生交互式子会话在 `agent.open.before`（`reason: "create"`）读取宿主提供的 `paseo.parent-agent-id`，核验显式提供的 `paseo.parent-server-id` 属于本机，先比对热态及磁盘快照中的待审 Root 和已绑定成员，再沿可信父链定位 Root。中间节点无需角色标记，独立嵌套指挥构成边界。冷启动时，Brief 索引保留损坏、文件名与内容不符或已隔离（`.json.corrupt`）的快照键。父链中任一祖先命中损坏键时，门禁立即返回 `BRIEF_VERIFICATION_UNAVAILABLE`。若本机存在待审 Root 或索引含损坏键，宿主无法核验父链时也返回该错误。已核验无关的父链可正常创建子会话。索引为空时跳过父链查询。在 Root 锁内只读加载黑板，必审未确认时抛出 `BRIEF_CONFIRMATION_REQUIRED`，早于 provider 启动与会话登记。该检查覆盖无 Swarm 标记的子会话，跳过后台会话、独立嵌套指挥和恢复已有会话。用户在仪表盘确认后，指挥在同一运行中使用新 `operationId` 派发。取消会结束空运行。确认仅对当前运行生效，MCP 工具没有代用户确认的参数。
 
 **共享任务黑板 `team_swarm_board`**
+
+任务详情、协作席位目标、交接、反馈、进度、阻塞原因、证据、运行说明、消息和契约按写入时接受的文字返回。路径、路由、报错示例、堆栈和补丁均可直接引用。手动派发的首条交接提示遵循相同规则，短引导和截断提示指向黑板详情。已存说明在读取时应用新规则。编号、状态、系统提示、宿主错误、事件和通知继续使用各自的严格检查。
+
+计划和黑板工具在清理控制字符前后都检查密钥、密码、令牌、带凭据的链接、`nonce` 赋值和内部票据。敏感输入返回 `SENSITIVE_CONTENT_REJECTED` 和出错字段、原因。普通正文保留换行和制表符，写入前去除其余控制字符、孤立代理项和双向控制字符。旧记录中的敏感内容按整字段替换为 `[REDACTED]`。
 
 写操作用 `operationId` 做幂等重试。`post` 追加 `finding`、`mention`、`blocker`、`evidence` 可省略 `expectedVersion`，提供时仍校验来源任务的版本，指挥未指定来源任务时校验黑板 `revision`。发布 `contract` 必须提供该版本。相同操作的已提交回执优先重放。
 

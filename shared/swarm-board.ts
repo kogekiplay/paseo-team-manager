@@ -1,8 +1,9 @@
 import { z } from "zod";
 import {
-  detectSensitiveSwarmSecret, hasSwarmBatchConflict, isSafeSwarmPublicId, isSafeSwarmPublicText,
+  detectSensitiveSwarmSecret, hasSwarmBatchConflict, isSafeSwarmPublicId, isSafeSwarmPublicText, isSensitiveSwarmIssue,
   MAX_SWARM_CONTRACT_CHARS, MAX_SWARM_PLAN_BATCH, MAX_SWARM_SNAPSHOT_BYTES,
-  normalizeSwarmClaimPath, normalizeSwarmWritePath, sanitizeSwarmHint, sanitizeSwarmText, swarmUtf8ByteLength, swarmWritePathsConflict,
+  normalizeSwarmClaimPath, normalizeSwarmWritePath, sanitizeSwarmHint, sanitizeSwarmReadableMessage, sanitizeSwarmReadableSummary,
+  sanitizeSwarmText, swarmUtf8ByteLength, swarmWritePathsConflict,
   validateSwarmTaskDag, validSwarmWorkspaceTargets, type ExpandedSwarmTask,
 } from "./swarm-plan.ts";
 import {
@@ -152,7 +153,7 @@ const lateProposal = z.strictObject({
   blocker: note.nullable(), createdAtMs: nonnegative, revision: positive,
   claimId: id.optional(),
 });
-export const SwarmFeedbackSchema = note.refine(text => isSafeSwarmPublicText(text.replace(/[\n\r\t]/g, " ")));
+export const SwarmFeedbackSchema = note;
 export const SwarmReviewReturnSchema = z.strictObject({
   attempt: positive, returnedBy: id, reviewedBy: id, feedback: SwarmFeedbackSchema, returnedAtMs: nonnegative,
   previousEvidence: safeText(300).optional(), previousWorkspaceId: id.optional(), previousBranchName: id.optional(),
@@ -578,17 +579,19 @@ export function swarmInputIssues(issues: readonly z.core.$ZodIssue[]) {
       case "invalid_format": reason = "请检查字段格式，标识符须去掉空格和控制字符。"; break;
       case "invalid_value": reason = `请选用以下值之一：${issue.values.join("、")}。`; break;
       case "unrecognized_keys": reason = "请移除工具定义之外的字段。"; break;
-      case "custom": reason = issue.message === "Invalid input" ? reason : issue.message; break;
+      case "custom":
+        if (issue.message === "SENSITIVE_CONTENT_REJECTED") reason = "疑似包含密钥、密码或令牌，请移除后重新提交。";
+        else if (issue.message !== "Invalid input") reason = issue.message;
+        break;
     }
     return { field, reason: sanitizeSwarmHint(reason) ?? "请检查字段格式。" };
   });
 }
 
 function invalid(error: z.ZodError, fallback: SwarmBoardErrorCode = "INVALID_TRANSITION") {
-  if (error.issues.some(issue => issue.message === "SENSITIVE_CONTENT_REJECTED")) {
-    return failure("SENSITIVE_CONTENT_REJECTED");
-  }
-  if (fallback === "INVALID_SNAPSHOT") return failure(fallback);
+  const sensitive = error.issues.filter(isSensitiveSwarmIssue);
+  if (fallback === "INVALID_SNAPSHOT") return failure(sensitive.length ? "SENSITIVE_CONTENT_REJECTED" : fallback);
+  if (sensitive.length) return { ...failure("SENSITIVE_CONTENT_REJECTED"), issues: swarmInputIssues(sensitive) };
   const code = error.issues.some(issue => issue.code === "too_big") ? "PAYLOAD_TOO_LARGE" : fallback;
   return { ...failure(code), issues: swarmInputIssues(error.issues) };
 }
@@ -1411,7 +1414,7 @@ export function postSwarmMessage(
       ...(bindings?.length && { recipientBindings: bindings }),
       messageId, operationId: data.operationId, fingerprint: digest, revision, kind, summary, ...taskLink, ...contractLink, ...targets,
       ...(toTaskId && { toTaskId }),
-      body: kind === "contract" ? sanitizeSwarmText(body.trim(), MAX_SWARM_MESSAGE_CHARS) : body,
+      body: kind === "contract" ? sanitizeSwarmReadableMessage(body.trim(), MAX_SWARM_MESSAGE_CHARS) : body,
       authorAgentId: actor.agentId, authorRoleId: actor.roleId, createdAtMs: nowMs,
     };
     const messages = [...board.messages, message];
@@ -1486,8 +1489,7 @@ export function sendBackSwarmTask(
     const workspaceId = ticket?.consumedWorkspaceId ?? ticket?.targetWorkspaceId ?? task.workspaceId;
     const entry: SwarmReviewReturn = {
       attempt: task.attempt, returnedBy, reviewedBy, feedback, returnedAtMs: nowMs,
-      ...(task.evidence && { previousEvidence: isSafeSwarmPublicText(task.evidence)
-        ? sanitizeSwarmText(task.evidence, 300) : "[REDACTED]" }),
+      ...(task.evidence && { previousEvidence: sanitizeSwarmReadableSummary(task.evidence) }),
       ...(workspaceId && { previousWorkspaceId: workspaceId }),
       ...(task.branchName && { previousBranchName: task.branchName }),
     };
@@ -1529,7 +1531,7 @@ export const SwarmResolutionSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("unblock_task"), ...taskTarget }),
   z.strictObject({ kind: z.literal("reassign_task"), ...taskTarget, ownerExited: z.boolean() }),
   z.strictObject({ kind: z.literal("drop_task"), ...taskTarget, ownerExited: z.boolean().optional(),
-    attempt: positive.optional(), blocker: z.string().min(1).max(MAX_SWARM_MESSAGE_CHARS).optional() }),
+    attempt: positive.optional(), blocker: note.optional() }),
   z.strictObject({
     kind: z.literal("set_integration_status"), ...taskTarget,
     integrationStatus: SwarmIntegrationStatusSchema.exclude(["none"]),
@@ -1626,7 +1628,7 @@ export function resolveSwarmItem(board: SwarmBoard, input: z.input<typeof resolv
       const { awaitingRedispatch, ...current } = next;
       const dropped: SwarmTask = {
         ...current, status: "failed", dropped: true, waitingOn: [], needsContractReview: false,
-        blocker: sanitizeSwarmHint(resolution.blocker ?? "任务已由指挥结算。") ?? "[REDACTED]",
+        blocker: resolution.blocker ?? "任务已由指挥结算。",
       };
       const change = task.claimMode
         ? revokeSwarmTaskClaims(board, { ...dropped, cancelRequested: true }, "DROPPED")
