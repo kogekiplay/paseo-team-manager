@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { LABEL_KEYS, PARENT_AGENT_ID_LABEL } from "../../shared/settings.ts";
+import { createSwarmBoardTool } from "../swarm-tools.ts";
 import { success, swarmHost } from "./helpers/swarm-host.ts";
+import { commanderSnapshot, notifications } from "./test-helpers.ts";
 
 type Host = Awaited<ReturnType<typeof swarmHost>>;
 const hour = 60 * 60_000;
@@ -9,6 +12,307 @@ function scope(host: Host) {
   const { workspaceId, id: rootCommanderId } = host.root;
   const { runId, generation } = host.state().board;
   return { workspaceId, rootCommanderId, runId, generation };
+}
+
+type Claim = Awaited<ReturnType<Host["start"]>>[number];
+function finish({ taskId, claimId, version }: Claim, patch: { operationId?: string; next?: boolean } = {}) {
+  return { action: "update", operationId: "finish", taskId, claimId, expectedVersion: version, status: "done", evidence: "verified", ...patch };
+}
+
+async function settle(host: Host) {
+  for (let i = 0; i < 20; i++) await host.advance(500);
+}
+
+test("a worker reopened by the user delivers to a sleeping commander once and takes the next task", async t => {
+  const host = await swarmHost(t, { timers: t.mock.timers });
+  const [claim] = await host.start(1, 2);
+  const worker = host.agent();
+  await host.close(worker);
+  await host.close(host.root);
+  await host.reload();
+  await host.paseo.agents.ref(worker.id).reload();
+  assert.deepEqual(host.opens, [{ id: worker.id, trigger: "reload" }]);
+
+  await host.before(worker, "continue");
+  const read = success(await host.board({ action: "read" }, worker));
+  assert.partialDeepStrictEqual(read, { claimId: claim.claimId, tasks: [{ taskId: claim.taskId }] });
+  const done = finish(claim, { next: true });
+  const first = success(await host.board(done, worker));
+  assert.ok("next" in first && first.next);
+  assert.equal(first.next.taskId, "job-1");
+  assert.partialDeepStrictEqual(await host.board(done, worker), { ok: true, replayed: true });
+  await host.after(worker, "continue", "completed");
+  await settle(host);
+  // Only the last active task notifies the commander, as it does while awake.
+  assert.deepEqual(host.sent, []);
+
+  await host.close(host.root);
+  await host.before(worker, "second");
+  success(await host.board(finish(first.next, { operationId: "finish-second" }), worker));
+  await host.after(worker, "second", "completed");
+  await settle(host);
+  const wakes = host.opens.filter(open => open.id === host.root.id);
+  assert.deepEqual(wakes, Array(2).fill({ id: host.root.id, trigger: "reload" }));
+  assert.equal(host.sent.length, 1);
+  assert.match(host.sent[0], /job-1 已完成/);
+  await host.consumeWake();
+  await settle(host);
+  assert.equal(host.sent.length, 1);
+});
+
+test("a sleeping commander changes no board action's result for its worker", async t => {
+  const results: unknown[][] = [];
+  for (const asleep of [false, true]) {
+    const host = await swarmHost(t);
+    success(await host.plan(3, 1));
+    const worker = host.agent();
+    const replies: unknown[] = [];
+    const task = () => host.state().board.tasks[0];
+    const act = async (action: string, input: Record<string, unknown> = {}) => {
+      if (asleep) await host.close(host.root);
+      const { workerPool, board } = host.state();
+      const claim = board.claims?.find(item => item.agentId === worker.id && item.taskId === task().taskId);
+      const result = await host.board({ action, ...(action !== "read" && action !== "events" && { operationId: "op-" + replies.length }),
+        ...(action === "claim_next" && { expectedVersion: workerPool!.workers[0].workerVersion }),
+        ...(["update", "post_tasks", "propose_tasks"].includes(action) && { claimId: claim?.claimId, expectedVersion: claim?.version }),
+        ...(["claim_files", "release_files", "send_back"].includes(action) && {
+          taskId: task().taskId, attempt: 1, expectedVersion: task().version }), ...input }, worker);
+      replies.push([action, result.ok, "code" in result && result.code, Object.keys(result).sort()]);
+      assert.notEqual("code" in result && result.code, "INVALID_INPUT", action + JSON.stringify(result));
+      return result;
+    };
+    const { taskId } = task();
+    const tasks = [{ title: "Check", roleId: "backend", goal: "Check the change" }];
+    success(await act("claim_next"));
+    success(await act("read"));
+    success(await act("read", { taskId }));
+    success(await act("events"));
+    success(await act("update", { taskId, status: "in_progress", summary: "half" }));
+    success(await act("post", { taskId, messageKind: "finding", body: "seen" }));
+    success(await act("post", { messageKind: "mention", toAgentId: host.root.id, body: "please look" }));
+    success(await act("post_tasks", { tasks }));
+    success(await act("propose_tasks", { tasks: [{ ...tasks[0], title: "Follow up" }] }));
+    await act("claim_files", { paths: ["a.ts"] });
+    success(await act("release_files", { paths: ["a.ts"] }));
+    await act("send_back", { feedback: "again" });
+    await act("set_brief", { brief: "goal", expectedVersion: host.state().board.revision });
+    await act("complete_run", { expectedVersion: host.state().board.revision });
+    await act("reset_corrupted", { expectedVersion: 0 });
+    await act("resolve", { resolution: "cancel_task", taskId, expectedVersion: task().version });
+    success(await act("update", { taskId, status: "done", evidence: "verified", next: true }));
+    if (asleep) {
+      assert.equal(host.calls.get("agents.reload"), replies.length);
+      await host.close(host.root);
+    }
+    const plan = await host.runtime.planSwarm(host.paseo, worker, { operationId: "plan", tasks, pool: [] });
+    replies.push(["plan", plan.ok, "code" in plan && plan.code]);
+    results.push(replies);
+  }
+  assert.deepEqual(results[1], results[0]);
+});
+
+test("two workers and a dashboard write share the same commander reload", async t => {
+  const host = await swarmHost(t, { timers: t.mock.timers, faults: { "agents.reload": { delayMs: 30 } } });
+  const claims = await host.start(2);
+  await host.close(host.root);
+  const [first, second, manager] = await Promise.all([
+    host.board(finish(claims[0]), host.agent()),
+    host.board({ action: "read" }, host.agent(1)),
+    host.runtime.mutateSwarmPool(host.paseo, host.root, { ...scope(host), action: "scale_pool",
+      operationId: "scale", pool: [{ roleId: "backend", count: 2 }], expectedVersion: host.state().workerPool!.poolVersion }),
+  ]);
+  success(first);
+  success(second);
+  success(manager);
+  assert.equal(host.calls.get("agents.reload"), 1);
+  assert.equal(host.opens.length, 1);
+});
+
+test("an unsuccessful wake is retryable through team_swarm_board before any write", async t => {
+  const host = await swarmHost(t, { timers: t.mock.timers });
+  const [claim] = await host.start();
+  const worker = host.agent();
+  await host.close(host.root);
+  const tool = createSwarmBoardTool(host.runtime);
+  const agent = { ...commanderSnapshot(worker.id, worker.cwd, worker.workspaceId), parentAgentId: host.root.id };
+  const update = () => tool.execute(finish(claim) as Parameters<typeof tool.execute>[0],
+    { agent, paseo: host.paseo, signal: new AbortController().signal, notifications });
+  host.timeoutNext("agents.reload");
+  assert.partialDeepStrictEqual((await update()).structuredContent, { ok: false, code: "COMMANDER_WAKE_FAILED", retry: "same" });
+  assert.equal(host.state().board.tasks[0].status, "claimed");
+  assert.partialDeepStrictEqual((await update()).structuredContent, { ok: true });
+  assert.equal(host.state().board.tasks[0].status, "done");
+});
+
+test("a member continues when the commander opened but its reload reply was lost", async t => {
+  const host = await swarmHost(t, { timers: t.mock.timers, firstReload: "lostReply" });
+  const [claim] = await host.start();
+  await host.close(host.root);
+  success(await host.board(finish(claim), host.agent()));
+  assert.equal(host.calls.get("agents.reload"), 1);
+});
+
+test("a member joins an outstanding commander load and stops waiting before the host RPC expires", async t => {
+  const host = await swarmHost(t, { timers: t.mock.timers });
+  await host.start();
+  await host.close(host.root);
+  const { ref } = host.paseo.agents;
+  let release!: () => void;
+  const loading = new Promise<void>(resolve => { release = resolve; });
+  let reloads = 0;
+  t.mock.method(host.paseo.agents, "ref", (id: string) => {
+    const agent = ref(id);
+    return id !== host.root.id ? agent : { ...agent, async reload() {
+      reloads++;
+      await loading;
+      return agent.reload();
+    } };
+  });
+  const read = () => host.board({ action: "read" }, host.agent());
+  async function expire(request: ReturnType<typeof read>) {
+    let settled = false;
+    void request.finally(() => { settled = true; });
+    const flush = async () => { for (let i = 0; i < 50; i++) await new Promise(setImmediate); };
+    await flush();
+    t.mock.timers.tick(11_999);
+    await flush();
+    assert.equal(settled, false);
+    t.mock.timers.tick(1);
+    assert.partialDeepStrictEqual(await request, { ok: false, code: "COMMANDER_WAKE_FAILED" });
+  }
+  await expire(read());
+  await expire(read());
+  const joined = read();
+  release();
+  success(await joined);
+  assert.equal(reloads, 1);
+});
+
+test("another member's write while the commander is checked does not reject the caller", async t => {
+  const host = await swarmHost(t, { timers: t.mock.timers });
+  const claims = await host.start(2);
+  await host.close(host.root);
+  const { ref } = host.paseo.agents;
+  let written: ReturnType<Host["board"]> | undefined;
+  t.mock.method(host.paseo.agents, "ref", (id: string) => {
+    const agent = ref(id);
+    return id !== host.agent().id ? agent : { ...agent, async refresh() {
+      const row = await agent.refresh();
+      // The second worker commits between the first worker's proof and its reload.
+      written ??= host.board(finish(claims[1], { operationId: "finish-other" }), host.agent(1));
+      await written;
+      return row;
+    } };
+  });
+  success(await host.board(finish(claims[0]), host.agent()));
+  success(await written!);
+  assert.equal(host.calls.get("agents.reload"), 1);
+  assert.ok(host.state().board.tasks.every(task => task.status === "done"));
+});
+
+test("a host listing that still shows the commander awake cannot reject its worker", async t => {
+  const host = await swarmHost(t, { timers: t.mock.timers });
+  await host.start();
+  await host.close(host.root);
+  const { list } = host.paseo.agents;
+  let stale = 1;
+  t.mock.method(host.paseo.agents, "list", async (...args: Parameters<typeof list>) => {
+    const page = await list(...args);
+    if (stale-- > 0) for (const { agent } of page.entries) if (agent.id === host.root.id) agent.status = "idle";
+    return page;
+  });
+  success(await host.board({ action: "read" }, host.agent()));
+  assert.equal(host.calls.get("agents.reload"), 1);
+});
+
+test("a worker settles its task with a sleeping commander after swarm is turned off", async t => {
+  const host = await swarmHost(t, { timers: t.mock.timers });
+  const [claim] = await host.start(1, 2);
+  await host.close(host.root);
+  host.settings.swarmMode.enabled = false;
+  const pull = { action: "claim_next", operationId: "pull", expectedVersion: host.state().workerPool!.workers[0].workerVersion };
+  assert.partialDeepStrictEqual(await host.board(pull, host.agent()), { ok: false, code: "SWARM_INACTIVE" });
+  assert.equal(host.calls.get("agents.reload") ?? 0, 0);
+  success(await host.board(finish(claim), host.agent()));
+  assert.equal(host.state().board.tasks[0].status, "done");
+  assert.equal(host.calls.get("agents.reload"), 1);
+});
+
+test("a worker resumed by a daemon restart delivers to the commander the restart left asleep", async t => {
+  const host = await swarmHost(t, { timers: t.mock.timers });
+  const [claim] = await host.start();
+  const worker = host.agent();
+  await host.before(worker, "working");
+  host.root.status = "closed";
+  await host.restart(true);
+  success(await host.board(finish(claim), worker));
+  await host.after(worker, "startup-1", "completed");
+  await settle(host);
+  assert.deepEqual(host.opens, [{ id: worker.id, trigger: "startup" }, { id: host.root.id, trigger: "reload" }]);
+  assert.equal(host.sent.length, 1);
+  assert.match(host.sent[0], /job-0 已完成/);
+});
+
+test("a nested commander is loaded for its own worker while its parent stays asleep", async t => {
+  const host = await swarmHost(t, { timers: t.mock.timers });
+  const parent = { ...host.root, id: "parent" };
+  host.rows.set(parent.id, parent);
+  Object.assign(host.root, { parentAgentId: parent.id,
+    labels: { [PARENT_AGENT_ID_LABEL]: parent.id, [LABEL_KEYS.kind]: "commander" } });
+  const [claim] = await host.start();
+  await host.close(host.root);
+  await host.close(parent);
+  success(await host.board(finish(claim), host.agent()));
+  assert.deepEqual(host.opens, [{ id: host.root.id, trigger: "reload" }]);
+  assert.equal(parent.status, "closed");
+});
+
+for (const reason of ["archive", "delete", "unbound", "moved", "asleep"] as const) {
+  test("worker tools reject " + reason + " without loading a session", async t => {
+    const host = await swarmHost(t, { timers: t.mock.timers });
+    await host.start();
+    const worker = host.agent();
+    if (reason === "asleep") await host.close(worker);
+    await host.close(host.root, reason === "archive" || reason === "delete" ? reason : undefined);
+    if (reason === "unbound") worker.model = "other";
+    if (reason === "moved") worker.parentAgentId = "other";
+    assert.partialDeepStrictEqual(await host.board({ action: "read" }, worker), { ok: false, code: "FORBIDDEN_ROLE" });
+    assert.equal(host.calls.get("agents.reload") ?? 0, 0);
+  });
+}
+
+for (const reason of ["archive", "delete"] as const) {
+  test("a commander " + reason + "d after the directory was listed is not loaded", async t => {
+    const host = await swarmHost(t, { timers: t.mock.timers });
+    await host.start();
+    await host.close(host.root);
+    const { list } = host.paseo.agents;
+    t.mock.method(host.paseo.agents, "list", async (...args: Parameters<typeof list>) => {
+      const page = await list(...args);
+      if (reason === "archive") host.rows.get(host.root.id)!.archivedAt = new Date().toISOString();
+      else host.rows.delete(host.root.id);
+      return page;
+    }, { times: 1 });
+    assert.partialDeepStrictEqual(await host.board({ action: "read" }, host.agent()), { ok: false, code: "FORBIDDEN_ROLE" });
+    assert.equal(host.calls.get("agents.reload") ?? 0, 0);
+  });
+}
+
+for (const outcome of ["canceled", "failed"] as const) {
+  test("worker delivery preserves a sleeping commander's " + outcome + " pause", async t => {
+    const host = await swarmHost(t, { timers: t.mock.timers });
+    const [claim] = await host.start();
+    await host.pause(host.root, "stop", outcome);
+    await host.close(host.root);
+    await host.reload();
+    success(await host.board(finish(claim), host.agent()));
+    await settle(host);
+    assert.deepEqual(host.sent, []);
+    assert.ok(host.pauses().includes(outcome === "failed" ? "turn_failed" : "user_canceled"));
+    await host.complete(host.root);
+    await settle(host);
+    assert.equal(host.sent.length, 1);
+  });
 }
 
 async function propose(host: Host) {

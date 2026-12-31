@@ -269,6 +269,8 @@ export interface ResolveLiveSwarmContextInput {
   scanResult?: SwarmHostScanResult;
   /** The dashboard may inspect a closed Commander only as that Commander. */
   allowClosedRootRead?: boolean;
+  /** Member tools verify the whole chain before loading a sleeping parent. normalizeBindings decides how to treat those rows. */
+  inspectSleepingAncestors?: boolean;
   /** Runtime discovery distinguishes failed lookups from missing members. Standalone scope checks deny both as orphans. */
   reportRefreshFailures?: boolean;
   normalizeBindings?: (serverId: string, rootCommanderId: string, directory: Map<string, SwarmHostAgentRecord>) => Promise<void>;
@@ -363,7 +365,7 @@ async function completeRootAncestors(
 
 async function completeChain(
   paseo: HostPaseoApi, agents: Map<string, SwarmHostAgentRecord>, localServerId: string,
-  { actorAgentId, signal, allowClosedRootRead }: ResolveLiveSwarmContextInput,
+  { actorAgentId, signal, allowClosedRootRead, inspectSleepingAncestors }: ResolveLiveSwarmContextInput,
 ) {
   let id = actorAgentId;
   const visited = new Set<string>();
@@ -385,7 +387,7 @@ async function completeChain(
       agents.set(id, record);
     }
     const identity = resolveSessionIdentity(record);
-    if (record.status === "closed" && !(allowClosedRootRead === true && depth === 0 && identity.isCommander)) return;
+    if (record.status === "closed" && !(depth ? inspectSleepingAncestors : allowClosedRootRead && identity.isCommander)) return;
     if (record.archived || record.archivedAt || record.background ||
         !identity.parentAgentId || identity.kind === "conflict" ||
         hasForeignParent(record, localServerId)) return;

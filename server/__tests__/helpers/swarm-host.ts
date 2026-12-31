@@ -608,7 +608,7 @@ export async function swarmHost(t: { after(cleanup: () => Promise<void>): void }
     assert.deepEqual(failures, []);
   }
   return {
-    get runtime() { return runtime; }, paseo, settings,
+    get runtime() { return runtime; }, paseo, settings, rows,
     timeline: ref(root.id).timeline, appendTimeline,
     plan, start, snapshot, state, agent, root, board, before, after, pause, complete, consumeWake, pauses,
     sent, alerts, creates, calls, notifications, reload, restart, close, reopen, advance, verify, checkAlert, opens,
