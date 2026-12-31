@@ -77,14 +77,27 @@ test("1–3: requires enabled active run and work or pending Root approval", () 
     { agentId: "root", reason: "review" });
 });
 
-test("4–5: active turns, queues, permissions and background work on any member veto the reminder", () => {
+test("background commands prevent a worker stall, a command on the commander allows reminders", () => {
+  const input = fixture();
+  const worker = bind(input);
+  const root = input.members[0];
+  for (const backgroundWork of [{ count: 1 }, { count: 2, runningCount: 1, heartbeatCount: 1 }]) {
+    quiet({ ...input, members: [root, { ...worker, backgroundWork }] });
+    const members = [{ ...root, backgroundWork }, worker];
+    assert.equal(evaluateSwarmStall({ ...input, members }).actor?.agentId, worker.agentId);
+  }
+  worker.backgroundWork = { count: 1, runningCount: 0, heartbeatCount: 1 };
+  assert.equal(evaluateSwarmStall(input).actor?.agentId, worker.agentId);
+});
+
+test("4–5: active turns, queues and permissions on any member veto the reminder", () => {
   const input = fixture();
   bind(input);
   assert.equal(evaluateSwarmStall(input).actor?.reason, "continue_work");
   quiet({ ...input, activeTurnAgentIds: new Set(["worker"]) });
   for (const activity of [
     { status: "running" }, { status: "initializing" }, { isBusy: true }, { pendingPermissions: [{}] },
-    { backgroundWork: { count: 1 } }, { nextTurnPending: true }, { activeTurn: {} }, { waitingOn: 1 },
+    { nextTurnPending: true }, { activeTurn: {} }, { waitingOn: 1 },
     { queue: { held: true, items: [] } }, { queue: { held: false, items: [{ id: "queued" }] } },
   ]) {
     for (const index of [0, 1]) {

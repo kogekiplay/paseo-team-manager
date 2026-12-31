@@ -2162,10 +2162,13 @@ test("Stall checks eligibility, busyness, Desktop QA protection and progress epo
     { desktopQueueAgentIds: ids }, { nowMs: nowMs - 1 }, { pausedAgentIds: new Set([...ids, rootCommanderId]) },
   ];
   for (const busy of [
-    { pendingPermissions: ["ask"] }, { backgroundWork: { count: 1 } }, { waitingOn: true },
+    { pendingPermissions: ["ask"] }, { backgroundWork: { count: 1 } }, { backgroundWork: { count: 2, runningCount: 1 } },
+    { waitingOn: true },
     { nextTurnPending: true }, { queue: { held: true, items: [] } }, { queue: { held: false, items: [{ id: "q" }] } },
   ]) vetoes.push({ members: [root, { ...worker, ...busy }] });
   for (const patch of vetoes) assert.equal(evaluateSwarmStall({ ...input, ...patch }).actor, null, JSON.stringify(patch));
+  const monitoring = { ...root, backgroundWork: { count: 1, runningCount: 1 } };
+  assert.equal(evaluateSwarmStall({ ...input, members: [monitoring, worker] }).actor?.agentId, agentId);
   for (let count = 1; count <= 3; count++) {
     const result = evaluateSwarmStall(input);
     assert.equal(result.actor?.agentId, agentId);

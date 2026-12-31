@@ -355,21 +355,34 @@ test("100 busy events and concurrent rings flush once on completion with a compa
   assert.ok(Buffer.byteLength(f.sent[0].text) < limits.maxInlineBytes);
 });
 
+test("an idle commander or worker receives a mention once while background commands keep running", async t => {
+  for (const id of ["root", "w1"]) {
+    const f = fixture();
+    t.after(() => f.bell.dispose());
+    f.host.backgroundWork = id === "root" ? { count: 2, runningCount: 1, heartbeatCount: 1 } : { count: 1 };
+    f.intent(id);
+    await f.bell.flush("root", id);
+    await f.bell.flush("root", id);
+    assert.deepEqual(f.sent.map(item => item.agentId), [id]);
+    assert.equal(f.root.pendingNotifications?.length, 0);
+  }
+});
+
 test("host activity and held queues always defer, including during a turn.after callback", async () => {
   for (const activity of [
-    { status: "running" }, { isBusy: true }, { pendingPermissions: [{}] }, { backgroundWork: { count: 1 } },
+    { status: "running" }, { isBusy: true }, { pendingPermissions: [{}] },
     { nextTurnPending: true }, { activeTurn: {} }, { waitingOn: 1 }, { queue: { held: true, items: [] } },
     { queue: { held: false, items: [{ id: "other" }] } },
   ]) {
     const f = fixture();
     f.intent();
-    Object.assign(f.host, activity);
+    Object.assign(f.host, activity, { backgroundWork: { count: 1 } });
     await f.bell.ring("root", "w1", { turnEnded: true });
     assert.equal(f.sent.length, 0);
     assert.equal(f.events.at(-1)?.deliveryStatus, "deferred");
     assert.equal(f.root.pendingNotifications?.length, 1);
     assert.equal(f.timers.size, 1);
-    Object.assign(f.host, { status: "idle", isBusy: false, pendingPermissions: [], backgroundWork: null,
+    Object.assign(f.host, { status: "idle", isBusy: false, pendingPermissions: [],
       nextTurnPending: false, activeTurn: null, waitingOn: false, queue: { held: false, items: [] } });
     await f.advance(limits.minRecipientIntervalMs);
     assert.equal(f.sent.length, 1);

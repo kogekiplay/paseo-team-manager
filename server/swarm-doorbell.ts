@@ -48,11 +48,9 @@ export interface SwarmDoorbellAgentState {
 }
 
 export function isSwarmAgentBusy(state: SwarmDoorbellAgentState): boolean {
-  const work = state.backgroundWork;
   return state.status !== "idle" || !!(state.isBusy || state.activeTurn || state.nextTurnPending ||
     state.pendingPermission || state.pendingPermissions?.length || state.pendingPermissionsCount ||
-    state.waitingOn || state.localWaitingOn || (work?.runningCount ?? work?.count) ||
-    state.queue.held || state.queue.items.length);
+    state.waitingOn || state.localWaitingOn || state.queue.held || state.queue.items.length);
 }
 
 export interface SwarmDoorbellRoot extends SwarmRoutingContext, SwarmRuntimePrivateState {

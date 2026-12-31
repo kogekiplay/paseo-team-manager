@@ -1865,17 +1865,48 @@ test("host signals: a rejected welcome can precede handBack and the send receipt
   assert.equal(f.queue.size, 1);
 });
 
-test("host signals: a running command defers the commander until only its heartbeat remains", async t => {
+test("host signals: a commander receives a turn failure once while a background command runs", async t => {
   const { f, begin, finish, bell } = await turnFixture(t);
   await begin("welcome");
   await f.pull();
   Object.assign(f.root, { backgroundWork: { count: 2, runningCount: 1, heartbeatCount: 1 } });
   await finish("failed");
   await bell().flush(f.root.id, f.root.id);
-  assert.equal(f.queue.size, 0);
-  Object.assign(f.root, { backgroundWork: { count: 1, runningCount: 0, heartbeatCount: 1 } });
-  await bell().recheckBusy(f.root.id, bell().busyDeadline(f.root.id)!);
   assert.equal(f.queue.size, 1);
+  f.queue.clear();
+  await bell().flush(f.root.id, f.root.id);
+  assert.equal(f.queue.size, 0);
+});
+
+test("host signals: a pending failure survives plugin reload and turn end without reopening the commander", async t => {
+  const { f, begin, finish, bell } = await turnFixture(t);
+  const { id } = f.root;
+  const turnId = "monitoring";
+  Object.assign(f.root, { status: "running", activeTurn: { turnId, startedAt: new Date().toISOString() },
+    backgroundWork: { count: 1, runningCount: 1 } });
+  await f.runtime.onAgentTurnBefore(f.paseo, { id }, turnId);
+  await begin("welcome");
+  await f.pull();
+  await finish("failed");
+  await bell().flush(id, id);
+  assert.partialDeepStrictEqual(f.state().parentAlerts, [{ kind: "turn_failed", status: "pending", retryCount: 0 }]);
+  assert.equal(f.queue.size, 0);
+
+  await f.restart();
+  f.runtime.observePaseo(f.paseo);
+  await f.runtime.flush();
+  await bell().flush(id, id);
+  assert.equal(f.queue.size, 0);
+  // Paseo defers the stale session reopen until the command exits. No new open or board read.
+  Object.assign(f.root, { status: "idle", activeTurn: null, lastSettledTurnId: turnId });
+  await f.runtime.onAgentTurnAfter(f.paseo, { id }, turnId, "completed");
+  const due = bell().busyDeadline(id);
+  if (due !== undefined) await bell().recheckBusy(id, due);
+  assert.deepEqual([...f.queue.keys()], [f.state().parentAlerts![0].messageId]);
+  assert.equal(f.state().parentAlerts![0].status, "settled");
+  f.queue.clear();
+  await bell().flush(id, id);
+  assert.equal(f.queue.size, 0);
 });
 
 async function enqueueTurnFailure(f: Awaited<ReturnType<typeof fixture>>) {

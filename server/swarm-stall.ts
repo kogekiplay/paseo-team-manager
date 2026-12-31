@@ -232,6 +232,9 @@ export function evaluateSwarmStall(input: SwarmStallInput): SwarmStallResult {
     const { agentId } = member;
     // An errored member cannot act, but its queue and outstanding permissions still veto a reminder.
     const host = member.status === "error" ? { ...member, status: "idle" } : member;
+    // A worker may be waiting on a test run. The commander's own monitor can outlive the entire run.
+    const work = member.backgroundWork;
+    if (member.roleKind !== "commander" && (work?.runningCount ?? work?.count)) return retry();
     if (input.desktopLockAgentIds?.has(agentId) || input.desktopQueueAgentIds?.has(agentId) ||
         isSwarmAgentBusy(host)) return retry();
     const key = swarmMemberDeliveryKey(member);

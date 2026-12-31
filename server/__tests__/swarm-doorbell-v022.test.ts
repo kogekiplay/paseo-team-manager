@@ -814,9 +814,11 @@ test("resident completion routes survive release of the last seat and reject sta
   assert.deepEqual(root.pendingNotifications, []);
 });
 
-test("peerWake off admits authenticated assignments for resident and idle workers only", async t => {
+test("peerWake off admits authenticated assignments for resident and idle workers with background commands", async t => {
   const root = pool();
-  const { bell, queue, restart, withdrawals } = host(t, root);
+  const { bell, deps, queue, restart, withdrawals } = host(t, root);
+  const inspect = deps.inspectAgentState;
+  deps.inspectAgentState = async id => Object.assign((await inspect(id))!, { backgroundWork: { count: 1, runningCount: 1 } });
   const post = computeSwarmWakeRoutes({
     ...root, actorAgentId: "root", action: "post", messageKind: "mention", toTaskId: spec.taskId,
   });
