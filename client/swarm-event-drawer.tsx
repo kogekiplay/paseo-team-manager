@@ -18,6 +18,11 @@ import type {
   SwarmEvent,
   SwarmEventKind,
 } from "../shared/swarm-events.ts";
+import {
+  getAccentTextColor,
+  getMarkedTextStyle,
+  getToneTextColor,
+} from "./accent-text.ts";
 import { compareBy, compareProps } from "./stable-data.ts";
 import { useStableMemo } from "./stable-hooks.ts";
 import type {
@@ -185,6 +190,9 @@ export interface SwarmEventFeedProps {
 }
 
 function createStyles(theme: PluginTheme, embedded: boolean) {
+  const selectedTint = `${theme.colors.accent}20`;
+  const taskTint = `${theme.colors.accent}14`;
+
   return StyleSheet.create({
     root: {
       gap: 10,
@@ -209,16 +217,19 @@ function createStyles(theme: PluginTheme, embedded: boolean) {
     },
     filterChipActive: {
       borderColor: theme.colors.accent,
-      backgroundColor: `${theme.colors.accent}20`,
+      backgroundColor: selectedTint,
     },
     filterChipText: {
       color: theme.colors.foregroundMuted,
       fontSize: 11,
       fontWeight: "600",
     },
-    filterChipTextActive: {
-      color: theme.colors.accent,
-    },
+    filterChipTextActive: getMarkedTextStyle(
+      theme.colors,
+      "bold",
+      [theme.colors.surface0, selectedTint],
+      [theme.colors.surface1, selectedTint],
+    ),
     taskBanner: {
       flexDirection: "row",
       alignItems: "center",
@@ -229,10 +240,14 @@ function createStyles(theme: PluginTheme, embedded: boolean) {
       borderRadius: 6,
       borderWidth: 1,
       borderColor: `${theme.colors.accent}48`,
-      backgroundColor: `${theme.colors.accent}14`,
+      backgroundColor: taskTint,
     },
     taskBannerText: {
-      color: theme.colors.accent,
+      color: getAccentTextColor(
+        theme.colors,
+        [theme.colors.surface0, taskTint],
+        [theme.colors.surface1, taskTint],
+      ),
       fontSize: 11.5,
       fontWeight: "600",
       flexShrink: 1,
@@ -383,10 +398,13 @@ function createStyles(theme: PluginTheme, embedded: boolean) {
       borderRadius: 999,
       borderWidth: 1,
       borderColor: `${theme.colors.accent}48`,
-      backgroundColor: `${theme.colors.accent}14`,
+      backgroundColor: taskTint,
     },
     taskPillText: {
-      color: theme.colors.accent,
+      color: getAccentTextColor(theme.colors, [
+        theme.colors.surface0,
+        taskTint,
+      ]),
       fontSize: 10.5,
       fontWeight: "600",
     },
@@ -558,6 +576,13 @@ const SwarmEventItem = memo(function SwarmEventItem({
                 .join(" → ")
             : kindLabel));
 
+  /** The text of a badge that is tinted in the color it stands for. */
+  const getBadgeTextColor = (tone: string, tint: string) =>
+    getToneTextColor(theme.colors, tone, [
+      theme.colors.surface0,
+      `${tone}${tint}`,
+    ]);
+
   // A note already names the worker. Without its own actor, such an event comes from the
   // scheduler, and `actorDisplay` would credit the worker for it.
   const showActor =
@@ -582,7 +607,12 @@ const SwarmEventItem = memo(function SwarmEventItem({
             {peerWake ? (
               <Icon name="Bell" size={10} color={toneColor} />
             ) : null}
-            <Text style={[styles.kindBadgeText, { color: toneColor }]}>
+            <Text
+              style={[
+                styles.kindBadgeText,
+                { color: getBadgeTextColor(toneColor, "18") },
+              ]}
+            >
               {kindLabel}
             </Text>
           </View>
@@ -597,7 +627,10 @@ const SwarmEventItem = memo(function SwarmEventItem({
               ]}
             >
               <Text
-                style={[styles.kindBadgeText, { color: statusBadge.color }]}
+                style={[
+                  styles.kindBadgeText,
+                  { color: getBadgeTextColor(statusBadge.color, "12") },
+                ]}
               >
                 {statusBadge.label}
               </Text>

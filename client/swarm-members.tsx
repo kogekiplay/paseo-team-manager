@@ -28,6 +28,11 @@ import type {
   WorkspaceSwarmTaskSummary,
 } from "../shared/contracts.ts";
 import { MAX_MEMBER_CONCURRENCY } from "../shared/member-concurrency.ts";
+import {
+  getAccentTextColor,
+  getMarkedTextStyle,
+  getToneTextColor,
+} from "./accent-text.ts";
 import { compareBy, compareFields, compareProps } from "./stable-data.ts";
 import { useStableMemo, useStableValue } from "./stable-hooks.ts";
 import {
@@ -362,6 +367,10 @@ function formatTaskLabel(
 }
 
 function createMemberStyles(theme: PluginTheme, isNarrow: boolean) {
+  const pillTint = `${theme.colors.accent}16`;
+  const buttonTint = `${theme.colors.accent}14`;
+  const viewAllTint = `${theme.colors.accent}12`;
+
   return StyleSheet.create({
     root: {
       gap: 12,
@@ -638,7 +647,7 @@ function createMemberStyles(theme: PluginTheme, isNarrow: boolean) {
       borderColor: theme.colors.border,
     },
     pillAccent: {
-      backgroundColor: `${theme.colors.accent}16`,
+      backgroundColor: pillTint,
       borderColor: `${theme.colors.accent}48`,
     },
     pillWarning: {
@@ -651,7 +660,10 @@ function createMemberStyles(theme: PluginTheme, isNarrow: boolean) {
       fontWeight: "600",
     },
     pillTextAccent: {
-      color: theme.colors.accent,
+      color: getAccentTextColor(theme.colors, [
+        theme.colors.surface0,
+        pillTint,
+      ]),
       fontSize: 10.5,
       fontWeight: "600",
     },
@@ -700,7 +712,7 @@ function createMemberStyles(theme: PluginTheme, isNarrow: boolean) {
     },
     actionBtnPrimary: {
       borderColor: `${theme.colors.accent}52`,
-      backgroundColor: `${theme.colors.accent}14`,
+      backgroundColor: buttonTint,
     },
     actionBtnDisabled: {
       borderColor: theme.colors.border,
@@ -713,7 +725,12 @@ function createMemberStyles(theme: PluginTheme, isNarrow: boolean) {
       fontWeight: "600",
     },
     actionBtnPrimaryText: {
-      color: theme.colors.accent,
+      color: getAccentTextColor(
+        theme.colors,
+        [theme.colors.surface0, buttonTint],
+        [theme.colors.surface1, buttonTint],
+        [theme.colors.surface1, viewAllTint],
+      ),
       fontSize: 11,
       fontWeight: "600",
     },
@@ -732,7 +749,7 @@ function createMemberStyles(theme: PluginTheme, isNarrow: boolean) {
       borderRadius: 7,
       borderWidth: 1,
       borderColor: `${theme.colors.accent}48`,
-      backgroundColor: `${theme.colors.accent}12`,
+      backgroundColor: viewAllTint,
     },
     emptyBox: {
       padding: 12,
@@ -860,20 +877,31 @@ interface StatusPillProps {
   readonly testID: string;
   readonly label: string;
   readonly color: string;
+  readonly theme: PluginTheme;
   readonly styles: MemberStyles;
 }
 
-function StatusPill({ testID, label, color, styles }: StatusPillProps) {
+function StatusPill({
+  testID,
+  label,
+  color,
+  theme: { colors },
+  styles,
+}: StatusPillProps) {
+  const tint = `${color}16`;
+  const textColor = getToneTextColor(colors, color, [colors.surface0, tint]);
   return (
     <View
       testID={testID}
       style={[
         styles.pill,
-        { borderColor: `${color}55`, backgroundColor: `${color}16` },
+        { borderColor: `${color}55`, backgroundColor: tint },
       ]}
     >
       <View style={[styles.statusDot, { backgroundColor: color }]} />
-      <Text style={[styles.statusBadgeText, { color }]}>{label}</Text>
+      <Text style={[styles.statusBadgeText, { color: textColor }]}>
+        {label}
+      </Text>
     </View>
   );
 }
@@ -896,6 +924,11 @@ function TaskPill({
   onJumpToTask,
 }: TaskPillProps) {
   if (onJumpToTask) {
+    const tint = `${color}14`;
+    const textColor = getToneTextColor(theme.colors, color, [
+      theme.colors.surface0,
+      tint,
+    ]);
     return (
       <Pressable
         testID={testID}
@@ -905,14 +938,14 @@ function TaskPill({
         style={[
           styles.pill,
           styles.pillShrinkable,
-          { borderColor: `${color}50`, backgroundColor: `${color}14` },
+          { borderColor: `${color}50`, backgroundColor: tint },
         ]}
       >
         <Icon name="CornerDownRight" size={10} color={color} />
         <Text
           numberOfLines={1}
           ellipsizeMode="tail"
-          style={[styles.taskPillText, { color }]}
+          style={[styles.taskPillText, { color: textColor }]}
         >
           {label}
         </Text>
@@ -1420,6 +1453,7 @@ const OfficialMemberRow = memo(function OfficialMemberRow({
                   testID={`swarm-member-session-error-${member.agentId}`}
                   label={t("members.status.error")}
                   color={theme.colors.statusDanger}
+                  theme={theme}
                   styles={styles}
                 />
               ) : null}
@@ -1431,6 +1465,7 @@ const OfficialMemberRow = memo(function OfficialMemberRow({
           testID={`swarm-member-status-${member.agentId}`}
           label={statusLabel}
           color={statusColor}
+          theme={theme}
           styles={styles}
         />
       </View>
@@ -1710,6 +1745,11 @@ const OtherAgentRow = memo(function OtherAgentRow({
 }: OtherAgentRowProps) {
   const t = useSwarmTranslator();
   const statusColor = getStatusColor(agent.statusBadge, theme.colors);
+  const statusTint = `${statusColor}16`;
+  const statusTextColor = getToneTextColor(theme.colors, statusColor, [
+    theme.colors.surface0,
+    statusTint,
+  ]);
   const statusLabel = t(getStatusLabelKey(agent.statusBadge));
   const canOpenSession = Boolean(
     agent.navigable &&
@@ -1823,12 +1863,12 @@ const OtherAgentRow = memo(function OtherAgentRow({
             styles.pill,
             {
               borderColor: `${statusColor}55`,
-              backgroundColor: `${statusColor}16`,
+              backgroundColor: statusTint,
             },
           ]}
         >
           <View style={[styles.statusDot, { backgroundColor: statusColor }]} />
-          <Text style={[styles.statusBadgeText, { color: statusColor }]}>
+          <Text style={[styles.statusBadgeText, { color: statusTextColor }]}>
             {statusLabel}
           </Text>
         </View>
@@ -2025,7 +2065,11 @@ const PoolRoleRow = memo(function PoolRoleRow({
               testID={`swarm-pool-next-target-${roleId}`}
               style={[
                 styles.stepValue,
-                target !== role.desired ? { color: theme.colors.accent } : null,
+                target !== role.desired
+                  ? getMarkedTextStyle(theme.colors, "underline", [
+                      theme.colors.surface0,
+                    ])
+                  : null,
               ]}
             >
               {target}
@@ -2126,6 +2170,7 @@ const UnlistedWorkerRow = memo(function UnlistedWorkerRow({
           testID={`swarm-pool-worker-status-${workerId}`}
           label={status.label}
           color={status.color}
+          theme={theme}
           styles={styles}
         />
       </View>

@@ -7,6 +7,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { ProviderCatalogEntry } from "../shared/contracts.ts";
 import type { TeamPreset } from "../shared/settings.ts";
+import { getAccentTextColor } from "./accent-text.ts";
 import { messages } from "./messages.ts";
 import {
   buildImportedTeamPreset,
@@ -376,7 +377,7 @@ export function ProjectTeamPreview({
           color: theme.colors.foreground,
         },
         toggleChipTextSelected: {
-          color: theme.colors.accent,
+          color: getAccentTextColor(theme.colors, [theme.colors.surface0]),
           fontWeight: "600",
         },
         fallbackText: {

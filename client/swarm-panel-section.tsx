@@ -35,6 +35,7 @@ import type {
   SwarmBottleneckReason,
   SwarmWarningKind,
 } from "../shared/swarm-watchdog.ts";
+import { getAccentTextColor, getToneTextColor } from "./accent-text.ts";
 import { messages } from "./messages.ts";
 import {
   getSwarmBadgePalette,
@@ -2554,7 +2555,10 @@ export function SwarmPanelSection({
           gap: 4,
         },
         btnDashboardText: {
-          color: theme.colors.accent,
+          color: getAccentTextColor(theme.colors, [
+            theme.colors.surface1,
+            `${theme.colors.accent}18`,
+          ]),
           fontSize: 11.5,
           fontWeight: "600",
         },
@@ -2650,7 +2654,7 @@ export function SwarmPanelSection({
           fontWeight: "600",
         },
         pillTextAccent: {
-          color: theme.colors.accent,
+          color: getAccentTextColor(theme.colors, [theme.colors.surface2]),
           fontSize: 11,
           fontWeight: "600",
         },
@@ -2684,7 +2688,7 @@ export function SwarmPanelSection({
           gap: 6,
         },
         watchdogTitleInfo: {
-          color: theme.colors.accent,
+          color: getAccentTextColor(theme.colors, [theme.colors.surface2]),
           fontSize: 12,
           fontWeight: "600",
         },
@@ -3242,7 +3246,18 @@ export function SwarmPanelSection({
                           <View
                             style={[styles.pill, { borderColor: taskColor }]}
                           >
-                            <Text style={[styles.pillText, { color: taskColor }]}>
+                            <Text
+                              style={[
+                                styles.pillText,
+                                {
+                                  color: getToneTextColor(
+                                    theme.colors,
+                                    taskColor,
+                                    [theme.colors.surface2],
+                                  ),
+                                },
+                              ]}
+                            >
                               {t(TASK_STATUS_LABEL_KEYS[node.task.status])} ·{" "}
                               {node.task.title}
                             </Text>
@@ -3389,7 +3404,16 @@ export function SwarmPanelSection({
                             style={[styles.pill, { borderColor: statusColor }]}
                           >
                             <Text
-                              style={[styles.pillText, { color: statusColor }]}
+                              style={[
+                                styles.pillText,
+                                {
+                                  color: getToneTextColor(
+                                    theme.colors,
+                                    statusColor,
+                                    [theme.colors.surface2],
+                                  ),
+                                },
+                              ]}
                             >
                               {t(TASK_STATUS_LABEL_KEYS[task.status])}
                             </Text>

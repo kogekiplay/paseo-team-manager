@@ -16,6 +16,7 @@ import type {
   WorkspaceSwarmMessageSummary,
   WorkspaceSwarmTaskSummary,
 } from "../shared/contracts.ts";
+import { getAccentTextColor, getToneTextColor } from "./accent-text.ts";
 import { compareBy, compareProps } from "./stable-data.ts";
 import { useStableCallback, useStableMemo } from "./stable-hooks.ts";
 import {
@@ -109,6 +110,17 @@ function getSeatStatusColor(
   }
 }
 
+/** The text of a pill that is tinted in the color of its status. */
+function getStatusTextColor(
+  statusColor: string,
+  colors: PluginTheme["colors"],
+): string {
+  return getToneTextColor(colors, statusColor, [
+    colors.surface0,
+    `${statusColor}18`,
+  ]);
+}
+
 function formatShortTime(tsMs: number): string {
   if (!Number.isFinite(tsMs) || tsMs <= 0) return "";
   try {
@@ -122,6 +134,9 @@ function formatShortTime(tsMs: number): string {
 }
 
 function createStyles(theme: PluginTheme) {
+  const pillTint = `${theme.colors.accent}18`;
+  const linkTint = `${theme.colors.accent}14`;
+
   return StyleSheet.create({
     root: {
       gap: 12,
@@ -217,7 +232,7 @@ function createStyles(theme: PluginTheme) {
       borderColor: theme.colors.border,
     },
     pillAccent: {
-      backgroundColor: `${theme.colors.accent}18`,
+      backgroundColor: pillTint,
       borderColor: `${theme.colors.accent}48`,
     },
     pillSuccess: {
@@ -238,7 +253,11 @@ function createStyles(theme: PluginTheme) {
       fontWeight: "600",
     },
     pillTextAccent: {
-      color: theme.colors.accent,
+      color: getAccentTextColor(
+        theme.colors,
+        [theme.colors.surface0, pillTint],
+        [theme.colors.surface0, linkTint],
+      ),
       fontSize: 10.5,
       fontWeight: "600",
     },
@@ -266,7 +285,7 @@ function createStyles(theme: PluginTheme) {
       borderRadius: 999,
       borderWidth: 1,
       borderColor: `${theme.colors.accent}48`,
-      backgroundColor: `${theme.colors.accent}14`,
+      backgroundColor: linkTint,
       flexShrink: 1,
       minWidth: 0,
       maxWidth: "100%",
@@ -539,7 +558,12 @@ const SharedTaskCard = memo(function SharedTaskCard({
             ]}
             testID={`swarm-collaboration-outcome-${task.taskId}`}
           >
-            <Text style={[styles.pillTextMuted, { color: outcome.color }]}>
+            <Text
+              style={[
+                styles.pillTextMuted,
+                { color: getStatusTextColor(outcome.color, theme.colors) },
+              ]}
+            >
               {outcome.label}
             </Text>
           </View>
@@ -595,7 +619,12 @@ const SharedTaskCard = memo(function SharedTaskCard({
                     },
                   ]}
                 >
-                  <Text style={[styles.pillTextMuted, { color: statusColor }]}>
+                  <Text
+                    style={[
+                      styles.pillTextMuted,
+                      { color: getStatusTextColor(statusColor, theme.colors) },
+                    ]}
+                  >
                     {t(`pool.participantStatus.${seat.status}`)}
                   </Text>
                 </View>

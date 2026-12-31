@@ -12,6 +12,7 @@ import {
   View,
   type LayoutChangeEvent,
 } from "react-native";
+import { getAccentTextColor } from "./accent-text.ts";
 import {
   SWARM_BOARD_COLLAPSED_BODY_LINES,
   type BoardMessageKindFilter,
@@ -50,6 +51,8 @@ export const KIND_LABEL_KEY: Record<BoardMessageKindFilter, string> = {
 };
 
 export function createMessageCardStyles(theme: PluginTheme, compact: boolean) {
+  const pillTint = `${theme.colors.accent}16`;
+
   return StyleSheet.create({
     messageCard: {
       padding: compact ? 10 : 12,
@@ -140,7 +143,7 @@ export function createMessageCardStyles(theme: PluginTheme, compact: boolean) {
     },
     pillAccent: {
       borderColor: `${theme.colors.accent}50`,
-      backgroundColor: `${theme.colors.accent}16`,
+      backgroundColor: pillTint,
     },
     pillSuccess: {
       borderColor: `${theme.colors.statusSuccess}50`,
@@ -160,7 +163,10 @@ export function createMessageCardStyles(theme: PluginTheme, compact: boolean) {
       fontWeight: "600",
     },
     pillTextAccent: {
-      color: theme.colors.accent,
+      color: getAccentTextColor(theme.colors, [
+        theme.colors.surface0,
+        pillTint,
+      ]),
       fontSize: 10.5,
       fontWeight: "700",
     },
@@ -194,7 +200,7 @@ export function createMessageCardStyles(theme: PluginTheme, compact: boolean) {
       lineHeight: BODY_LINE_HEIGHT,
     },
     inlineReferenceLink: {
-      color: theme.colors.accent,
+      color: getAccentTextColor(theme.colors, [theme.colors.surface0]),
       fontWeight: "700",
       textDecorationLine: "underline",
     },

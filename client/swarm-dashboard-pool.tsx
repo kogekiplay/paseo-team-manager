@@ -24,6 +24,7 @@ import {
   type SwarmTaskSettlement,
 } from "../shared/swarm-mode.ts";
 import { MAX_SWARM_CONTRACT_CHARS } from "../shared/swarm-plan.ts";
+import { getAccentTextColor, getMarkedTextStyle } from "./accent-text.ts";
 import type { SwarmPoolWriteResult } from "./swarm-activity-store.ts";
 import {
   resolveBoardParticipantDisplay,
@@ -312,6 +313,8 @@ function buildPoolTaskSpecs(
 type PoolFormStyles = ReturnType<typeof createPoolFormStyles>;
 
 function createPoolFormStyles({ colors }: PluginTheme) {
+  const selectedTint = `${colors.accent}20`;
+
   return StyleSheet.create({
     panel: {
       gap: 10,
@@ -407,15 +410,21 @@ function createPoolFormStyles({ colors }: PluginTheme) {
     },
     choiceSelected: {
       borderColor: colors.accent,
-      backgroundColor: `${colors.accent}20`,
+      backgroundColor: selectedTint,
     },
     choiceText: {
       color: colors.foregroundMuted,
       fontSize: 11,
       fontWeight: "600",
     },
-    choiceTextSelected: {
-      color: colors.accent,
+    choiceTextSelected: getMarkedTextStyle(
+      colors,
+      "bold",
+      [colors.surface0, selectedTint],
+      [colors.surface1, selectedTint],
+    ),
+    taskLinkText: {
+      color: getAccentTextColor(colors, [colors.surface0]),
     },
     actions: {
       flexDirection: "row",
@@ -1176,7 +1185,7 @@ const PoolApprovals = memo(function PoolApprovals({
                   size={11}
                   color={theme.colors.accent}
                 />
-                <Text style={[styles.choiceText, styles.choiceTextSelected]}>
+                <Text style={[styles.choiceText, styles.taskLinkText]}>
                   {task.taskId}
                 </Text>
               </Pressable>

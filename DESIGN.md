@@ -768,6 +768,8 @@ v0.21.1 新增两项预检。
 
 严格遵守 Paseo 插件跨端规范（仅用 React Native 原语、`theme.colors`、`layout.compact`，无 DOM/HTML/CSS/`onClick`，桌面与移动端均可用，内置中英文 i18n）：
 
+`accent` 用作文字颜色时先经过 `client/accent-text.ts`：它与所在底色的对比度达到 4.5:1 才使用，不够或颜色解析不了时改用 `foreground`，多数深色主题属于后一种。只靠颜色区分的文字（选中项、可点击的人名）这时再加粗或加下划线。图标、边框和底色仍用 `accent`。跳转后短暂高亮的卡片底色不计入。
+
 1. **Composer 控件 (`client.addComposerItem`)**：
    - 在 `new-workspace`、`draft` 和 `agent` 的输入框工具栏显示紧凑的 **团队模式选择/开关**（例如 `Select`：`关闭` / 各个团队模板，或一键 `Toggle`），直接读写 `composer.agent.metadata["paseo-team-manager.enabled"]` 与 `["paseo-team-manager.presetId"]`。
    - 新开对话时默认按设置自动生效，用户也可在发消息前一键切换模板或临时关闭（比如在 Downloads 随手聊个问题时顺手关掉）。

@@ -74,6 +74,7 @@ import {
   type SwarmMaxDepth,
   type SwarmProviderPolicy,
 } from "../shared/swarm-mode.ts";
+import { getAccentTextColor } from "./accent-text.ts";
 import { messages } from "./messages.ts";
 import {
   notifySessionStateRefresh,
@@ -3597,7 +3598,7 @@ function TeamPanelView({
           fontWeight: "600",
         },
         pillTextAccent: {
-          color: theme.colors.accent,
+          color: getAccentTextColor(theme.colors, [theme.colors.surface2]),
           fontSize: 11.5,
           fontWeight: "600",
         },
@@ -3759,7 +3760,7 @@ function TeamPanelView({
           fontWeight: "600",
         },
         roleGroupMetaAccent: {
-          color: theme.colors.accent,
+          color: getAccentTextColor(theme.colors, [theme.colors.surface0]),
           fontSize: 12,
           fontWeight: "600",
         },

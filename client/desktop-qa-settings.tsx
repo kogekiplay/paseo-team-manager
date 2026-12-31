@@ -52,6 +52,7 @@ import type {
   ModelHealth,
   ModelHealthState,
 } from "../shared/freefall-model-health.ts";
+import { getAccentTextColor } from "./accent-text.ts";
 import { messages } from "./messages.ts";
 
 export type DesktopQaNumericField =
@@ -1411,7 +1412,7 @@ export function DesktopQaSettingsSection({
           fontWeight: "600",
         },
         pillTextAccent: {
-          color: theme.colors.accent,
+          color: getAccentTextColor(theme.colors, [theme.colors.surface0]),
           fontWeight: "600",
         },
         numericGrid: {
@@ -1548,7 +1549,7 @@ export function DesktopQaSettingsSection({
           fontWeight: "500",
         },
         providerChipTextActive: {
-          color: theme.colors.accent,
+          color: getAccentTextColor(theme.colors, [theme.colors.surface0]),
           fontWeight: "600",
         },
         calloutBox: {

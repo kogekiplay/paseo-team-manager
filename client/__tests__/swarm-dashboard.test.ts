@@ -3140,17 +3140,17 @@ describe("v0.22.0 W4C: worker pool on the four pages", () => {
       makeTask({ taskId: `p-${priority}`, priority }),
     );
     const ui = await openPoolDashboard({ board: { tasks } });
-    const muted = "#999";
-    const accent = "#3b82f6";
-    const warning = "#f59e0b";
-    const danger = "#ef4444";
+    // Of the border, since text has the normal color where the accent can't be read.
+    const muted = "#333";
+    const accent = "#3b82f648";
+    const warning = "#f59e0b48";
+    const danger = "#ef444448";
     assert.deepEqual(
       tasks.map(({ taskId }) => {
         const badge = ui.get(`swarm-task-priority-${taskId}`);
-        const [label] = badge.children as DashVNode[];
         return [
-          collectDashText(label),
-          flattenDashStyle(label.props.style).color,
+          collectDashText(badge),
+          flattenDashStyle(badge.props.style).borderColor,
         ];
       }),
       [

@@ -9,6 +9,7 @@ import type {
   SwarmBriefSummary,
   WorkspaceSwarmTaskSummary,
 } from "../shared/contracts.ts";
+import { getToneTextColor } from "./accent-text.ts";
 import {
   groupDashboardTasks,
   IDLE_SWARM_POOL_DETAIL,
@@ -233,6 +234,11 @@ const SwarmTaskCard = memo(function SwarmTaskCard({
 }: SwarmTaskCardProps) {
   const { t } = useTranslation(swarmMessages);
   const statusColor = getTaskStatusColor(task.status, theme.colors);
+  const statusTint = `${statusColor}18`;
+  const statusTextColor = getToneTextColor(theme.colors, statusColor, [
+    theme.colors.surface0,
+    statusTint,
+  ]);
   const poolCard = hasPool ? buildSwarmTaskCardModel(task) : null;
 
   return (
@@ -253,11 +259,11 @@ const SwarmTaskCard = memo(function SwarmTaskCard({
               styles.pill,
               {
                 borderColor: `${statusColor}55`,
-                backgroundColor: `${statusColor}18`,
+                backgroundColor: statusTint,
               },
             ]}
           >
-            <Text style={[styles.pillTextMuted, { color: statusColor }]}>
+            <Text style={[styles.pillTextMuted, { color: statusTextColor }]}>
               {t(SWARM_TASK_STATUS_LABEL_KEYS[task.status])}
             </Text>
           </View>
@@ -703,7 +709,9 @@ export const SwarmTaskBoard = memo(function SwarmTaskBoard({
               ]}
             >
               <Text
-                style={active ? styles.pillTextAccent : styles.pillTextMuted}
+                style={
+                  active ? styles.filterPillTextActive : styles.pillTextMuted
+                }
               >
                 {item.label}
               </Text>

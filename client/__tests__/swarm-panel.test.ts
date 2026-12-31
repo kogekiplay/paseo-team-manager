@@ -26,6 +26,7 @@ import type {
 import * as iconModule from "../../shared/icon.ts";
 import * as policyModule from "../../shared/policy.ts";
 import * as settingsModule from "../../shared/settings.ts";
+import * as accentTextModule from "../accent-text.ts";
 import * as settingsLayoutModelModule from "../settings-layout-model.ts";
 import {
   buildSwarmHierarchyTree,
@@ -1634,6 +1635,9 @@ describe("v0.17.0 Wave 3C SwarmPanelSection & SwarmLiveUpdatesBridge logic", () 
         if (specifier === "../shared/contracts.ts") {
           return contractsModule;
         }
+        if (specifier === "./accent-text.ts") {
+          return accentTextModule;
+        }
         if (specifier === "./messages.ts") {
           return { messages: { message: (key: string) => key } };
         }
@@ -1789,10 +1793,10 @@ describe("v0.17.0 Wave 3C SwarmPanelSection & SwarmLiveUpdatesBridge logic", () 
           border: "#333333",
           foreground: "#ffffff",
           foregroundMuted: "#aaaaaa",
-          primary: "#3b82f6",
-          success: "#22c55e",
-          warning: "#eab308",
-          danger: "#ef4444",
+          accent: "#3b82f6",
+          statusSuccess: "#22c55e",
+          statusWarning: "#eab308",
+          statusDanger: "#ef4444",
         },
       };
 
@@ -4098,6 +4102,7 @@ function loadView<Module>(
       useToast: () => ({ show: () => {} }),
     },
     "../shared/contracts.ts": contractsModule,
+    "./accent-text.ts": accentTextModule,
     "./messages.ts": VIEW_WORDING[locale],
     "./model-spec-pills.tsx": {
       getSwarmBadgePalette: getPalette,

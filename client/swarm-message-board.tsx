@@ -23,6 +23,7 @@ import type {
   SwarmRoleKind,
   WorkspaceSwarmMessageSummary,
 } from "../shared/contracts.ts";
+import { getAccentTextColor } from "./accent-text.ts";
 import { compareBy, compareProps } from "./stable-data.ts";
 import { useStableCallback, useStableMemo } from "./stable-hooks.ts";
 import {
@@ -338,6 +339,11 @@ function isAgentNavigable(
 }
 
 function createStyles(theme: PluginTheme, compact: boolean) {
+  const selectedTint = `${theme.colors.accent}1C`;
+  const bannerTint = `${theme.colors.accent}14`;
+  const warningTint = `${theme.colors.statusWarning}14`;
+  const buttonTint = `${theme.colors.accent}1A`;
+
   return StyleSheet.create({
     root: {
       flex: 1,
@@ -404,7 +410,7 @@ function createStyles(theme: PluginTheme, compact: boolean) {
     },
     filterPillActive: {
       borderColor: `${theme.colors.accent}70`,
-      backgroundColor: `${theme.colors.accent}1C`,
+      backgroundColor: selectedTint,
     },
     filterPillText: {
       color: theme.colors.foregroundMuted,
@@ -412,7 +418,10 @@ function createStyles(theme: PluginTheme, compact: boolean) {
       fontWeight: "600",
     },
     filterPillTextActive: {
-      color: theme.colors.accent,
+      color: getAccentTextColor(theme.colors, [
+        theme.colors.surface1,
+        selectedTint,
+      ]),
       fontSize: 11,
       fontWeight: "700",
     },
@@ -460,10 +469,13 @@ function createStyles(theme: PluginTheme, compact: boolean) {
       borderRadius: 999,
       borderWidth: 1,
       borderColor: `${theme.colors.accent}55`,
-      backgroundColor: `${theme.colors.accent}14`,
+      backgroundColor: bannerTint,
     },
     activeChipText: {
-      color: theme.colors.accent,
+      color: getAccentTextColor(theme.colors, [
+        theme.colors.surface1,
+        bannerTint,
+      ]),
       fontSize: 10.5,
       fontWeight: "600",
     },
@@ -498,11 +510,11 @@ function createStyles(theme: PluginTheme, compact: boolean) {
     },
     noticeBannerAccent: {
       borderColor: `${theme.colors.accent}55`,
-      backgroundColor: `${theme.colors.accent}14`,
+      backgroundColor: bannerTint,
     },
     noticeBannerWarning: {
       borderColor: `${theme.colors.statusWarning}55`,
-      backgroundColor: `${theme.colors.statusWarning}14`,
+      backgroundColor: warningTint,
     },
     noticeContentRow: {
       flexDirection: "row",
@@ -528,10 +540,15 @@ function createStyles(theme: PluginTheme, compact: boolean) {
       borderRadius: 999,
       borderWidth: 1,
       borderColor: `${theme.colors.accent}60`,
-      backgroundColor: `${theme.colors.accent}1A`,
+      backgroundColor: buttonTint,
     },
     bannerActionText: {
-      color: theme.colors.accent,
+      color: getAccentTextColor(
+        theme.colors,
+        [theme.colors.surface0, bannerTint, buttonTint],
+        [theme.colors.surface0, warningTint, buttonTint],
+        [theme.colors.surface1, buttonTint],
+      ),
       fontSize: 11,
       fontWeight: "700",
     },
@@ -583,7 +600,7 @@ function createStyles(theme: PluginTheme, compact: boolean) {
       backgroundColor: theme.colors.surface1,
     },
     olderFooterText: {
-      color: theme.colors.accent,
+      color: getAccentTextColor(theme.colors, [theme.colors.surface1]),
       fontSize: 12,
       fontWeight: "600",
     },

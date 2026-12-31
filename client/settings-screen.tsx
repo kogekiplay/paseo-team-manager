@@ -81,6 +81,7 @@ import {
   resolveSwarmModeState,
   type ResolvedSwarmModeState,
 } from "../shared/swarm-mode.ts";
+import { getAccentTextColor } from "./accent-text.ts";
 import {
   classifyDesktopQaRefreshFeedback,
   DesktopQaSettingsSection,
@@ -2933,7 +2934,7 @@ function ReadyTeamSettingsContent({
           borderColor: theme.colors.accent,
         },
         accentBadgeText: {
-          color: theme.colors.accent,
+          color: getAccentTextColor(theme.colors, [theme.colors.surface2]),
           fontSize: 11,
           fontWeight: "600",
         },

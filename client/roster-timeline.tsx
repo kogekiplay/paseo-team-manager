@@ -21,6 +21,7 @@ import {
   formatProviderModel,
   getMemberMaxConcurrency,
 } from "../shared/settings.ts";
+import { getToneTextColor } from "./accent-text.ts";
 import { messages } from "./messages.ts";
 import {
   getParallelBadgePalette,
@@ -485,7 +486,11 @@ export function TeamRosterTimelineCard({
     return t("rosterTimeline.viewRosterHint");
   }, [headerState, t]);
 
-  const headerSummaryColor = theme.colors[getHeaderSummaryTone(headerState)];
+  const headerSummaryColor = getToneTextColor(
+    theme.colors,
+    theme.colors[getHeaderSummaryTone(headerState)],
+    [theme.colors.surface1],
+  );
   const headerIconColor =
     headerState.kind === "failed"
       ? theme.colors.statusDanger
@@ -782,7 +787,18 @@ export function TeamRosterTimelineCard({
         },
       ]}
     >
-      <Text style={[styles.pillText, { color }]}>{label}</Text>
+      <Text
+        style={[
+          styles.pillText,
+          {
+            color: getToneTextColor(theme.colors, color, [
+              backgroundColor ?? theme.colors.surface1,
+            ]),
+          },
+        ]}
+      >
+        {label}
+      </Text>
     </View>
   );
 
