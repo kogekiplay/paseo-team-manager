@@ -1966,6 +1966,7 @@ export function SwarmDashboardPanel({
     allEvents: events,
     tasks: board?.tasks,
     pool,
+    recentMessages: board?.recentMessages,
     totalEventCount: events.length,
     filter: activity.filter,
     evictedThroughSeq: activity.evictedThroughSeq,

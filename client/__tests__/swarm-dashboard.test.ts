@@ -4584,6 +4584,29 @@ describe("dashboard integration", () => {
     assert.match(textContent(view.tree), /events.peerWakeRoute:.*commander · root.*backend · worker.*events.wakeReason.mention/);
   });
 
+  it("says in the activity feed what a message says and what the watchdog warns about", async () => {
+    const { mount, board, props, addMessage } = dashboardScenario();
+    addMessage({ messageId: "message-1", body: "The API is ready" });
+    board.eventSeq = 3;
+    const flagged = { kind: "watchdog_flagged", warningKind: "progress_stale", severity: "warn" } as const;
+    Object.assign(props.transport, {
+      getEvents: async () => makeEventsOutput({
+        runId: board.runId, revision: 1, eventSeq: 3, nextAfterSeq: 3, nextBeforeSeq: null, hasMore: false,
+        events: [
+          makeEvent(2, { revision: 1, kind: "message_posted", messageId: "message-1", summary: undefined }),
+          makeEvent(3, { revision: 1, ...flagged, summary: undefined }),
+        ],
+      }),
+    });
+    const { tap, view } = mount();
+    await flushDashMicrotasks();
+    await tap("dashboard.tabActivity");
+    const texts = collectNodesByPredicate(view.tree, node => node.type === "Text").map(textContent);
+    for (const text of ["The API is ready", "panel.swarm.warningKinds.progress_stale"]) {
+      assert.equal(texts.filter(shown => shown === text).length, 1, text);
+    }
+  });
+
   it("reports an unsupported directory stream without blocking the board", async () => {
     const { props, mount } = dashboardScenario();
     props.transport.subscribeDirectoryUpdates = () => { throw new Error("unsupported subscription"); };

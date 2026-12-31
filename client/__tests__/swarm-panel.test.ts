@@ -26,6 +26,8 @@ import type {
 import * as iconModule from "../../shared/icon.ts";
 import * as policyModule from "../../shared/policy.ts";
 import * as settingsModule from "../../shared/settings.ts";
+import { SwarmEventKindSchema } from "../../shared/swarm-events.ts";
+import { SwarmWarningKindSchema } from "../../shared/swarm-watchdog.ts";
 import * as accentTextModule from "../accent-text.ts";
 import * as settingsLayoutModelModule from "../settings-layout-model.ts";
 import {
@@ -4934,12 +4936,12 @@ describe("v0.22.0 SwarmEventFeed worker pool activity", () => {
     });
   }
 
-  /** The texts of each event card, newest first. */
-  function readFeed(
+  /** The event cards, newest first. */
+  function renderCards(
     events: readonly SwarmEvent[],
     overrides: Partial<FeedProps> = {},
     locale: ViewLocale = "en",
-  ): ReadonlyArray<readonly string[]> {
+  ): readonly ViewNode[] {
     const { SwarmEventFeed } = loadView<typeof SwarmEventDrawerModule>(
       "swarm-event-drawer.tsx",
       locale,
@@ -4963,8 +4965,12 @@ describe("v0.22.0 SwarmEventFeed worker pool activity", () => {
     });
     return findViewNodes(tree, ({ props }) =>
       String(props.key ?? "").startsWith("ev-"),
-    ).map(readTexts);
+    );
   }
+
+  /** The texts of each event card. */
+  const readFeed = (...args: Parameters<typeof renderCards>) =>
+    renderCards(...args).map(readTexts);
 
   it("words every worker state and claim status in both languages, with or without the pool", () => {
     assert.deepEqual(readFeed([workerEvent(1, "working")], {}, "zh-CN"), [
@@ -5075,6 +5081,8 @@ describe("v0.22.0 SwarmEventFeed worker pool activity", () => {
   it("says that a worker failed to start in place of the error code", () => {
     const failedStart = makeActivity(1, {
       kind: "watchdog_flagged",
+      warningKind: "awaiting_permission",
+      severity: "error",
       workerId: "worker-agent-b1",
       summary: "MODE_CEILING_EXCEEDED backend",
     });
@@ -5086,9 +5094,112 @@ describe("v0.22.0 SwarmEventFeed worker pool activity", () => {
       assert.ok(card!.includes(expected));
       assert.ok(!card!.join("\n").includes("MODE_CEILING_EXCEEDED"));
     }
-    // A stalled task is flagged without a worker.
-    const stalled = makeActivity(2, { kind: "watchdog_flagged", taskId: "api" });
-    assert.ok(!readFeed([stalled])[0]!.includes("A worker failed to start."));
+  });
+
+  it("says what the watchdog warns about in the words of the panel, and colors it by severity", () => {
+    for (const locale of VIEW_LOCALES) {
+      const { messages, swarmMessages } = VIEW_WORDING[locale];
+      for (const warningKind of SwarmWarningKindSchema.options) {
+        // The watchdog names the worker of the claim as well, if there is one.
+        for (const claim of [{}, { claimId: "claim-1", workerId: "worker-agent-b1" }]) {
+          const warning = makeActivity(1, {
+            kind: "watchdog_flagged",
+            warningKind,
+            severity: "warn",
+            taskId: "api",
+            ...claim,
+          });
+          assert.deepEqual(readFeed([warning], {}, locale), [
+            [
+              readWording(swarmMessages, "events.kind.watchdog_flagged"),
+              locale === "en" ? "#1 · rev 1" : "#1 · 版本 1",
+              readWording(messages, `panel.swarm.warningKinds.${warningKind}`),
+              readWording(swarmMessages, "events.taskRefLabel", { taskId: "api" }),
+            ],
+          ]);
+        }
+      }
+    }
+
+    const { statusDanger, statusWarning } = VIEW_THEME.colors;
+    for (const [severity, color] of [
+      ["info", statusWarning],
+      ["warn", statusWarning],
+      ["error", statusDanger],
+    ] as const) {
+      const [card] = renderCards([
+        makeActivity(1, {
+          kind: "watchdog_flagged",
+          warningKind: "suspected_stall",
+          severity,
+        }),
+      ]);
+      const [badge] = findViewNodes(card, ({ type }) => type === "Text");
+      assert.deepEqual([badge!.props.style].flat().at(-1), { color }, severity);
+    }
+  });
+
+  it("shows the first two lines of a message, or why it is hidden, and nothing if it is not a recent one", () => {
+    const post = (seq: number) =>
+      makeActivity(seq, {
+        kind: "message_posted",
+        messageId: `message-${seq}`,
+        actorAgentId: "cmd-1",
+      });
+    const makeMessage = (id: number, body: string): WorkspaceSwarmMessageSummary => ({
+      messageId: `message-${id}`,
+      kind: "finding",
+      fromAgentId: "cmd-1",
+      fromRoleId: "commander",
+      toAgentId: null,
+      toRoleId: null,
+      taskId: null,
+      createdAtMs: 0,
+      body,
+    });
+    const body = "The API is ready.\nThe docs follow.\nTests come last.";
+    const events = [post(1), post(2), post(3)];
+    const recentMessages = [makeMessage(2, "[REDACTED]"), makeMessage(3, body)];
+
+    assert.deepEqual(readFeed(events, { recentMessages }), [
+      ["Message", "#3 · rev 3", "Actor: Commander", body],
+      [
+        "Message",
+        "#2 · rev 2",
+        "Actor: Commander",
+        "Hidden because this message may contain a secret.",
+      ],
+      ["Message", "#1 · rev 1", "Actor: Commander"],
+    ]);
+    assert.deepEqual(readFeed(events, { recentMessages }, "zh-CN"), [
+      ["协作消息", "#3 · 版本 3", "执行者：Commander", body],
+      ["协作消息", "#2 · 版本 2", "执行者：Commander", "这条消息可能含有密钥，正文已隐藏。"],
+      ["协作消息", "#1 · 版本 1", "执行者：Commander"],
+    ]);
+    const [text] = findViewNodes(
+      renderCards(events, { recentMessages })[0],
+      (node) => node.type === "Text" && readPlainText(node) === body,
+    );
+    assert.equal(text!.props.numberOfLines, 2);
+    // Until the board is there, no message is known.
+    for (const overrides of [{}, { recentMessages: null }]) {
+      assert.deepEqual(readFeed([post(3)], overrides), [
+        ["Message", "#3 · rev 3", "Actor: Commander"],
+      ]);
+    }
+  });
+
+  it("writes the type of an event only once, even if there is nothing more to say", () => {
+    for (const locale of VIEW_LOCALES) {
+      for (const kind of SwarmEventKindSchema.options) {
+        const label = readWording(
+          VIEW_WORDING[locale].swarmMessages,
+          `events.kind.${kind}`,
+        );
+        const [card] = readFeed([makeActivity(1, { kind })], {}, locale);
+        assert.deepEqual(card!.filter((text) => text === label), [label]);
+      }
+    }
   });
 
   it("words the status of a task in both languages, and says when it was cancelled", () => {

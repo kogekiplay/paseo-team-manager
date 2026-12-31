@@ -11,6 +11,7 @@ import type {
   SwarmPoolProjection,
   SwarmPoolWorkerSummary,
   SwarmTaskParticipantSummary,
+  WorkspaceSwarmMessageSummary,
   WorkspaceSwarmTaskSummary,
 } from "../shared/contracts.ts";
 import type {
@@ -23,6 +24,7 @@ import {
   getMarkedTextStyle,
   getToneTextColor,
 } from "./accent-text.ts";
+import { messages } from "./messages.ts";
 import { compareBy, compareProps } from "./stable-data.ts";
 import { useStableMemo } from "./stable-hooks.ts";
 import type {
@@ -31,6 +33,7 @@ import type {
 } from "./swarm-activity-store.ts";
 import {
   buildBoardActivityNotes,
+  isRedactedSwarmText,
   type BoardActivityNote,
 } from "./swarm-board-model.ts";
 import {
@@ -72,8 +75,8 @@ function formatEventTimestamp(tsMs: number): string {
   }
 }
 
-function getEventKindTone(
-  kind: SwarmEventKind,
+function getEventTone(
+  { kind, severity }: SwarmEvent,
   colors: PluginTheme["colors"],
 ): string {
   switch (kind) {
@@ -83,6 +86,7 @@ function getEventKindTone(
     case "binding_reverted":
       return colors.statusDanger;
     case "watchdog_flagged":
+      return severity === "error" ? colors.statusDanger : colors.statusWarning;
     case "contract_updated":
     case "reassigned":
       return colors.statusWarning;
@@ -156,7 +160,7 @@ function getParticipantStatusTone(
 
 interface PoolEventText {
   readonly badge: { readonly label: string; readonly color: string } | null;
-  readonly text: string;
+  readonly text: string | null;
 }
 
 export interface SwarmEventFeedProps {
@@ -170,6 +174,8 @@ export interface SwarmEventFeedProps {
   readonly tasks?: readonly WorkspaceSwarmTaskSummary[] | null;
   /** The run's worker pool, from the activity store's snapshot. Names its workers. */
   readonly pool?: SwarmPoolProjection | null;
+  /** The run's newest messages. The event of a message only has its ID. */
+  readonly recentMessages?: readonly WorkspaceSwarmMessageSummary[] | null;
   readonly totalEventCount: number;
   readonly filter: SwarmActivityFilter;
   readonly evictedThroughSeq: number;
@@ -437,6 +443,7 @@ interface SwarmEventItemProps
   readonly styles: ReturnType<typeof createStyles>;
 }
 
+/** All that a card says, except for the text of a message. The feed adds that. */
 const SwarmEventItem = memo(function SwarmEventItem({
   item,
   note,
@@ -447,6 +454,7 @@ const SwarmEventItem = memo(function SwarmEventItem({
   onJumpToTask,
 }: SwarmEventItemProps) {
   const { t } = useTranslation(swarmMessages);
+  const { t: tPanel } = useTranslation(messages);
 
   /**
    * Words a worker pool event. Its `summary` holds an untranslated state, so it is never
@@ -506,12 +514,11 @@ const SwarmEventItem = memo(function SwarmEventItem({
             label: t("pool.workerState.unknown"),
             color: getWorkerStateTone("unknown", theme.colors),
           },
-          text: t("events.kind.worker_changed"),
+          text: null,
         };
       case "participant_changed":
-        return { badge: null, text: t("events.kind.participant_changed") };
       case "pool_changed":
-        return { badge: null, text: t("events.kind.pool_changed") };
+        return { badge: null, text: null };
       default:
         return null;
     }
@@ -521,7 +528,7 @@ const SwarmEventItem = memo(function SwarmEventItem({
   const poolEvent = describePoolEvent();
   const toneColor = peerWake
     ? getPeerWakeDeliveryTone(peerWake.deliveryStatus, theme.colors)
-    : getEventKindTone(item.kind, theme.colors);
+    : getEventTone(item, theme.colors);
   const kindLabel = t(`events.kind.${item.kind}` as never);
   const tsLabel = formatEventTimestamp(item.atMs);
   const actorDisplay = resolveSwarmEventActorDisplay(
@@ -555,26 +562,30 @@ const SwarmEventItem = memo(function SwarmEventItem({
       })
     : null;
 
-  // A worker that fails to start is flagged with an error code.
-  const eventSummary =
-    item.kind === "watchdog_flagged" && item.workerId && item.summary
-      ? t("events.workerStartFailed")
-      : item.summary && describeSwarmTaskNote(item.summary, t);
-  const summaryText = peerWake
-    ? describePeerWakeSummary(peerWake.summary, t)
-    : (poolEvent?.text ??
-      eventSummary ??
-      (item.path
-        ? item.path
-        : item.contractKey
-          ? `${item.contractKey}${item.contractVersion ? ` v${item.contractVersion}` : ""}`
-          : item.toStatus
-            ? [item.fromStatus, item.toStatus]
-                .flatMap((status) =>
-                  status ? t(SWARM_TASK_STATUS_LABEL_KEYS[status]) : [],
-                )
-                .join(" → ")
-            : kindLabel));
+  /** What the event says beyond its kind, if anything. */
+  const describeEvent = (): string | null => {
+    if (peerWake) return describePeerWakeSummary(peerWake.summary, t);
+    if (poolEvent) return poolEvent.text;
+    if (item.kind === "watchdog_flagged") {
+      // A worker that fails to start is flagged with an error code.
+      if (item.workerId && item.summary) return t("events.workerStartFailed");
+      if (item.warningKind) {
+        return tPanel(`panel.swarm.warningKinds.${item.warningKind}`);
+      }
+    }
+    if (item.summary) return describeSwarmTaskNote(item.summary, t);
+    if (item.path) return item.path;
+    if (item.contractKey) {
+      return `${item.contractKey}${item.contractVersion ? ` v${item.contractVersion}` : ""}`;
+    }
+    if (!item.toStatus) return null;
+    return [item.fromStatus, item.toStatus]
+      .flatMap((status) =>
+        status ? t(SWARM_TASK_STATUS_LABEL_KEYS[status]) : [],
+      )
+      .join(" → ");
+  };
+  const summaryText = describeEvent();
 
   /** The text of a badge that is tinted in the color it stands for. */
   const getBadgeTextColor = (tone: string, tint: string) =>
@@ -592,7 +603,7 @@ const SwarmEventItem = memo(function SwarmEventItem({
       item.actorAgentId !== item.ownerAgentId);
 
   return (
-    <View style={styles.itemCard}>
+    <>
       <View style={styles.itemHeader}>
         <View style={styles.itemHeaderLeft}>
           <View
@@ -738,7 +749,7 @@ const SwarmEventItem = memo(function SwarmEventItem({
           </View>
         ) : null}
       </View>
-    </View>
+    </>
   );
 });
 
@@ -760,6 +771,7 @@ export const SwarmEventFeed = memo(function SwarmEventFeed({
   allEvents,
   tasks,
   pool,
+  recentMessages,
   totalEventCount,
   filter,
   evictedThroughSeq,
@@ -807,23 +819,47 @@ export const SwarmEventFeed = memo(function SwarmEventFeed({
     ],
   );
 
+  const bodyByMessageId = useMemo(
+    () =>
+      new Map(recentMessages?.map(({ messageId, body }) => [messageId, body])),
+    [recentMessages],
+  );
+
+  // With each new message, the oldest of the recent ones drops out and its event loses its
+  // text. The feed draws the texts itself, so that the item of that event is not drawn again.
+  const hiddenMessageText = t("board.privateMessagePlaceholder");
   const renderEventItem = useCallback(
-    ({ item }: { readonly item: SwarmEvent }) => (
-      <SwarmEventItem
-        key={getEventKey(item)}
-        item={item}
-        note={activityNotes.get(item.seq)}
-        agentLabelById={agentLabelById}
-        agentDisplayPartsById={agentDisplayPartsById}
-        theme={theme}
-        styles={styles}
-        onJumpToTask={onJumpToTask}
-      />
-    ),
+    ({ item }: { readonly item: SwarmEvent }) => {
+      const body = item.messageId && bodyByMessageId.get(item.messageId);
+      const isRedacted = isRedactedSwarmText(body);
+      return (
+        <View key={getEventKey(item)} style={styles.itemCard}>
+          <SwarmEventItem
+            item={item}
+            note={activityNotes.get(item.seq)}
+            agentLabelById={agentLabelById}
+            agentDisplayPartsById={agentDisplayPartsById}
+            theme={theme}
+            styles={styles}
+            onJumpToTask={onJumpToTask}
+          />
+          {body ? (
+            <Text
+              numberOfLines={2}
+              style={isRedacted ? styles.metaText : styles.summaryText}
+            >
+              {isRedacted ? hiddenMessageText : body}
+            </Text>
+          ) : null}
+        </View>
+      );
+    },
     [
       activityNotes,
       agentDisplayPartsById,
       agentLabelById,
+      bodyByMessageId,
+      hiddenMessageText,
       onJumpToTask,
       styles,
       theme,
