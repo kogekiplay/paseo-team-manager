@@ -19,7 +19,7 @@ export {
 export {
   downgradeTeamSettingsV014ToV013, downgradeTeamSettingsV010ToV090, downgradeTeamSettingsV9ToV8,
 } from "./desktop-qa-settings.ts";
-export const SETTINGS_VERSION = 9;
+export const SETTINGS_VERSION = 10;
 export const SETTINGS_ID = "team";
 export const AUTO_PROVIDER = "auto";
 export const PARENT_AGENT_ID_LABEL = "paseo.parent-agent-id";
@@ -293,6 +293,16 @@ export function applySessionMemberOverridesToPreset(
   };
 }
 
+const v9ReviewPrompts = {
+  reviewer: "按影响程度列出发现，附文件位置、触发条件与建议。保持只读。",
+  advisor: "仅做只读分析与决策建议，绝不编辑、创建或删除任何文件，不编写业务代码。先独立审视问题、约束、备选方案与已排除路径，再给出明确推荐结论、权衡依据与关键风险。",
+};
+
+const v10ReviewPrompts = {
+  reviewer: "保持只读，分两栏报告。「真实路径阻断」须列出正常使用可复现的前置条件、文件位置和影响。「理论边界/可选加固」不得标为阻断。禁止仅因防御性校验更严就提阻断或收紧正常路径。",
+  advisor: "仅做只读分析与决策建议，绝不编辑、创建或删除任何文件，不编写业务代码。独立区分真实风险与理论边界，给出明确推荐、权衡依据与误伤评估，避免为极低概率场景引入过度校验。",
+};
+
 function createDefaultAdvisorMember(maxConcurrency: number): ParsedTeamMember {
   return TeamMemberSchema.parse({
     id: "advisor",
@@ -306,7 +316,7 @@ function createDefaultAdvisorMember(maxConcurrency: number): ParsedTeamMember {
     features: {},
     maxConcurrency,
     responsibilities: "只读提供架构方案、技术取舍、根因定位与独立第二意见，不修改代码。",
-    rolePrompt: "仅做只读分析与决策建议，绝不编辑、创建或删除任何文件，不编写业务代码。先独立审视问题、约束、备选方案与已排除路径，再给出明确推荐结论、权衡依据与关键风险。",
+    rolePrompt: v10ReviewPrompts.advisor,
   });
 }
 
@@ -427,7 +437,7 @@ export function createDefaultPresets(): TeamPreset[] {
         modeId: "",
         features: {},
         responsibilities: "只读审查代码与架构，检查边界条件、回归风险和安全问题。",
-        rolePrompt: "按影响程度列出发现，附文件位置、触发条件与建议。保持只读。",
+        rolePrompt: v10ReviewPrompts.reviewer,
       },
       {
         id: "qa",
@@ -610,9 +620,41 @@ export function migrateV8ToV9(raw: unknown): unknown {
   return { ...values, desktopQA, enableFreefallMcp: enabled };
 }
 
+function replaceReviewDefaults(values: unknown, from: typeof v9ReviewPrompts, to: typeof v9ReviewPrompts) {
+  if (!isSettingsRecord(values) || !Array.isArray(values.presets)) return values;
+  const original = values.presets;
+  const presets = original.map((preset: unknown) => {
+    if (!isSettingsRecord(preset) || !Array.isArray(preset.members)) return preset;
+    const saved = preset.members;
+    const members = saved.map((member: unknown) => {
+      if (!isSettingsRecord(member)) return member;
+      // The role ID is case-insensitive. Even whitespace in the prompt is a user edit.
+      for (const role of ["reviewer", "advisor"] as const) {
+        if (hasRole(member, role) && member.rolePrompt === from[role]) return { ...member, rolePrompt: to[role] };
+      }
+      return member;
+    });
+    return members.every((member, index) => member === saved[index]) ? preset : { ...preset, members };
+  });
+  return presets.every((preset, index) => preset === original[index]) ? values : { ...values, presets };
+}
+
+export function migrateV9ToV10(values: unknown): unknown {
+  return replaceReviewDefaults(values, v9ReviewPrompts, v10ReviewPrompts);
+}
+
+export function downgradeTeamSettingsV10ToV9(raw: unknown): unknown {
+  if (isSettingsRecord(raw) && "version" in raw) {
+    if (raw.version !== 10 || !isSettingsRecord(raw.values)) return raw;
+    return { ...raw, version: 9, values: replaceReviewDefaults(raw.values, v10ReviewPrompts, v9ReviewPrompts) };
+  }
+  return replaceReviewDefaults(raw, v10ReviewPrompts, v9ReviewPrompts);
+}
+
 export function migrateTeamSettings(values: unknown, fromVersion: number): unknown {
   const saved = fromVersion < 8 ? migrateToV8(values, fromVersion) : values;
-  return fromVersion < 9 ? migrateV8ToV9(saved) : promoteDesktopQaOptions(saved);
+  const desktop = fromVersion < 9 ? migrateV8ToV9(saved) : promoteDesktopQaOptions(saved);
+  return fromVersion < 10 ? migrateV9ToV10(desktop) : desktop;
 }
 
 export const teamSettings = defineSettings({

@@ -364,6 +364,7 @@ export function buildCommanderPrompt({
       (swarmMode?.active ? "以最新 team_get_roster 为准。无 Swarm 横幅时，" : "") +
       "单指挥fable、astra（6.0–6.2/未知版）合计并行≤1，用户本轮点名或gpt-6.3-astra起按角色上限",
     "7. 按用户要求team_update_member_model更新/重置覆盖并同步（忙则完成后）重开有效",
+    "审查官与顾问仅可举证建议，无否决权。对阻断与返工提案，指挥须独立对照真实运行路径、宿主事实和产品意图作最终裁决。驳回不可达假设、极低概率竞态或误伤正常使用的过度校验。严宽争议按产品目标权衡，必要时异构复核或请示用户，勿盲从单一模型。",
   );
 
   if (swarmMode?.active) {
@@ -373,7 +374,8 @@ export function buildCommanderPrompt({
         "8. team_swarm_plan用tasks或fanout入池，pool按角色设工人数。任务入队后工人自动续领。" +
         "优先用dependsOn串起实现→复核/测试流水线、跨模块约定发黑板contract，让工人直接对端协作，勿要求「做完回我」替代黑板流转。" +
         `多视角审查/会诊设claimMode=collaborative，限${participants}人，只读共享或各用独立worktree。` +
-        "按settlement选all全员提交、quorum达标或review人工验收。",
+        "按settlement选all全员提交、quorum达标或review人工验收。" +
+        "对propose_tasks和审查阻断先核实真实路径，再决定approve_task或reject_task，禁照单全收。",
       );
     }
     lines.push(
@@ -428,18 +430,24 @@ export function buildSubagentRolePrompt({
   const canSpawnHelpers = swarmContext?.active && swarmContext.roleKind === "lead" &&
     swarmContext.maxDepth === 2 && swarmContext.allowLeadSpawn === true;
   const dispatchStyle = swarmContext?.dispatchStyle ?? DEFAULT_SWARM_DISPATCH_STYLE;
-  const lines = [
+  // Keep the entire role text. Active members need room for board and handoff instructions.
+  const lines = swarmContext?.active ? [
+    `${member.name} ${member.roleId} ${preset.id}，听从指挥。`,
+    ...(cwd ? [`工作目录 \`${cwd}\``] : []),
+    ...[responsibilities, instructions].filter(Boolean),
+  ] : [
     `## 团队子智能体 · ${member.name}（\`${member.roleId}\`）`,
     `${preset.name}（\`${preset.id}\`）成员，听从父会话（指挥）调度。`,
     ...(cwd ? [`工作目录 \`${cwd}\``] : []),
     ...(responsibilities ? ["### 角色职责", responsibilities] : []),
     ...(instructions ? ["### 角色指令", instructions] : []),
-    ...((desktopQA?.enabled ?? enableFreefallMcp)
-      ? desktopRoleInstructions(member.roleId, hostPlatform, desktopQA ?? DEFAULT_DESKTOP_QA_SETTINGS) : []),
-    "### 执行与回报",
   ];
+  if (desktopQA?.enabled ?? enableFreefallMcp) {
+    lines.push(...desktopRoleInstructions(member.roleId, hostPlatform, desktopQA ?? DEFAULT_DESKTOP_QA_SETTINGS));
+  }
   if (!swarmContext?.active) {
     lines.push(
+      "### 执行与回报",
       "- 遵守接口契约和文件边界，扩大范围前向指挥说明依赖与影响。",
       "- 自测或只读验证，记录命令与结果。汇报完成事项、涉及文件、验证结果和待协调项。",
       "- 完成后输出最终汇报并结束本轮，由 Paseo 通知已订阅的指挥，无需另发回执。",
@@ -448,16 +456,17 @@ export function buildSubagentRolePrompt({
     return lines.join("\n");
   }
   lines.push(
-    "- 遵守契约和认领范围，动态写先claim_files，共同任务各交证据；跨模块接口发黑板contract，依赖/联调问题直接黑板mention(@toTaskId/@toRoleId)找对端，非决策阻塞不绕指挥中转。",
-    "- 发现下游复核/缺口按授权用post_tasks（越界propose_tasks），空闲时claim_next。",
+    "- 守契约与认领范围，动态写先claim_files，共同任务各交证据。" +
+      "接口发contract，联调mention(@toTaskId/@toRoleId)直连，仅决策找指挥。",
+    "- 复核/补缺按授权post_tasks，越界propose_tasks。闲时claim_next。",
     canSpawnHelpers
-      ? (dispatchStyle === "aggressive" ? "- 认领后按余量主动拆细，优先fanout，" : "- 认领后按余量拆分独立项，") +
-        `直派≤${DEFAULT_LEAD_MAX_HELPERS}个Helper，仅按非空dispatches手动执行。先结束本轮等回调，收齐后再汇总并提交父任务，免回执。`
+      ? (dispatchStyle === "aggressive" ? "- 按余量主动拆细，优先fanout。" : "- 按余量拆分独立项。") +
+        `直派≤${DEFAULT_LEAD_MAX_HELPERS}个Helper，仅手动执行非空dispatches。结束本轮等回调，收齐汇总提交父任务，免回执。`
       : "- 验证后在黑板evidence记录完成事项、文件、命令与结果及待协调项，无需另向指挥中转汇报。定向推送免回执。",
-    "- done附evidence及next=true，有新单续做，无单或待决策结束本轮，勿反向订阅。",
+    "- done附evidence及next=true，续单即做，无单或待决策结束本轮，勿反向订阅。",
   );
   if (canSpawnHelpers) {
-    lines.push("- team_swarm_board同步任务/契约。用team_swarm_plan，直派勿重复创建或订阅。");
+    lines.push("- team_swarm_board同步任务/契约，team_swarm_plan直派勿重复创建或订阅。");
   } else if (swarmContext.roleKind === "helper") {
     lines.push("- team_swarm_board 更新所领任务，向父 Lead 汇报，严禁再派发子智能体。");
   } else {

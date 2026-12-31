@@ -157,9 +157,11 @@ v0.5.7 的后端、审查和验收角色继续默认使用 Codex 的 `gpt-6.3-as
 | `qa` | 测试与验收 | `auto`，Codex 优先 Astra 6.3 及更新版，其次 Sol | 首选 `xhigh` | 继承默认权限 | 支持时使用 `service_tier: "default"` | 编写单元/集成/E2E 测试、复现 Bug、跑回归验证 |
 | `explorer` | 代码库侦察员 | `auto`，Antigravity 优先 Helium、Argon，再尝试 Claude Haiku，Codex 依次优先 Luna、Terra、Sol、Astra 6.3 及更新版 | `medium` → `low` → `high` | 继承默认权限 | 宿主机自适应 | 代码库检索、依赖梳理、日志定位、文档整理 |
 
+审查官只读检查，分「真实路径阻断」和「理论边界/可选加固」两栏报告。前者要给出正常使用下可复现的前置条件、文件位置和影响。后者供选做，禁止仅为加强防御性校验而阻断或收紧正常路径。顾问只读分析，区分真实风险与理论边界，给出明确推荐、权衡依据以及对正常使用的误伤评估。
+
 3 个按需角色默认关闭。预设用 `enabled` 区分常驻与按需角色，指挥按任务或用户要求调用按需角色。
 
-v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advisor`、`devops`、`reviewer`、`qa`、`explorer` 顺序为 `2/2/2/1/2/3/3`。设置仍为 v9，保留 v6、v8、v9 已保存的 QA 上限。v5 隐式全栈预设迁移后各角色仍为 1。同模型并行使用同一首选模型，候选用于限流、不可用、深度推演或异构会诊。Astra 6.3 及更新版按各角色上限并行。Fable、低于 6.3 或版本不明的 Astra 继续受跨角色软限制，单指挥默认最多同时运行一个高成本实例。用户本轮明确点名时可以并行多个高成本实例，仍受各角色上限约束。
+v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advisor`、`devops`、`reviewer`、`qa`、`explorer` 顺序为 `2/2/2/1/2/3/3`。迁移到 v10 时保留已保存的 QA 上限。v5 隐式全栈预设迁移后各角色仍为 1。同模型并行使用同一首选模型，候选用于限流、不可用、深度推演或异构会诊。Astra 6.3 及更新版按各角色上限并行。Fable、低于 6.3 或版本不明的 Astra 继续受跨角色软限制，单指挥默认最多同时运行一个高成本实例。用户本轮明确点名时可以并行多个高成本实例，仍受各角色上限约束。
 
 ### 4.4 3D 建模团队（`default-3d-modeling`）
 
@@ -194,7 +196,7 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
 ### 5.1 共享契约（`shared/`）
 
 - `shared/settings.ts`：
-  - 使用 `defineSettings`（`scope: "host"`, `version: 9`）和 Zod schema 定义持久化配置。
+  - 使用 `defineSettings`（`scope: "host"`, `version: 10`）和 Zod schema 定义持久化配置。
     - v1 先执行既有的高成本模型迁移，替换为 `auto/gpt-6.2-sol`。
     - v2 → v3 在已保存的 `default-fullstack` 缺少 `advisor` 角色时补齐，优先插在 `frontend` 后，无 `frontend` 时追加到末尾。插入时分配未占用的稳定 ID，设 `maxConcurrency: 1`。
     - v3 → v4 只为缺少 `additionalModels` 的成员补 `[]`。单模型成员沿用 v3 指纹的序列化与哈希格式。
@@ -203,14 +205,15 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
     - v6 → v7 仅在已保存的 `default-fullstack` 缺少 `devops` 和 `ops`（忽略大小写）时补齐 `devops`。优先插在 `advisor` 后，其次在 `frontend` 后，均缺失时追加，并分配未占用的稳定 ID。保留既有成员的配置、并发值、模型池及会话模型覆盖指纹。未保存预设的 v6 设置沿用新的默认预设及其并行度。
     - v7 → v8 在已保存的预设数组末尾追加缺失的 `default-3d-modeling`。按 ID 忽略大小写判重，保留同 ID 的自定义模板。保持 `defaultPresetId`、原预设顺序、成员配置、并发上限、模型池与会话覆盖指纹，保留用户在 v7 删除 `devops` 的选择。
     - v8 → v9 仅迁移桌面设置。`migrateToV8` 只处理低于 v8 的输入，随后 `migrateV8ToV9` 为缺少 `desktopQA` 的设置补齐默认值并继承旧开关。不重建已删除的模板或角色，不改变自定义模型、权限、并发、工作区覆盖和排除目录。v9 及以上继续兼容内联的桌面扩展选项。
-    - v0.20.0 保持 `SETTINGS_VERSION = 9`，已有 v9 配置可直接读取。全局设置 `allowCommanderSessionRename` 默认 `false`，`swarmMode` 默认省略。可选的 `swarmMode.fixedExpiresAt` 在设置和摘要中使用同一时间戳约束。Swarm 生效期间，自动创建成员 `autoDispatch`、成员间自动唤醒 `peerWake` 和强制仅走 Swarm 派发 `enforceSwarmDispatch` 均默认开启。设置层保留字段的缺省态，运行时将缺省解析为 `true`，保留显式 `false`。单独调整开关保留原激活和到期时间。关闭或到期时三项均停用。
+    - v9 → v10 的 `migrateV9ToV10` 逐个检查已保存预设中的 `reviewer` 和 `advisor`。角色 ID 忽略大小写，仅当 `rolePrompt` 与该角色 v9 默认原文逐字相同时替换。保留自定义文本，包括空字符串和首尾空白。更早版本先完成原有迁移。
+    - 全局设置 `allowCommanderSessionRename` 默认 `false`，`swarmMode` 默认省略。可选的 `swarmMode.fixedExpiresAt` 在设置和摘要中使用同一时间戳约束。Swarm 生效期间，自动创建成员 `autoDispatch`、成员间自动唤醒 `peerWake` 和强制仅走 Swarm 派发 `enforceSwarmDispatch` 均默认开启。设置层保留字段的缺省态，运行时将缺省解析为 `true`，保留显式 `false`。单独调整开关保留原激活和到期时间。关闭或到期时三项均停用。
     - v0.20.0 服务端的 `team.workspace_state` 和 `team.preview_prompt` 响应兼容 v0.19.1、v0.19.2 客户端。两者沿用这两个版本的严格嵌套 `SwarmModeSummarySchema`，通过可选顶层布尔字段 `swarmEnforceDispatch` 返回配置偏好，取值为 `configured.enforceSwarmDispatch !== false`。这两个版本的客户端在顶层解析时忽略新增字段。v0.19.0 的严格解码器缺少 v0.19.1 新增的 `swarmMode.fixedExpiresAt` 以及 `swarmBoard` 下的 `agentTitles`、`removedAgentTitleIds`、`agentTitlesAuthoritative`，遇到这些字段会拒绝响应。
     - v0.19.1、v0.19.2 客户端省略 `dashboardVersion` 时，`team.swarm_board_detail` 和 `team.swarm_changes` 在运行中、无运行、到期后 `draining` 三种场景均沿用旧版响应。详情把标题放在严格的 `board` 内，增量把标题放在严格的响应顶层。无运行时两者均返回 `ok: false` 和 `swarm-board-unavailable`，详情的 `board` 为 `null`，增量的 `needsResync` 为 `true`。
     - 成员配置和团队同步指纹均排除这些偏好。`computeSwarmGeneration` 沿用 v0.19.0 的输入编码，仅对 `autoDispatch`、`peerWake` 两个原始开关值分别做 `Boolean` 转换，均为 `false` 时省略尾部，其余组合追加 `[autoDispatch, peerWake]`。续派先校验当前生效配置的指纹。仅在持久化的这两个开关均缺省时，允许使用同一激活窗口、预设、并发、提供方、深度、同步指纹及目录版本重算的旧版空尾指纹。显式切换后若与原运行指纹不符，需重新批准派发。`enforceSwarmDispatch` 在会话打开时独立判断，切换它可沿用当前代次。
     - 更早版本先执行对应的历史迁移。未保存 `presets` 时，v6 和 v7 直接使用 schema 的两套默认值。v6 以前仅将隐式全栈团队的成员并发设为 `1`，新建的 3D 建模团队保留自身并行上限。
     - `enabled`: 全局是否启用团队指挥模式（默认 `true`）
     - `autoApplyToNewTopLevelAgents`: 是否对新开的顶层会话自动注入（默认 `true`）
-    - `autoArchiveStaleSubagents` 控制自动清理，缺省为 `true`。沿用设置版本 9，旧 v9 值通过 schema 补齐，显式 `false` 保留。该字段不参与成员或团队同步指纹。
+    - `autoArchiveStaleSubagents` 控制自动清理，缺省为 `true`。旧配置通过 schema 补齐，显式 `false` 保留。该字段不参与成员或团队同步指纹。
     - `shared/desktop-qa-settings.ts` 导出纯函数 `resolveDesktopQaSettings` 和 `applyDesktopQaPatch`。显式 `desktopQA` 为权威来源，`enableFreefallMcp` 仅作兼容镜像，缺少新对象才读取旧布尔值。解析与写入均同步镜像。开关不参与成员或团队同步指纹。
     - `excludedDirectories`: 排除目录列表（如 `~/Downloads` 默认可配置跳过，避免闲聊目录也被当成开发项目，默认可留空或提供快捷排除提示，按设置开关决定）
     - `defaultPresetId`: 当前默认团队模板 ID
@@ -250,12 +253,13 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
   - 指挥提示词只声明一次 `create_agent` 的标签、标题和任务参数。每个角色保留职责与并行上限。常驻角色的主模型只展示 `provider` 和非空 `settings`。正常匹配的主模型参数完全相同时，后续角色引用首个角色的主模型参数。带候选的角色若仅思考档位有差异，提示词列出首选模型、参数来源及该角色独立的 `thinkingOptionId`。`fallback-host` 始终单独展示替换原因和完整模型参数。候选池和会话覆盖提示按角色展示。
   - 需要发现模型的常驻角色按解析状态（`fallback-caller` 或 `unresolved`）和占位指引分组。同组多个角色共用一条 `list_providers / list_models` 指引，按角色分别选型，非空设置仍随角色展示。单个角色保留状态、原因和占位参数。名册中的 `buildMemberCreateAgentParams` 仍为每个成员生成独立模板。
   - 七条调度规则覆盖宿主工具调用、实时容量、复用与同步、工作区隔离、单向回调、模型成本和覆盖更新。已有子智能体的同步计划保留完整操作参数。`team_get_roster` 继续通过 `buildMemberCreateAgentParams` 返回每个角色的 `provider`、`settings`、`labels` 和 `recommendedTitlePrefix`。
-  - 子智能体保留工作目录、职责和角色指令，集中说明契约与文件边界、验证记录、汇报内容和单向回调。
+  - 所有预设和调度模式都由指挥作最终裁决。审查官与顾问仅可举证建议，无否决权。指挥独立核实阻断和返工提案的真实运行路径、宿主事实与产品意图，驳回不可达假设、极低概率竞态和误伤正常使用的过度校验。严宽争议按产品目标权衡，必要时异构复核或请示用户。工人池开启时，第 8 条要求先核实 `propose_tasks` 与审查阻断，再选 `approve_task` 或 `reject_task`。
+  - 子智能体保留工作目录、职责和角色指令。Swarm 开启时精简通用说明。以测试工作目录 `/tmp/dev/projects/paseo-team-manager` 和默认桌面设置测量，两套内置预设的 14 个角色在两种派发风格下均不超过 590 字符。末行预算为可派发 Lead 62、Helper 48、其他成员 50 字符。
   - Freefall MCP 默认关闭，提示词不含 Freefall 指令。新建全栈预设的 QA 并行数为 3。开启后，指挥在调度规则与补充指令之间收到按宿主机 OS 生成的多路 QA 调度指引。为避免多个会话争抢屏幕焦点，同一目标与授权范围的完整流程只派一个 QA 串行执行。子智能体在“执行与回报”之前按 `resolveFreefallRoleTier(roleId)` 分层注入，角色 ID 去除首尾空白并转小写后精确匹配。
     - `operator` 包括 `qa`、`test`、`tester`、`e2e`、`verify`、`verification`、`gui`、`desktop`、`computer-use`、`automation`。操作共享桌面或用 Freefall 驱动 iOS 模拟器时申请同机桌面锁。macOS Freefall 预检后按策略走批次或一次自主提交，仅允许 `background`，禁止切换 `drive`、逐帧指挥或逐次点击。
     - `observer` 包括 `frontend`、`ui`、`web`、`client`、`mobile`、`ux`、`devops`、`ops`、`sre`、`deploy`、`release`、`infra`。仅用宿主已提供的只读工具观察隔离目标（macOS 用 `freefall_observe` 和 `freefall_decide`），遇活动任务避让，遇无关或隐私画面立即停止且不转发。交互流程交由指挥派发 QA。
     - 其余角色返回 `null`，包括后端、顾问、评审、侦察和所有内置 3D 建模角色，子智能体提示词零额外开销。
-  - v0.19.1 在 Swarm 关闭或到期时沿用原长度预算。开启 Freefall 后 macOS 指挥桌面段上限 1,050，规则 1 上限 190。QA 桌面段仍为八条，上限 3,150。单模型 Astra xhigh 实测 2,100 字符（上限 2,100），max 实测 2,159（上限 2,160）。运维双模型固定增加 117。空目录下 Antigravity 调用方与未指定调用方分别为 1,778 和 1,759（上限 1,900），后端子提示词为 436（上限 500）。名册每个成员增加 `baseMaxConcurrency`，空目录且无子会话时，刷新后调用方为 Codex 的结构化结果为 5,616 字符，Antigravity 为 5,756，均小于 5,900。
+  - 开启 Freefall 后 macOS 指挥桌面段上限 1,050，规则 1 上限 190。QA 桌面段仍为八条，上限 3,150。关闭 Swarm 时单模型 Astra xhigh 实测 2,217 字符（上限 2,220），max 实测 2,276（上限 2,280）。运维双模型固定增加 117。空目录下 Antigravity 调用方与未指定调用方分别为 1,895 和 1,876（上限 1,900），后端子提示词为 436（上限 500）。名册每个成员增加 `baseMaxConcurrency`，空目录且无子会话时，刷新后调用方为 Codex 的结构化结果为 5,616 字符，Antigravity 为 5,756，均小于 5,900。
 
 ### 5.2 服务端（`index.server.ts` + `server/`）
 
@@ -347,7 +351,7 @@ Paseo 0.23.2 没有只载入会话且保留归档状态的接口，因此接受�
 
 **恢复和持久化**。Swarm 保存宿主排队提醒的消息 ID 与撤回记录，通过 `queue.withdraw` 主动清理过期提醒。归档、`drop_task`、黑板读取和冷启动恢复均可触发校验及撤回，未确认的记录保留供重试。撤销后使用原标题重开并省略 `taskId` 时，为新任务分配避撞 ID，按同一操作回放返回原分配结果。Root 存储以单次原子重命名取得写者锁，竞争失败时拒绝写入。私有运行状态上限为 512 KiB（384 KiB 软阈值），完整快照上限为 2 MiB，按 UTF-8 字节计数并在提交前校验。
 
-**升级和离线降级**。保持 `SETTINGS_VERSION = 9`。工人池设置按需解析，池策略代次与原 Swarm 代次分别计算。四份关闭态黄金提示词和两项同步指纹沿用旧版；`team_swarm_plan` 与 `team_swarm_board` 在 draft-7 及 draft 2020-12 均小于 4096 B，分别实测 3994/3999 B 和 3861/3866 B。服务端根据独立的 `poolProjectionVersion: 1` 投影工人池字段和事件。未协商的旧客户端继续接收严格的旧形状，实时增量保留游标推进与重同步语义。
+**升级和离线降级**。当前 `SETTINGS_VERSION = 10`。离线回滚时先用 `downgradeTeamSettingsV10ToV9` 将两个角色逐字匹配的默认指令还原至 v9，保留自定义指令。函数接受裸设置和带版本的封装，后者同时将版本改为 9，供旧版降级函数继续处理。工人池设置按需解析，池策略代次与原 Swarm 代次分别计算。关闭态指挥和两份预设提示词按新审查规则更新基准，后端角色和两项同步指纹沿用原基准。`team_swarm_plan` 与 `team_swarm_board` 在 draft-7 及 draft 2020-12 均小于 4096 B，分别实测 3994/3999 B 和 3861/3866 B。服务端根据独立的 `poolProjectionVersion: 1` 投影工人池字段和事件。未协商的旧客户端继续接收严格的旧形状，实时增量保留游标推进与重同步语义。
 
 降至 v0.21.2 或 v0.21.0 前，结算运行并停止宿主，成套备份设置及所有 Root 快照。使用 `preflightSwarmRootV022ToV021` 按确切目标逐个检查快照。活跃租约、未结算工人、交接、队列撤回、提议或工作树等会阻止转换，v0.21.0 还会拒绝 v0.21.1 的私有扩展。所有快照通过后，用 `downgradeSwarmRootV022ToV021` 将已结算协作成果投影至旧版单负责人结构，用 `downgradeTeamSettingsV022ToV021` 转换设置。按目标版本校验整套文件后离线替换。无法保留交付证据时转换会失败，可在 v0.22 完成结算后重试或恢复配套旧备份。
 
@@ -561,7 +565,7 @@ Swarm 关闭、到期或团队停用时，已有运行进入 `draining`。成员
 
 Swarm 启用后，指挥可随时通过 `team_swarm_plan` 提交任务或 `pool` 并省略 `newRun`，继续收尾中的原运行。服务端在同一份草稿中恢复状态并校验计划，连同派发票据或工人池目标一次写入。校验失败时保留原快照。原样重试按 `operationId` 返回已提交的回执。恢复后按当前设置重新核验宿主和容量，继续派发待办，并通知工作区订阅完整刷新。
 
-已完成运行若仍有中断的权限撤回记录（`retract` 或 `unacked`），设置就绪且首次获得宿主上下文后会调度有界后台清理，插件销毁时立即停止。清理完成且无待收尾运行时，关闭态 Swarm 增量为零工具、零定时器、零提示词。`shared/__tests__/prompt-builder-swarm.test.ts` 校验 v0.19.1 默认指挥提示词（1,839 字符）和后端成员提示词（436 字符）的黄金 SHA-256。
+已完成运行若仍有中断的权限撤回记录（`retract` 或 `unacked`），设置就绪且首次获得宿主上下文后会调度有界后台清理，插件销毁时立即停止。清理完成且无待收尾运行时，关闭态 Swarm 增量为零工具、零定时器、零提示词。`shared/__tests__/prompt-builder-swarm.test.ts` 校验默认指挥提示词（1,956 字符）和后端成员提示词（436 字符）的黄金 SHA-256。省略、关闭与到期三种状态输出逐字一致。
 
 #### v0.20.0 看板只读投影与目录失效
 

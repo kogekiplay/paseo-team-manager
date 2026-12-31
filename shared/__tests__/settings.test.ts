@@ -8,11 +8,70 @@ import {
   computeMemberConfigFingerprint, computeTeamSyncFingerprint, createDefaultPresets, filterActiveSessionMemberOverrides,
   getMemberMaxConcurrency, MAX_MEMBER_CONCURRENCY, migrateTeamSettings, migrateToV8, parseTeamSettings, TeamMemberSchema, TeamPresetSchema,
   teamSettings, teamSettingsSchema, SETTINGS_VERSION, downgradeTeamSettingsV010ToV090, downgradeTeamSettingsV020ToV019,
+  downgradeTeamSettingsV10ToV9, migrateV9ToV10,
   type SessionMemberOverridesMap,
 } from "../settings.ts";
 
 const [preset, modelingPreset] = createDefaultPresets();
 const [backend, frontend, advisor, devops, reviewer] = preset.members;
+
+const v9Reviewer = "按影响程度列出发现，附文件位置、触发条件与建议。保持只读。";
+const v9Advisor = "仅做只读分析与决策建议，绝不编辑、创建或删除任何文件，不编写业务代码。先独立审视问题、约束、备选方案与已排除路径，再给出明确推荐结论、权衡依据与关键风险。";
+
+test("review governance defaults separate reproducible blockers from optional hardening", () => {
+  assert.match(reviewer.rolePrompt, /只读.*真实路径阻断.*正常使用.*复现.*前置条件.*文件位置.*影响/);
+  assert.match(reviewer.rolePrompt, /理论边界\/可选加固.*不得.*阻断/);
+  assert.match(reviewer.rolePrompt, /禁止.*防御性校验.*阻断.*收紧正常路径/);
+  assert.match(advisor.rolePrompt, /只读分析与决策建议.*绝不编辑、创建或删除任何文件.*不编写业务代码/);
+  assert.match(advisor.rolePrompt, /真实风险.*理论边界.*明确推荐.*权衡依据.*误伤.*极低概率.*过度校验/);
+});
+
+test("review governance migrates only exact v9 role defaults through the host entry point", () => {
+  const members = [
+    { ...reviewer, rolePrompt: v9Reviewer, enabled: true, maxConcurrency: 5 },
+    { ...advisor, rolePrompt: v9Advisor, id: "advisor-2", roleId: "AdViSoR", model: "custom" },
+    { ...backend, rolePrompt: v9Reviewer },
+  ];
+  const saved = { ...parseTeamSettings({}), presets: [{ ...preset, members }, modelingPreset] };
+  const original = structuredClone(saved);
+  const expected = { ...saved, presets: [{ ...preset, members: [
+    { ...members[0], rolePrompt: reviewer.rolePrompt }, { ...members[1], rolePrompt: advisor.rolePrompt }, members[2],
+  ] }, modelingPreset] };
+  assert.deepEqual(migrateV9ToV10(saved), expected);
+  for (const version of [8, 9]) {
+    const migrated = migrateTeamSettings(saved, version);
+    assert.deepEqual(migrated, expected);
+    assert.notEqual(migrated, saved);
+    assert.equal(migrateTeamSettings(migrated, 9), migrated);
+  }
+  assert.deepEqual(saved, original);
+  assert.equal(migrateTeamSettings(saved, 10), saved);
+  assert.equal(migrateTeamSettings(saved, 11), saved);
+  assert.equal(computeTeamSyncFingerprint(saved), computeTeamSyncFingerprint(expected));
+  assert.deepEqual(downgradeTeamSettingsV10ToV9(expected), original);
+  const wrapped = { version: 10, revision: 7, values: expected };
+  const projected = downgradeTeamSettingsV10ToV9(wrapped);
+  assert.deepEqual(projected, { version: 9, revision: 7, values: original });
+  assert.equal(downgradeTeamSettingsV10ToV9(projected), projected);
+  assert.deepEqual(wrapped, { version: 10, revision: 7, values: migrateV9ToV10(original) });
+});
+
+test("review governance preserves customized prompts including whitespace, missing roles and custom teams", () => {
+  for (const rolePrompt of ["", "我自己的审查规则", v9Reviewer + " ", "\n" + v9Advisor]) {
+    const values = { presets: [
+      { ...preset, members: [{ ...reviewer, rolePrompt }, { ...advisor, rolePrompt }] },
+      { id: "custom", members: [{ ...advisor, rolePrompt }, backend] },
+      { id: "empty", members: [] },
+    ] };
+    const original = structuredClone(values);
+    assert.equal(migrateTeamSettings(values, 9), values);
+    assert.equal(downgradeTeamSettingsV10ToV9(values), values);
+    assert.deepEqual(values, original);
+  }
+  for (const raw of [null, 42, [], {}, { presets: null }, { presets: [null, {}, { members: [null] }] }]) {
+    assert.equal(migrateTeamSettings(raw, 9), raw);
+  }
+});
 
 test("v9 Swarm settings accept v0.15 data and exclude provider preferences from sync fingerprints", () => {
   const legacy = parseTeamSettings({ swarmMode: { enabled: true, durationHours: null } });
@@ -26,8 +85,8 @@ test("v9 Swarm settings accept v0.15 data and exclude provider preferences from 
   assert.equal(teamSettingsSchema.safeParse({ swarmMode: { providerPolicy: "unknown" } }).success, false);
 });
 
-test("v9 stores explicit dispatch enforcement and v0.19 rollback strips only that Swarm field", () => {
-  assert.equal(SETTINGS_VERSION, 9);
+test("v10 stores explicit dispatch enforcement and v0.19 rollback strips only that Swarm field", () => {
+  assert.equal(SETTINGS_VERSION, 10);
   const swarmMode = { enabled: true, autoDispatch: false, peerWake: true, fixedExpiresAt: 100 };
   const legacy = parseTeamSettings({ swarmMode });
   assert.equal(Object.hasOwn(legacy.swarmMode!, "enforceSwarmDispatch"), false);
@@ -56,7 +115,7 @@ test("v9 stores explicit dispatch enforcement and v0.19 rollback strips only tha
 test("existing v9 settings gain automatic archiving without invalidating either sync fingerprint", () => {
   const { autoArchiveStaleSubagents, ...legacy } = parseTeamSettings({});
   assert.equal(autoArchiveStaleSubagents, true);
-  assert.equal(teamSettings.version, 9);
+  assert.equal(teamSettings.version, 10);
   const current = parseTeamSettings(migrateTeamSettings(legacy, 9));
   assert.deepEqual(current, { ...legacy, autoArchiveStaleSubagents: true });
   const disabled = parseTeamSettings({ ...legacy, autoArchiveStaleSubagents: false });
@@ -223,8 +282,8 @@ test("capacity changes the team sync fingerprint and preserves model fingerprint
   }
 });
 
-test("v9 preserves the v1–7 pipeline and projects custom v8 values and envelopes without restoring deleted roles", () => {
-  assert.equal(teamSettings.version, 9);
+test("v10 preserves the v1–7 pipeline and projects custom v8 values and envelopes without restoring deleted roles", () => {
+  assert.equal(teamSettings.version, 10);
   for (let version = 1; version < 8; version++) {
     const old = { presets: [preset], enableFreefallMcp: true };
     const migrated = migrateTeamSettings(old, version);
@@ -276,7 +335,7 @@ test("desktopQA is authoritative and patches never reset unrelated policy or tea
 
 test("v0.10 policy resolves 21 defaults without expanding the frozen v0.9 desktopQA wire object", () => {
   const current = parseTeamSettings({});
-  assert.equal(SETTINGS_VERSION, 9);
+  assert.equal(SETTINGS_VERSION, 10);
   assert.equal(current.desktopQAOptions, undefined);
   assert.deepEqual(resolveDesktopQaSettings(current), {
     enabled: false, strategy: "hybrid", mode: "background", preferPrivateMode: true, preferAccessibility: true,

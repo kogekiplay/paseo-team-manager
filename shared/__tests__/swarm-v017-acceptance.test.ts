@@ -101,8 +101,8 @@ function runningBoard(tasks = [api]) {
   }));
 }
 
-test("v0.17 rollback removes only swarmMode.maxDepth and preserves v9 sync and disabled prompt bytes", () => {
-  assert.equal(SETTINGS_VERSION, 9);
+test("v0.17 rollback removes only swarmMode.maxDepth and preserves sync and disabled prompt bytes", () => {
+  assert.equal(SETTINGS_VERSION, 10);
   const legacyMode = buildSwarmModeTogglePatch(undefined, true, {
     nowMs, providers: ["codex"], providerPolicy: "override", concurrencyMode: "target", targetConcurrency: 128,
   });
@@ -126,8 +126,8 @@ test("v0.17 rollback removes only swarmMode.maxDepth and preserves v9 sync and d
       "4cd4b66b2a112c85b65c18c58a0f34680d79c391289c8d08904991ee39c92202");
     const swarmMode = resolveSwarmModeState(buildSwarmModeTogglePatch(settings.swarmMode, false), nowMs);
     const prompt = buildCommanderPrompt({ preset, hostPlatform: "darwin", swarmMode });
-    assert.equal(prompt.length, 1839);
-    assert.equal(sha256(prompt), "0b9fd6354278a11ae0f5bc33b29d76ec9e26ab40bfb91adcba719357714f9820");
+    assert.equal(prompt.length, 1956);
+    assert.equal(sha256(prompt), "84001f725ff5edaaa767c424a7b1bb81fcc0df5f6faf8680c08d6185949b4bc7");
   }
 });
 
@@ -573,7 +573,6 @@ test("Commander and backend collaboration text fits the budgets and matches effe
   }
 
   const role = { ...options, member: backend, cwd: "/tmp/dev/projects/paseo-team-manager" };
-  const base = buildSubagentRolePrompt(role);
   for (const [roleKind, maxDepth, allowLeadSpawn, expectedSpawn, budget] of [
     ["lead", 2, true, true, 62],
     ["lead", 2, false, false, 50],
@@ -590,11 +589,11 @@ test("Commander and backend collaboration text fits the budgets and matches effe
     const prompt = buildSubagentRolePrompt({ ...role, swarmContext: { ...context, active: swarm.active } });
     const lines = prompt.split("\n");
     const guidance = lines.at(-1)!;
-    assert.equal(lines.length, base.split("\n").length + 1);
+    assert.equal(lines.length, 9);
     assert.ok(prompt.length <= 590 && guidance.length <= budget, JSON.stringify(context));
     assert.match(guidance, /team_swarm_board/);
     if (capabilities.canSpawnHelpers) {
-      assert.match(prompt, /直派≤8个Helper.*先结束本轮.*回调.*收齐.*汇总.*提交父任务.*免回执/);
+      assert.match(prompt, /直派≤8个Helper.*结束本轮.*回调.*收齐.*汇总.*提交父任务.*免回执/);
       assert.match(guidance, /同步任务\/契约.*team_swarm_plan.*直派勿重复创建或订阅/);
     } else {
       assert.doesNotMatch(prompt, /team_swarm_plan|create_agent|直派≤/);

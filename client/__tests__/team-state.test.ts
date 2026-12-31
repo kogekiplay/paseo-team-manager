@@ -4257,7 +4257,7 @@ describe("v0.11.0 Wave 2B layout, tab, and commander auto-rename view-model help
   });
 
   it("validates global allowCommanderSessionRename default, schema parsing, and unchanged sync fingerprint (v0.11.1)", () => {
-    assert.equal(SETTINGS_VERSION, 9);
+    assert.equal(SETTINGS_VERSION, 10);
     assert.equal(DEFAULT_TEAM_SETTINGS.allowCommanderSessionRename, false);
 
     const parsedDefault = teamSettingsSchema.parse(DEFAULT_TEAM_SETTINGS);
