@@ -7,6 +7,7 @@ import {
   DesktopQaObservedTasksSchema, DesktopQaPreflightSchema, DesktopQaReportSchema, DesktopQaRetrySchema,
   DesktopQaScenarioSchema, FreefallCapabilitiesSchema, resolveFreefallRoleTier, validateDesktopQaPreflight,
 } from "../shared/freefall-qa.ts";
+import { hasLocalParent } from "./agent-message-queue.ts";
 import { isActiveCommander } from "./tools.ts";
 import { resolveSessionIdentity, resolveEffectiveTeamConfig } from "../shared/policy.ts";
 import { METADATA_KEYS, type TeamSettingsValues } from "../shared/settings.ts";
@@ -299,6 +300,7 @@ export function createDesktopQaLockTool(getSettings: () => TeamSettingsValues, h
         // the live parent but must never supply a missing parent signal.
         const member = resolveSessionIdentity(snapshot);
         if (member.kind !== "team-member" || !member.parentAgentId || member.parentAgentId !== agent.parentAgentId ||
+            !hasLocalParent(paseo, member, member.parentAgentId) ||
             !member.roleId || member.roleSource === "title" || resolveFreefallRoleTier(member.roleId) !== "operator") return null;
         return member;
       };
@@ -307,14 +309,19 @@ export function createDesktopQaLockTool(getSettings: () => TeamSettingsValues, h
       const { parentAgentId } = member;
       const parentGenBefore = getSessionConfigGeneration(parentAgentId);
       const parent = await Promise.resolve().then(() => paseo.agents.ref(parentAgentId).refresh()).catch(() => null);
-      if (parent?.agent?.id !== parentAgentId || !isActiveCommander(parent.agent)) return denied("desktop-qa-disabled");
+      const commander = parent?.agent;
+      if (commander?.id !== parentAgentId || commander.archivedAt || ("archived" in commander && commander.archived)) {
+        return denied("desktop-qa-disabled");
+      }
+      const authorized = commander.status === "closed" ? resolveSessionIdentity(commander).isCommander : isActiveCommander(commander);
+      if (!authorized) return denied("desktop-qa-disabled");
       const latest = await refresh().catch(() => null);
       const confirmed = liveOperator(latest);
       if (!confirmed || confirmed.roleId !== member.roleId || confirmed.roleSource !== member.roleSource ||
           confirmed.parentAgentId !== parentAgentId || current.workspaceId !== latest?.workspaceId) return denied("operator-required");
       // A mode write during the second operator refresh invalidates the parent snapshot.
       if (getSessionConfigGeneration(parentAgentId) !== parentGenBefore || !enabled() ||
-          !resolveEffectiveTeamConfig({ ...parent.agent, settings: getSettings(), homeDir }).enabled) {
+          !resolveEffectiveTeamConfig({ ...commander, settings: getSettings(), homeDir }).enabled) {
         return denied("desktop-qa-disabled");
       }
       if (signal?.aborted || turn !== coordinator.currentTurn(ownerAgentId)) return denied("turn-ended");

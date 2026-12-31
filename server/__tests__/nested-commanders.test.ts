@@ -197,6 +197,10 @@ test("A → B → C isolates roster capacity, drift, member overrides and worksp
   const view = async (id: string, parent: string | null) => (await roster.execute({}, f.context(id, parent))).structuredContent;
   assert.partialDeepStrictEqual(await view("A", null), { agents: [], presetId: base.id });
   assert.partialDeepStrictEqual(await view("B", "A"), { agents: [{ agentId: "C" }], members: [{ idleCount: 1 }], presetId: "second" });
+  a.status = "closed";
+  assert.partialDeepStrictEqual(await view("B", "A"), { agents: [{ agentId: "C" }], presetId: "second" });
+  assert.deepEqual(f.reloaded, []);
+  a.status = "idle";
   assert.equal((await roster.execute({}, f.context("C", "B"))).isError, true);
   assert.equal(await resolveAgentLiveRosterSnapshot(f.paseo, "C", settings, home, []), null);
   const { resolved } = resolvePresetMembers(alternate, [], "codex");
@@ -300,7 +304,12 @@ test("desktop QA revalidates the direct nested commander on each action and stil
   }
   b.labels = nested("A");
   b.status = "closed";
+  const resumed = await call(acquire);
+  assert.equal(resumed.status, "held");
+  assert.equal((await call({ action: "release", leaseToken: resumed.leaseToken })).status, "released");
+  b.archivedAt = "2026-01-01";
   assert.equal((await call(acquire)).status, "blocked");
+  b.archivedAt = null;
   b.status = "idle";
   c.labels = child("B");
   c.title = "[qa]";

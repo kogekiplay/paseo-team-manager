@@ -387,7 +387,7 @@ async function completeChain(
       agents.set(id, record);
     }
     const identity = resolveSessionIdentity(record);
-    if (record.status === "closed" && !(depth ? inspectSleepingAncestors : allowClosedRootRead && identity.isCommander)) return;
+    if (record.status === "closed" && !inspectSleepingAncestors && !(depth === 0 && allowClosedRootRead && identity.isCommander)) return;
     if (record.archived || record.archivedAt || record.background ||
         !identity.parentAgentId || identity.kind === "conflict" ||
         hasForeignParent(record, localServerId)) return;

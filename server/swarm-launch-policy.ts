@@ -212,14 +212,16 @@ interface Principal {
 }
 
 async function refreshPrincipal(
-  paseo: HostPaseoApi, input: SwarmLaunchPolicyInput, id: string,
+  paseo: HostPaseoApi, input: SwarmLaunchPolicyInput, id: string, purpose: "launch" | "resume",
 ): Promise<Principal | Denial> {
   const ref = paseo.agents.ref(id);
   const timeout = Math.min(3000, (input.deadlineMs ?? Infinity) - Date.now());
   const agent: Snapshot | undefined = (await boundedRead(() => ref.refresh(), input.signal, timeout))?.agent;
+  const sleeping = purpose === "resume" && agent?.status === "closed";
   if (!agent || agent.id !== id || ref.address.serverId !== input.serverId ||
       !agent.workspaceId?.trim() || !isAbsolute(agent.cwd) || agent.archivedAt || agent.background ||
-      agent.status === "closed" || agent.providerUnavailable || !agent.provider?.trim() || agent.provider.includes("/") ||
+      ("archived" in agent && agent.archived) || String(agent.status) === "archived" || (agent.status === "closed" && !sleeping) ||
+      agent.providerUnavailable || !agent.provider?.trim() || agent.provider.includes("/") ||
       !agent.model?.trim() || (agent.options != null && (typeof agent.options !== "object" || Array.isArray(agent.options))) ||
       !Array.isArray(agent.availableModes) || (agent.currentModeId !== null &&
         (!agent.currentModeId?.trim() || agent.availableModes.filter(m => m.id === agent.currentModeId).length !== 1)) ||
@@ -228,19 +230,22 @@ async function refreshPrincipal(
     return deny("CALLER_UNVERIFIED", "The live caller identity, placement or mode could not be verified.");
   }
   const capabilities = input.getAgentCapabilities?.(id);
-  if (capabilities?.tools !== true || agent.capabilities?.supportsToolInvocations === false ||
-      !Array.isArray(capabilities.disabledTools) ||
+  // A closed session has lost its open-hook capabilities. Its existing child
+  // can resume against the saved digest, subject to every explicit restriction.
+  const missingDuringSleep = sleeping && !capabilities;
+  if ((!missingDuringSleep && (capabilities?.tools !== true || !Array.isArray(capabilities.disabledTools))) ||
+      agent.capabilities?.supportsToolInvocations === false ||
       (agent.disabledTools != null && !Array.isArray(agent.disabledTools))) {
     return deny("TOOL_DISABLED", "The session tool policy is unavailable.");
   }
-  const disabled = new Set([...capabilities.disabledTools, ...(agent.disabledTools ?? [])]);
+  const disabled = new Set([...(capabilities?.disabledTools ?? []), ...(agent.disabledTools ?? [])]);
   if (disabled.has("create_agent") || disabled.has("send_agent_prompt")) {
     return deny("TOOL_DISABLED", "The session cannot create agents and send prompts.");
   }
   // SDK workspace creation cannot pin an equivalent disabled-tool list on the
   // new session. A disabled tool on either principal needs native approval.
   if (disabled.size) return unverified("Cannot enforce the caller's disabled tools on the target.");
-  return { agent: { ...agent, model: agent.model }, workspaceManage: capabilities.workspaceManage === true };
+  return { agent: { ...agent, model: agent.model }, workspaceManage: capabilities?.workspaceManage === true && !sleeping };
 }
 
 type ProbeContext = Pick<SwarmLaunchPolicyInput, "signal" | "deadlineMs"> & { authorizationScope: object };
@@ -308,7 +313,7 @@ function checkCeiling(
 }
 
 export async function evaluateSwarmLaunchPolicy(
-  paseo: HostPaseoApi, input: SwarmLaunchPolicyInput,
+  paseo: HostPaseoApi, input: SwarmLaunchPolicyInput, purpose: "launch" | "resume" = "launch",
 ): Promise<SwarmLaunchDecision> {
   const { serverId, rootCommanderId, callerAgentId, targetWorkspaceId, targetCwd, signal, deadlineMs } = input;
   try {
@@ -322,7 +327,7 @@ export async function evaluateSwarmLaunchPolicy(
     const ids = [...new Set([callerAgentId, rootCommanderId])];
     const principals: Principal[] = [];
     let fallback: Denial | undefined;
-    for (const result of await Promise.all(ids.map(id => refreshPrincipal(paseo, input, id)))) {
+    for (const result of await Promise.all(ids.map(id => refreshPrincipal(paseo, input, id, purpose)))) {
       if (!("allowed" in result)) principals.push(result);
       else if (!result.fallbackToManual) return result;
       else fallback = result;
@@ -449,7 +454,8 @@ export function verifySpawnedAgentAgainstPolicy(
 ): { ok: true } | { ok: false; driftReason: string } {
   const drift = (driftReason: string) => ({ ok: false as const, driftReason });
   const { launchConfig: config, effectiveModeId, effectiveOptions, targetWorkspaceId, parentAgentId } = decision;
-  if (!actual || actual.archivedAt || actual.background || actual.status === "closed" || actual.providerUnavailable ||
+  if (!actual || actual.archivedAt || ("archived" in actual && actual.archived) ||
+      actual.background || actual.status === "closed" || String(actual.status) === "archived" || actual.providerUnavailable ||
       (actual.options !== undefined && (!actual.options || typeof actual.options !== "object" || Array.isArray(actual.options))) ||
       (actual.controls !== undefined && !Array.isArray(actual.controls))) {
     return drift("agent");

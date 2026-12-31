@@ -281,19 +281,22 @@ for (const reason of ["archive", "delete", "unbound", "moved", "asleep"] as cons
   });
 }
 
-for (const reason of ["archive", "delete"] as const) {
-  test("a commander " + reason + "d after the directory was listed is not loaded", async t => {
+for (const reason of ["archive", "delete", "model change", "workspace change"] as const) {
+  test("the binding is rechecked before reload after a directory change: " + reason, async t => {
     const host = await swarmHost(t, { timers: t.mock.timers });
     await host.start();
+    const worker = host.agent();
     await host.close(host.root);
     const { list } = host.paseo.agents;
     t.mock.method(host.paseo.agents, "list", async (...args: Parameters<typeof list>) => {
       const page = await list(...args);
       if (reason === "archive") host.rows.get(host.root.id)!.archivedAt = new Date().toISOString();
-      else host.rows.delete(host.root.id);
+      if (reason === "delete") host.rows.delete(host.root.id);
+      if (reason === "model change") worker.model = "other";
+      if (reason === "workspace change") worker.workspaceId = "other";
       return page;
     }, { times: 1 });
-    assert.partialDeepStrictEqual(await host.board({ action: "read" }, host.agent()), { ok: false, code: "FORBIDDEN_ROLE" });
+    assert.partialDeepStrictEqual(await host.board({ action: "read" }, worker), { ok: false, code: "FORBIDDEN_ROLE" });
     assert.equal(host.calls.get("agents.reload") ?? 0, 0);
   });
 }
