@@ -437,7 +437,8 @@ export function requiresSwarmParentAlert(board: SwarmBoard, task: SwarmTask, cla
 // exiting member already, so use the live directory only for recipients and siblings.
 export function computeSwarmEndedAlerts(input: SwarmEndedInput): SwarmEndedAlert[] {
   const { board, actorAgentId, reservations } = input;
-  if (!input.swarmActive || board.status !== "active" || actorAgentId === board.rootCommanderId) return [];
+  if (board.status === "completed" || (board.status === "active" && !input.swarmActive) ||
+      actorAgentId === board.rootCommanderId) return [];
   const members = swarmRoutingDirectory(input);
   const tasks = new Map(board.tasks.map(task => [task.taskId, task]));
   const remaining = [...members.values()].filter(member => member.agentId !== actorAgentId && member.status !== "error");
@@ -522,7 +523,9 @@ export function computeSwarmWakeRoutes(input: SwarmWakeInput): SwarmWakeResult {
       result.pause = { agentId: actorAgentId, reason: input.outcome === "canceled" ? "user_canceled" : "turn_failed" };
     }
   }
-  if (!input.swarmActive || board.status !== "active") return result;
+  if (board.status === "draining") {
+    if (input.action !== "update" && input.action !== "turn.after") return result;
+  } else if (!input.swarmActive || board.status !== "active") return result;
   if (input.action === "assignment") {
     const target = [...byId.values()].find(member => member.workerId === input.workerId &&
       member.workerEpoch === input.workerEpoch && member.claimId === input.claimId);
@@ -554,6 +557,7 @@ export function computeSwarmWakeRoutes(input: SwarmWakeInput): SwarmWakeResult {
     summary?: string, deduplicationKey?: string, peerWakeRequired = true,
   ) {
     if (!target || target.agentId === actorAgentId || sent.has(target.agentId)) return;
+    if (board.status === "draining" && wakeReason !== "completion" && wakeReason !== "blocker") return;
     // A temporary Root pause prevents delivery, but the durable intent must still be staged.
     if (!(deferRoot && target.agentId === board.rootCommanderId) &&
         (target.status === "error" || input.pausedAgentIds?.has(target.agentId))) return;

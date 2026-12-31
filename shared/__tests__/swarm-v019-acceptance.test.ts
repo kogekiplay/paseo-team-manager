@@ -265,6 +265,7 @@ export function testV019Acceptance(kit: SwarmTestKit) {
     assert.equal(isSwarmTaskReady(success(updateSwarmTask(writers, done)).board, "T2"), true);
     const update = { ...context(after), action: "update", taskId: "T1", previousBoard: before } as const;
     assert.deepEqual(targets(update), ["w2"]);
+    assert.deepEqual(targets({ ...update, board: { ...after, status: "draining" }, swarmActive: false }), []);
     assert.deepEqual(targets({ ...update, previousBoard: after }), []);
     assert.deepEqual(targets({ ...update, board: { ...after, status: "completed" } }), []);
     const single = running();
@@ -272,6 +273,8 @@ export function testV019Acceptance(kit: SwarmTestKit) {
     for (const owner of ["native", "legacy_unknown", "doorbell"] as const) {
       const input = { ...update, ...context(finished, owner), previousBoard: single };
       assert.deepEqual(targets(input), owner === "doorbell" ? [root.agentId] : []);
+      assert.deepEqual(targets({ ...input, board: { ...finished, status: "draining" }, swarmActive: false }),
+        owner === "doorbell" ? [root.agentId] : []);
     }
     const returned = success(sendBackSwarmTask(finished, { actor: commander, taskId: "T1", operationId: "return",
       nowMs: 6, feedback: "retry", expectedVersion: 4, attempt: 1 })).board;

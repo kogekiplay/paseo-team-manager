@@ -124,6 +124,24 @@ test("unblocking clears claim waits atomically and allows the reverse wait to se
   assert.deepEqual(submit(submit(waiting, a), b).tasks.map(t => t.status), ["done", "done"]);
 });
 
+test("a draining pool admits a blocked report, and reactivation keeps the claim while pending work opens again", () => {
+  const { board, claim } = take(queue([task("one"), task("two")]), a);
+  const transition = (current: SwarmBoard, status: "draining" | "active") => success(resolveSwarmItem(current, {
+    ...command("run-" + status), resolution: { kind: "transition_run", status },
+  })).board;
+  const draining = transition(board, "draining");
+  const report = { ...command("report", a.actor), claimId: claim.claimId, claimVersion: claim.version };
+  const refused = { ok: false, code: "RUN_DRAINING" };
+  assert.deepEqual(updateSwarmClaim(draining, { ...report, status: "in_progress" }, a), refused);
+  const blocked = success(updateSwarmClaim(draining, { ...report, status: "blocked", blocker: "needs access" }, a)).board;
+  assert.partialDeepStrictEqual(blocked.tasks[0], { status: "blocked", blocker: "needs access" });
+  assert.deepEqual(claimSwarmPoolTask(blocked, command("next", b.actor), b), refused);
+  const resumed = transition(blocked, "active");
+  assert.deepEqual(resumed.claims, blocked.claims);
+  assert.deepEqual(resumed.tasks, blocked.tasks);
+  assert.equal(take(resumed, b).claim.taskId, "two");
+});
+
 test("claim waits missing from a legacy task projection still constrain writes and snapshot recovery", () => {
   const first = take(queue([task("one"), task("two")]), a);
   const second = take(first.board, b);

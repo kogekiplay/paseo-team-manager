@@ -429,6 +429,41 @@ test("a partial read retains a merged peer wake until the last event is covered"
   assert.deepEqual(ids, [f.sent[0].messageId]);
 });
 
+test("draining pauses an unsent peer mention until the run resumes", async t => {
+  const f = fixture();
+  t.after(() => f.bell.dispose());
+  f.intent();
+  await f.bell.ring("root", "w1");
+  f.root.board.status = "draining";
+  await f.advance(limits.mergeWindowMs);
+  assert.equal(f.sent.length, 0);
+  assert.equal(f.root.pendingNotifications?.length, 1);
+  f.root.board.status = "active";
+  await f.bell.flush("root", "w1");
+  assert.deepEqual(f.sent.map(send => send.agentId), ["w1"]);
+  assert.deepEqual(f.root.pendingNotifications, []);
+});
+
+test("a draining parent lane retries a rejected alert and then sends the next alert once", async t => {
+  const f = fixture();
+  t.after(() => f.bell.dispose());
+  f.root.board.status = "draining";
+  const alerts = f.root.reservations.slice(0, 2).map(ticket =>
+    stageSwarmParentAlert(f.root, f.root, { ticket, kind: "turn_failed" }, 10)!);
+  const send = f.deps.sendAgentMessage;
+  f.deps.listReceiptIds = async () => new Set();
+  f.deps.sendAgentMessage = async () => {
+    f.deps.sendAgentMessage = send;
+    throw Object.assign(new Error("full"), { code: "QUEUE_FULL" });
+  };
+  await f.bell.flush("root", "root");
+  assert.equal(f.root.parentAlerts![0].status, "deferred");
+  await f.advance(limits.retryBackoffMs[0]);
+  await f.advance(limits.minRecipientIntervalMs);
+  assert.deepEqual(f.sent.map(item => item.messageId), alerts.map(alert => alert.messageId));
+  assert.deepEqual(f.root.parentAlerts?.map(item => item.status), ["settled", "settled"]);
+});
+
 for (const change of ["done", "failed", "cancel_task", "reassign_task", "draining", "completed", "dispose"] as const) {
   test("queued peer wakes retire on " + change + " outside the Root lock", async () => {
     const f = fixture();
@@ -1969,7 +2004,7 @@ test("reading the indexed blocker during an accepted send keeps the attempted fr
 });
 
 for (const accepted of [true, false]) {
-  test("draining during parent send retires leftover overflow once, accepted=" + accepted, async t => {
+  test("draining during a parent send delivers the remaining overflow once, accepted=" + accepted, async t => {
     const f = fixture();
     t.after(() => f.bell.dispose());
     const alert = stageSwarmParentAlert(f.root, f.root, { ticket: f.root.reservations[0], kind: "turn_failed" }, 10)!;
@@ -1983,11 +2018,15 @@ for (const accepted of [true, false]) {
       if (!accepted) throw Object.assign(new Error("refused"), { code: "NOT_ACCEPTED" });
     };
     await f.bell.flush("root", "root");
+    f.deps.sendAgentMessage = send;
     await f.bell.settleDraining("root");
     assert.match(f.sent[0].text, /另有 3 条告警待处理/);
-    assert.equal(f.root.parentAlerts![0].status, accepted ? "settled" : "suppressed");
-    assert.deepEqual(f.root.journal!.events.filter(e => e.summary === "PARENT_ALERT_OVERFLOW")
-      .map(e => [e.deliveryStatus, e.count]), [["suppressed", accepted ? 2 : 5]]);
+    assert.equal(f.root.parentAlerts![0].overflowCount, accepted ? 2 : 5);
+    await f.advance(limits.minRecipientIntervalMs);
+    await f.bell.flush("root", "root");
+    assert.equal(f.sent.length, 2);
+    assert.notEqual(f.sent[0].messageId, f.sent[1].messageId);
+    assert.equal(f.root.parentAlerts![0].status, "settled");
     assert.equal(f.root.parentAlerts![0].overflowCount, undefined);
     assert.equal(f.root.parentAlerts![0].frozenOverflowCount, undefined);
   });
