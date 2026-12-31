@@ -1285,7 +1285,9 @@ export function updateSwarmTask(board: SwarmBoard, input: z.input<typeof updateI
     if (actor.agentId !== task.ownerAgentId) return failure("UNAUTHORIZED");
     if (task.version !== expectedVersion || attempt !== task.attempt) return swarmTaskConflict(task);
     if (board.status === "draining") {
-      if (!terminal || !live(task) || !evidence) return failure("RUN_DRAINING");
+      // The parent still needs the outcome of started work, including a new blocker.
+      const report = status === "blocked" ? task.status !== "blocked" : terminal && evidence;
+      if (!live(task) || !report) return failure("RUN_DRAINING");
     } else if (!transitions[task.status].includes(status)) {
       const allowed = transitions[task.status].join("、");
       return failure("INVALID_TRANSITION", allowed ? `当前状态为 ${task.status}，请先更新到 ${allowed}。` : "任务已结束，请停止更新。");
@@ -1534,7 +1536,7 @@ export const SwarmResolutionSchema = z.discriminatedUnion("kind", [
     kind: z.literal("set_integration_status"), ...taskTarget,
     integrationStatus: SwarmIntegrationStatusSchema.exclude(["none"]),
   }),
-  z.strictObject({ kind: z.literal("transition_run"), status: SwarmRunStatusSchema.exclude(["active"]) }),
+  z.strictObject({ kind: z.literal("transition_run"), status: SwarmRunStatusSchema }),
 ]);
 export type SwarmResolution = z.infer<typeof SwarmResolutionSchema>;
 const resolveInput = z.strictObject({ ...writeFields, resolution: SwarmResolutionSchema });
@@ -1599,7 +1601,7 @@ export function resolveSwarmItem(board: SwarmBoard, input: z.input<typeof resolv
       if (actor.agentId !== board.rootCommanderId) return failure("UNAUTHORIZED");
       if (!checkSwarmBriefPlan(board.brief, board).ok) return failure("BRIEF_CONFIRMATION_REQUIRED");
       const allowed = board.status === "active" ? resolution.status === "draining"
-        : resolution.status === "completed" && !board.tasks.some(live);
+        : resolution.status === "active" || (resolution.status === "completed" && !board.tasks.some(live));
       return allowed ? { ok: true, patch: { status: resolution.status } } : failure("INVALID_TRANSITION");
     }
     if (board.status === "draining" && resolution.kind !== "set_integration_status" && resolution.kind !== "drop_task") {

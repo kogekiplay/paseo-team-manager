@@ -912,6 +912,29 @@ test("draining freezes dispatch and progress, admits bound terminal evidence, an
   assert.equal(success(updateSwarmTask(completed, done)).replayed, true);
 });
 
+test("a draining run admits one blocked report, and only its commander can make it active again", () => {
+  const board = running(register([spec(), spec("T2")]));
+  const resume = { kind: "transition_run" as const, status: "active" as const };
+  expectCode(resolve(board, resume), "INVALID_TRANSITION");
+  const draining = success(resolve(board, { kind: "transition_run", status: "draining" })).board;
+  const report = { ...done, status: "blocked" as const, evidence: undefined };
+  expectCode(updateSwarmTask(draining, report), "INVALID_TRANSITION");
+  const blocked = success(updateSwarmTask(draining, { ...report, blocker: "needs access" })).board;
+  assert.partialDeepStrictEqual(blocked.tasks[0], { status: "blocked", ownerAgentId: worker.agentId, blocker: "needs access" });
+  const again = { ...report, operationId: "again", expectedVersion: blocked.tasks[0].version, blocker: "still waiting" };
+  expectCode(updateSwarmTask(blocked, again), "RUN_DRAINING");
+  expectCode(resolve(blocked, resume, worker), "UNAUTHORIZED");
+  const resumed = restore(success(resolve(blocked, resume)).board);
+  assert.equal(resumed.status, "active");
+  assert.equal(resumed.revision, blocked.revision + 1);
+  assert.deepEqual(resumed.tasks, blocked.tasks);
+  assert.deepEqual(success(readSwarmBoardView(resumed, { actor: commander })).readyTaskIds, ["T2"]);
+  success(claimSwarmTask(resumed, { ...claim, actor: other, taskId: "T2" }));
+  const terminal = success(updateSwarmTask(draining, done)).board;
+  const completed = success(resolve(terminal, { kind: "transition_run", status: "completed" })).board;
+  expectCode(resolve(completed, resume), "RUN_DRAINING");
+});
+
 test("only Root with confirmed exit can fail a live draining task, preserving CAS and completion", () => {
   const claimed = success(claimSwarmTask(register(), claim)).board;
   const active = success(updateSwarmTask(claimed, start)).board;

@@ -401,7 +401,7 @@ function update(board: SwarmBoard, data: Update, context: SwarmAssignmentContext
   if (claim.version !== data.claimVersion) return swarmVersionConflict("claimVersion", claim.version, claim.status);
   const task = board.tasks.find(t => t.taskId === claim.taskId)!;
   if (data.status === "blocked" || data.status === "in_progress") {
-    if (board.status !== "active") return { ok: false, code: "RUN_DRAINING" } as const;
+    if (board.status !== "active" && data.status !== "blocked") return { ok: false, code: "RUN_DRAINING" } as const;
     return progress(board, task, claim, data);
   }
   if (data.status !== "failed" && !task.cancelRequested) {
