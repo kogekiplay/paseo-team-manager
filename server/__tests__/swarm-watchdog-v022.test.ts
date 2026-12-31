@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { claimSwarmPoolTask, updateSwarmClaim } from "../../shared/swarm-assignment.ts";
 import { createSwarmBoard, type SwarmBoard, type SwarmBoardError } from "../../shared/swarm-board.ts";
+import { measureSwarmBusyCapacity } from "../../shared/swarm-capacity.ts";
 import { SwarmEventSchema } from "../../shared/swarm-events.ts";
 import type { SwarmPlanTaskSpec } from "../../shared/swarm-plan.ts";
 import { SWARM_DOORBELL_LIMITS as limits } from "../../shared/swarm-routing.ts";
@@ -275,6 +276,21 @@ test("a verified idle worker triggers scheduling before a reminder for pending w
   assert.equal(evaluateSwarmStall(stall(open, [a, worker("foreign", "other")])).triggerScheduler, undefined);
   const submitted = update(open, a, 5, "done");
   assert.equal(evaluateSwarmStall(stall(submitted, [a])).triggerScheduler, undefined);
+});
+
+test("a used-up limit sends the reminder to whoever stopped with a claim, not to the scheduler", () => {
+  const input = stall(claim(enqueue(), a), [a, b]);
+  const check = (totalCap: number, roleCap: number, capacityKnown = true) => evaluateSwarmStall({ ...input,
+    busyCapacity: measureSwarmBusyCapacity({
+      rootCommanderId: "root", localServerId: "local", currentGeneration: 1, roleCaps: { backend: roleCap }, totalCap, capacityKnown, agents: [], reservations: [],
+      nowMs: input.nowMs, poolWorkers: input.workerPool!.workers,
+    }).capacity });
+  for (const result of [check(1, 2), check(2, 1)]) {
+    assert.equal(result.triggerScheduler, undefined);
+    assert.partialDeepStrictEqual(result.actor, { agentId: a.actor.agentId, reason: "continue_work" });
+  }
+  // An unknown limit says nothing about room.
+  for (const result of [check(2, 2), check(1, 1, false)]) assert.equal(result.triggerScheduler, true);
 });
 
 test("the oldest eligible participant acts independently of sibling waits and directory ordering", () => {

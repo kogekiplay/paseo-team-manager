@@ -28,7 +28,8 @@ import {
 } from "../shared/swarm-board.ts";
 import {
   bindSwarmReservation, consumeSwarmReservation, computeSwarmAuthoritativeCapacity, computeSwarmProtectedAgentIds,
-  holdsSwarmDispatchSlot, indexSwarmBindingEvidence, measureCapacity, reconcileSwarmReservations, releaseSwarmReservation, reserveSwarmSlots,
+  fitsSwarmCapacity, holdsSwarmDispatchSlot, indexSwarmBindingEvidence, measureCapacity, measureSwarmBusyCapacity,
+  reconcileSwarmReservations, releaseSwarmReservation, reserveSwarmSlots,
   resolveSwarmReservationDeadline, DEFAULT_SWARM_MANUAL_RESERVATION_TTL_MS,
   type SwarmAuthoritativeCapacity, type SwarmCapacityInput, type SwarmLiveAgent,
   type SwarmReservation, type SwarmReservationLedger, type SwarmReservationRequest,
@@ -84,7 +85,7 @@ import {
 } from "./swarm-dispatch-recovery.ts";
 import { evaluateSwarmLaunchPolicy, verifySpawnedAgentAgainstPolicy,
   type SwarmLaunchDecision, type SwarmLaunchPolicyInput } from "./swarm-launch-policy.ts";
-import { settleSwarmTask, sendBackSwarmPoolTask, updateSwarmClaim } from "../shared/swarm-assignment.ts";
+import { reachedSwarmClaimLimit, settleSwarmTask, sendBackSwarmPoolTask, updateSwarmClaim } from "../shared/swarm-assignment.ts";
 import {
   approveSwarmTask, cancelSwarmTask, enqueueSwarmTasks, postSwarmTasks, proposeSwarmTasks, rejectSwarmTask,
   rankSwarmPoolTasks, reprioritizeSwarmTask, splitSwarmTask,
@@ -767,6 +768,8 @@ function wakeCapacityReason(
   const { capacity, helpersByLead } = measureCapacity(input);
   const role = capacity.byRole[agent.roleId.toLowerCase()];
   if (!capacity.capacityKnown || capacity.totalCap === null || !role || !role.effectiveCap) return "provider_unavailable";
+  // A lower limit never interrupts a task that is already claimed.
+  if (state.workerPool?.workers.some(worker => worker.agentId === agentId && worker.assignment)) return;
   if (capacity.totalRunning + capacity.totalReserved + capacity.totalPendingWakeup > capacity.totalCap) return "total_cap";
   if (role.running + role.reserved > role.effectiveCap) return "role_cap";
   if (agent.parentAgentId !== state.rootCommanderId && (!agent.parentAgentId ||
@@ -2827,7 +2830,10 @@ export class SwarmRuntimeService {
           state = this.store.getState(view.localServerId, view.rootCommanderId);
           if (!state || state.board.status !== "active") return null;
         }
-        if (state.reconciled) await this.evaluateStall(state, view, nowMs);
+        if (state.reconciled) {
+          this.wakeIdleWorkers(view.paseo, state);
+          await this.evaluateStall(state, view, nowMs);
+        }
         state = this.store.getState(view.localServerId, view.rootCommanderId);
         if (!state || state.board.status !== "active") return null;
         let summary = this.evaluate(state, view, nowMs);
@@ -3506,13 +3512,17 @@ export class SwarmRuntimeService {
       idleWorkers.push(worker.workerId);
     }
     const key = rootKey(serverId, rootCommanderId);
+    const view = this.views.get(key);
+    const busy = view && measureSwarmBusyCapacity(capacityInput(view, state, this.now())).capacity;
     // A cold pool may have neither a worker nor an alert yet. Progress updates advance
     // board and pool versions even when the actionable seats and worker counts stay the same.
+    // A member that stops working makes room for an idle resident without touching either.
     const ready = rankSwarmPoolTasks(board, this.now()).flatMap(({ task, slot }) => {
       const roleId = slot?.roleId ?? task.roleId;
       const deficit = deficits.get(roleId) ?? 0;
       if (deficit <= 0 && !idleRoles.has(roleId)) return [];
-      return [[task.taskId, task.attempt, slot?.slotId, slot?.slotAttempt, roleId, deficit]];
+      return [[task.taskId, task.attempt, slot?.slotId, slot?.slotAttempt, roleId, deficit,
+        busy && fitsSwarmCapacity(busy, roleId, 1)]];
     });
     if (!ready.length) {
       this.lastPoolRecovery.delete(key);
@@ -5082,6 +5092,7 @@ export class SwarmRuntimeService {
     const { serverId, rootCommanderId, board } = state;
     const directory = routingContext(view.context, state);
     const bell = this.bells.get(serverId);
+    const busyCapacity = () => state.workerPool && measureSwarmBusyCapacity(capacityInput(view, state, nowMs)).capacity;
     const input = {
       ...state, swarmActive: this.enabled(), nowMs, pendingWakeupAgentIds: view.pendingWakeupAgentIds,
       activeTurnAgentIds: bell?.getActiveTurnAgentIds(rootCommanderId) ?? new Set<string>(),
@@ -5090,7 +5101,7 @@ export class SwarmRuntimeService {
         queue: { held: false, items: [] } })),
     };
     // Compute the deadline locally. A reminder always requires a fresh queue and status for every member.
-    const forecast = evaluateSwarmStall({ ...input, pendingWakeupAgentIds: new Set(),
+    const forecast = evaluateSwarmStall({ ...input, busyCapacity: busyCapacity(), pendingWakeupAgentIds: new Set(),
       members: input.members.map(member => ({ ...member, status: "idle" })) });
     if (forecast.triggerScheduler) {
       this.scheduler(view.paseo, serverId).markDirty(rootKey(serverId, rootCommanderId));
@@ -5118,7 +5129,7 @@ export class SwarmRuntimeService {
     ].filter(id => !this.isClosed(serverId, id)));
     view.pendingWakeupAgentIds = pending();
     const fresh = {
-      ...input, members, refreshFailed: members.length !== inspected.length ||
+      ...input, members, busyCapacity: busyCapacity(), refreshFailed: members.length !== inspected.length ||
         state.reservations.some(ticket => ticket.status === "bound" && ticket.runId === board.runId &&
           !members.some(member => member.agentId === ticket.boundAgentId)),
       activeTurnAgentIds: bell?.getActiveTurnAgentIds(rootCommanderId) ?? new Set<string>(),
@@ -5598,7 +5609,7 @@ export class SwarmRuntimeService {
     return {
       board, workerPool: workerPool!, reservations, dispatchJobs, policy,
       workerEpochs: new Map(state.workerDispatchJobs?.map(job => [job.workerId, job.workerEpoch])),
-      capacity: computeSwarmAuthoritativeCapacity(capacityInput(view, state, this.now())),
+      capacityInput: capacityInput(view, state, this.now()),
       authorizationVersion: this.authorizationVersion(state),
     };
   }
@@ -5677,6 +5688,9 @@ export class SwarmRuntimeService {
     const evidence = new Map<string, SwarmWorkerEvidence>();
     const pull = this.pullScope.getStore();
     const members = routingContext(context, state).members;
+    // Shortened task slugs can coincide. Break ties among ready seats in dispatch order.
+    const namedSeats = worktrees.size ? rankSwarmWorkerSeats(board, this.now()).filter(({ task }) =>
+      task.isolation === "worktree" && !task.workspaceId && !task.branchName) : [];
     await mapLaunchChecks(members, async member => {
       const { workerId, agentId, workspaceId, roleId } = member;
       if (!workerId || !workspaceId) return;
@@ -5715,13 +5729,19 @@ export class SwarmRuntimeService {
       const desired = workerPool.desiredByRole[roleId] ?? 0;
       const actor = { serverId, rootCommanderId: rootId, runId: board.runId, generation: board.generation,
         agentId, roleId, bound: true };
+      const verifiedWorktree = worktrees.has(workspaceId);
+      const firstWorktreeClaim = verifiedWorktree && job.branchName && worker.state === "idle" &&
+        !reachedSwarmClaimLimit(board, workerId, job.workerEpoch, 1);
+      const preferredTaskId = firstWorktreeClaim ? namedSeats.find(seat =>
+        seat.roleId === roleId && seat.parentAgentId === worker.parentAgentId &&
+        workerBranchName(seat.task.taskId, roleId, workerId) === job.branchName)?.task.taskId : undefined;
       evidence.set(workerId, {
         actor, idle: worker.state === "idle" && (pull?.workerId === workerId ||
           live.status === "idle" && !live.nextTurnPending && !live.pendingPermissionsCount && !!desired),
         ...(sleeping && allowed && desired && !pull && {
           reload: expected => queueCommanderWrite(agentId, hold => this.reloadWorker(paseo, context, expected, agentId, hold)),
         }),
-        verifiedWorktree: worktrees.has(workspaceId),
+        verifiedWorktree, preferredTaskId,
         verifiedTaskIds: new Set(allowed && desired ? board.tasks.map(task => task.taskId) : []),
       });
     });
@@ -8142,6 +8162,13 @@ export class SwarmRuntimeService {
           wakeWorkerPool();
         } else await bell.persistStop(current.rootId, agent.id, current.deliveryKey);
         await this.watchdog.notifyRootActivity(rootKey(current.serverId, current.rootId));
+      } else if (!result?.ok && currentTurn()) {
+        // A session without a role cannot be scanned as a member, but it did hold a slot.
+        for (const [key, view] of this.views) {
+          if (view.localServerId !== serverId || !view.agents.some(item => item.agentId === agent.id)) continue;
+          view.agents = view.agents.map(item => item.agentId === agent.id ? { ...item, status: "idle" } : item);
+          await this.watchdog.notifyRootActivity(key);
+        }
       }
       return result;
     } finally {

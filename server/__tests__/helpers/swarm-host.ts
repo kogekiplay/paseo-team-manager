@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { isActiveSwarmClaim, MAX_SWARM_SNAPSHOT_BYTES } from "../../../shared/swarm-board.ts";
-import { DEFAULT_TEAM_SETTINGS } from "../../../shared/settings.ts";
+import { DEFAULT_TEAM_SETTINGS, LABEL_KEYS } from "../../../shared/settings.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { buildSwarmModeTogglePatch, MAX_SWARM_PLAN_BATCH } from "../../../shared/swarm-mode.ts";
 import { initialSwarmDeliveryState, swarmDeliveryKey } from "../../../shared/swarm-runtime-state.ts";
@@ -410,6 +410,12 @@ export async function swarmHost(t: { after(cleanup: () => Promise<void>): void }
       throw error;
     }
   }
+  // A session created outside the plan shares the limit without joining the pool.
+  function addMember(id: string, role?: string) {
+    const actor: Row = { ...root, id, parentAgentId: root.id, title: id, ...(role && { labels: { [LABEL_KEYS.role]: role } }) };
+    rows.set(id, actor);
+    return actor;
+  }
   async function snapshot() {
     const data = await readFile(join(options.directory!, fileName(serverId, root.id)));
     assert.ok(data.length <= MAX_SWARM_SNAPSHOT_BYTES, "Snapshot bytes: " + data.length);
@@ -612,7 +618,7 @@ export async function swarmHost(t: { after(cleanup: () => Promise<void>): void }
     timeline: ref(root.id).timeline, appendTimeline,
     plan, start, snapshot, state, agent, root, board, before, after, pause, complete, consumeWake, pauses,
     sent, alerts, creates, calls, notifications, reload, restart, close, reopen, advance, verify, checkAlert, opens,
-    submit, enqueue, workspaces, seedClosedCursor, summary: () => runtime.getWorkspaceBoardSummary(paseo, root.id),
+    submit, enqueue, workspaces, addMember, seedClosedCursor, summary: () => runtime.getWorkspaceBoardSummary(paseo, root.id),
     flushScheduler: () => runtime["scheduler"](paseo, serverId).flush(),
     setConcurrency(count: number) { settings.swarmMode.targetConcurrency = count; },
     timeoutNext: (name: Endpoint) => timeouts.add(name),

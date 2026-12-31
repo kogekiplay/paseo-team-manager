@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  computeSwarmAuthoritativeCapacity, computeSwarmProtectedAgentIds, measureCapacity, reserveSwarmSlots,
-  SwarmReservationSchema, type SwarmCapacityInput,
+  computeSwarmAuthoritativeCapacity, computeSwarmProtectedAgentIds, fitsSwarmCapacity, measureCapacity,
+  measureSwarmBusyCapacity, reserveSwarmSlots, SwarmReservationSchema, type SwarmCapacityInput,
 } from "../swarm-capacity.ts";
 import {
   buildSwarmWorkerMarkers, parseSwarmAgentMarkers, parseSwarmWorkerMarkers,
@@ -315,6 +315,39 @@ test("worker slots deduplicate leases, host rows, reuse tickets and wakeups inde
   assert.deepEqual(computeSwarmAuthoritativeCapacity({ ...input, poolWorkers: [move(active, "idle"), collaborator, idle] }), capacity);
   const batch = reserveSwarmSlots([], [{ ...ticket, taskId: "other", reuseAgentId: "agent-idle" }], input, nowMs);
   assert.equal(batch.rejected[0].reason, "reuse-target-unavailable");
+});
+
+test("only members at work count toward the limit on claims and wakes", () => {
+  const poolWorkers = [
+    worker("idle"), worker("pulling"), worker("waking", { parentAgentId: "lead" }), move(worker("leaving"), "retiring"),
+    move(worker("claimed"), "assigned", { assignment }), move(worker("stopped"), "paused"),
+    move(move(worker("held"), "assigned", { assignment }), "paused"), move(worker("lost"), "unknown"),
+    worker("opening", { state: "opening", idleSinceMs: null }), move(move(worker("gone"), "retiring"), "retired"),
+  ];
+  const input: SwarmCapacityInput = {
+    ...capacityInput, poolWorkers, workerLeases: [...poolWorkers.map(row => lease(row.workerId)), lease("new", { agentId: "agent-new" })],
+    agents: [
+      { ...worker("pulling"), agentId: "agent-pulling", status: "running" },
+      { agentId: "direct", rootCommanderId: "root", parentAgentId: "root", roleId: "backend", status: "running" },
+      { agentId: "standby", rootCommanderId: "root", parentAgentId: "root", roleId: "backend", status: "idle" },
+    ],
+    pendingWakeupAgentIds: ["agent-waking", "agent-claimed"],
+  };
+  const { capacity, helpersByLead, occupied } = measureSwarmBusyCapacity(input);
+  assert.deepEqual([...occupied].sort(), [
+    "agent-claimed", "agent-held", "agent-lost", "agent-new", "agent-opening", "agent-pulling", "agent-waking", "direct",
+  ]);
+  assert.deepEqual([capacity.totalRunning, capacity.totalReserved, capacity.totalPendingWakeup], [2, 6, 0]);
+  assert.deepEqual([capacity.byRole.backend.running, capacity.byRole.backend.reserved], [2, 6]);
+  assert.equal(helpersByLead.get("lead"), 1);
+  // Creation still sees a slot behind every resident that has not retired.
+  const allocated = computeSwarmAuthoritativeCapacity(input);
+  assert.deepEqual([allocated.totalRunning, allocated.totalReserved], [2, 9]);
+
+  const fits = (totalCap: number | null, role: number, extra: number, capacityKnown = true) => fitsSwarmCapacity(
+    measureSwarmBusyCapacity({ ...input, totalCap, roleCaps: { backend: role }, capacityKnown }).capacity, "Backend", extra);
+  assert.deepEqual([fits(8, 9, 0), fits(8, 9, 1), fits(9, 8, 1), fits(9, 9, 1), fits(null, 9, 1)], [true, false, false, true, true]);
+  assert.deepEqual([fits(9, 9, 1, false), fitsSwarmCapacity(capacity, "qa", 0)], [false, false]);
 });
 
 test("capacity and cleanup use the same run, lease deadline and host identity filters", () => {

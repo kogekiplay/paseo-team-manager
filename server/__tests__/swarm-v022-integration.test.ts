@@ -34,7 +34,8 @@ function success<T extends { ok: boolean }>(result: T) {
   return result as Extract<T, { ok: true }>;
 }
 
-async function fixture(t: TestContext, maxWorkerPosts = 16, renameWorkerTitle?: SwarmRuntimeServiceOptions["renameWorkerTitle"]) {
+async function fixture(t: TestContext, maxWorkerPosts = 16, renameWorkerTitle?: SwarmRuntimeServiceOptions["renameWorkerTitle"],
+  runOnSend = false) {
   const directory = await mkdtemp(join(tmpdir(), "swarm-w3a-"));
   const { serverId, workspaceId } = scope;
   const catalog = { version: "0:1", models: [{ id: "main", label: "Main", isDefault: true, thinkingOptions: [] }] };
@@ -97,7 +98,10 @@ async function fixture(t: TestContext, maxWorkerPosts = 16, renameWorkerTitle?: 
       async send(text: string, { messageId }: { messageId: string }) {
         assert.equal(store.isRootLockHeld(), false);
         if (id === root.id) queue.set(messageId, { id: messageId, recipient: id, text });
-        else workerMessages.push({ agentId: id, messageId, text });
+        else {
+          workerMessages.push({ agentId: id, messageId, text });
+          if (runOnSend) rows.get(id)!.status = "running";
+        }
       },
     };
   }
@@ -179,21 +183,22 @@ async function fixture(t: TestContext, maxWorkerPosts = 16, renameWorkerTitle?: 
   };
 }
 
-async function worktreeFixture(t: TestContext) {
+async function worktreeFixture(t: TestContext, initialStatus: "running" | "idle" = "idle") {
   const sessions: string[] = [];
   const f = await fixture(t, 16, async (paseo, serverId, agentId, title, previousTitle) => {
     sessions.push(title);
     f.runtime.rememberAgentTitle(paseo, serverId, agentId, title, previousTitle);
-  });
-  const tree = join(f.root.cwd, "tree");
+  }, initialStatus === "running");
   execFileSync("git", ["init", "-q", "-b", "main", f.root.cwd]);
   const create = t.mock.fn(async (input: Parameters<HostPaseoApi["workspaces"]["create"]>[0]) => {
     assert.ok(input.source.kind === "worktree" && input.source.branchName);
     const branch = input.source.branchName;
+    const id = f.workspaces.has("tree") ? "tree-" + f.workspaces.size : "tree";
+    const tree = join(f.root.cwd, id);
     execFileSync("git", ["worktree", "add", "--orphan", "-b", branch, tree], { cwd: f.root.cwd, stdio: "pipe" });
-    f.workspaces.set("tree", { id: "tree", workspaceDirectory: tree, workspaceKind: "worktree", projectId: "project",
+    f.workspaces.set(id, { id, workspaceDirectory: tree, workspaceKind: "worktree", projectId: "project",
       parentWorkspaceId: scope.workspaceId, branch, metadata: input.metadata ?? {}, title: null });
-    return f.paseo.workspaces.ref("tree");
+    return f.paseo.workspaces.ref(id);
   });
   f.paseo.workspaces.create = create;
   const start = async (taskId = "fix-resume", branchName?: string, extraTasks: string[] = []) => {
@@ -246,8 +251,7 @@ test("blocked workspace reuse reports the required user approval before adding a
   assert.equal(f.rows.size, 1);
 });
 
-test("a pre-creation refusal retires a resident seat, alerts the Root and permits an explicit retry", async t => {
-  const f = await worktreeFixture(t);
+function rejectMissingBase(t: TestContext, f: Awaited<ReturnType<typeof worktreeFixture>>) {
   const attempts = t.mock.fn(async (input: Parameters<HostPaseoApi["workspaces"]["create"]>[0]) => {
     assert.equal(input.source.kind, "worktree");
     if (input.source.refName === "refs/heads/main") return f.create(input);
@@ -259,6 +263,12 @@ test("a pre-creation refusal retires a resident seat, alerts the Root and permit
     throw new Error(error);
   });
   f.paseo.workspaces.create = attempts;
+  return attempts;
+}
+
+test("a pre-creation refusal retires a resident seat, alerts the Root and permits an explicit retry", async t => {
+  const f = await worktreeFixture(t);
+  const attempts = rejectMissingBase(t, f);
   await f.plan({ operationId: "start", pool: pool(1), tasks: [
     { ...task("review"), isolation: "worktree", baseBranch: "missing" },
   ] });
@@ -282,6 +292,104 @@ test("a pre-creation refusal retires a resident seat, alerts the Root and permit
   assert.equal(f.state().workerDispatchJobs?.at(-1)?.phase, "queued");
   assert.equal(f.create.mock.callCount(), 1);
 });
+
+for (const path of ["scheduler", "claim_next"]) {
+  test("worktree first claims match all four branches out of order via " + path, async t => {
+    const f = await worktreeFixture(t, "running");
+    const ids = ["schema", "service", "api", "docs"];
+    await f.plan({ operationId: "start", pool: pool(4), tasks: ids.map((id, i) => ({
+      ...task(id), priority: 9 - i, isolation: "worktree",
+    })) });
+    assert.equal(f.create.mock.callCount(), 4);
+    assert.deepEqual(f.state().workerDispatchJobs?.map(job => job.errorCode ?? job.phase), ids.map(() => "queued"));
+    assert.equal(f.state().board.claims?.length ?? 0, 0);
+    for (const i of [2, 3, 1, 0]) {
+      if (path === "claim_next") await f.pull(i);
+      else {
+        f.agent(i).status = "idle";
+        await f.runtime["scheduler"](f.paseo, scope.serverId).schedule(rootKey);
+      }
+      const claim = f.state().board.claims?.find(c => c.workerId === f.worker(i).workerId);
+      assert.ok(claim);
+      assert.equal(f.workspaces.get(claim.workspaceId)?.branch, "swarm-" + claim.taskId + "-" + claim.workerId.slice(0, 8));
+    }
+    assert.equal(f.state().board.claims?.length, 4);
+  });
+}
+
+test("worktree first claims leave a failed worker's task available to another resident", async t => {
+  const f = await worktreeFixture(t, "running");
+  rejectMissingBase(t, f);
+  await f.plan({ operationId: "start", pool: pool(2), tasks: [
+    { ...task("missing"), priority: 9, isolation: "worktree", baseBranch: "missing" },
+    { ...task("ready"), priority: 8, isolation: "worktree", baseBranch: "main" },
+  ] });
+  assert.equal(f.worker(0).state, "retired");
+  const first = await f.pull(1);
+  assert.equal(first.taskId, "ready");
+  await f.done(first);
+  const second = await f.pull(1);
+  assert.equal(second.taskId, "missing");
+  await f.done(second);
+  assert.ok(f.state().board.tasks.every(item => item.status === "done"));
+});
+
+test("worktree first claims can take another worker's task in the same pass when its worker is busy", async t => {
+  const f = await worktreeFixture(t, "running");
+  await f.plan({ operationId: "start", pool: pool(3), tasks: [
+    { ...task("holder"), priority: 9, isolation: "worktree", resources: ["db"] },
+    { ...task("waiting"), priority: 8, isolation: "worktree", resources: ["db"] },
+    { ...task("available"), priority: 7, isolation: "worktree" },
+  ] });
+  f.agent(0).status = "idle";
+  f.agent(1).status = "idle";
+  await f.runtime["scheduler"](f.paseo, scope.serverId).schedule(rootKey);
+  assert.equal(f.worker(0).assignment?.taskId, "holder");
+  assert.equal(f.worker(1).assignment?.taskId, "available");
+  assert.equal(f.worker(2).assignment, null);
+  const holder = f.state().board.claims!.find(claim => claim.taskId === "holder")!;
+  f.agent(0).status = "running";
+  await f.done(holder);
+  assert.equal((await f.pull(2)).taskId, "waiting");
+});
+
+test("worktree first claims fall back on a resource conflict and later claims follow priority", async t => {
+  const f = await worktreeFixture(t, "running");
+  await f.plan({ operationId: "start", pool: pool(2), tasks: [
+    { ...task("holder"), priority: 9, isolation: "worktree", resources: ["db"] },
+    { ...task("waiting"), priority: 8, isolation: "worktree", resources: ["db"] },
+    { ...task("fallback"), priority: 1, isolation: "worktree" },
+  ] });
+  const holder = await f.pull(0);
+  const fallback = await f.pull(1);
+  assert.equal(fallback.taskId, "fallback");
+  await f.done(holder);
+  await f.done(fallback);
+  await f.plan({ operationId: "more", pool: [], tasks: [
+    { ...task("urgent"), priority: 9, isolation: "worktree" },
+  ] });
+  assert.equal((await f.pull(1)).taskId, "urgent");
+});
+
+for (const existing of [false, true]) {
+  test("worktree first claims keep explicit branch and workspace selection, existing=" + existing, async t => {
+    const f = await worktreeFixture(t, "running");
+    const branchName = "feature/Custom_Name";
+    if (existing) await f.create({ source: { kind: "worktree", action: "branch-off", branchName, cwd: f.root.cwd } });
+    await f.plan({ operationId: "start", pool: pool(1), tasks: [
+      { ...task("planned"), isolation: "worktree", branchName, ...(existing && { existingWorkspaceId: "tree" }) },
+    ] });
+    await f.plan({ operationId: "more", pool: [], tasks: [
+      { ...task("urgent"), priority: 9, isolation: "worktree" },
+    ] });
+    assert.equal(f.create.mock.callCount(), 1);
+    assert.equal(f.tree().branch, branchName);
+    const first = await f.pull();
+    assert.equal(first.taskId, "urgent");
+    await f.done(first);
+    assert.partialDeepStrictEqual(await f.pull(), { taskId: "planned", workspaceId: "tree" });
+  });
+}
 
 test("a resident titles its worktree even when the session already matches, then follows claims and keeps the last idle title", async t => {
   const f = await worktreeFixture(t);

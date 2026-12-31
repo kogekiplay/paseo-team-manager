@@ -323,11 +323,33 @@ export function measureCapacity(input: SwarmCapacityInput) {
     overSubscribedBy: capacityKnown && totalCap !== null ? Math.max(0, totalRunning - totalCap) : 0,
     byRole: Object.fromEntries(roles),
   };
-  return { capacity, agents, active, standby, helpersByLead, roles };
+  return { capacity, agents, active, occupied, standby, helpersByLead, roles };
 }
 
 export function computeSwarmAuthoritativeCapacity(input: SwarmCapacityInput): SwarmAuthoritativeCapacity {
   return measureCapacity(input).capacity;
+}
+
+// Creation counts every resident, idle or not. Claims and wakes count only the members at
+// work, so a limit below the pool size still means that many at a time.
+export function measureSwarmBusyCapacity(input: SwarmCapacityInput) {
+  const pending = new Set(input.pendingWakeupAgentIds);
+  // Mask the lease as well, or it would hold the slot on behalf of its idle worker.
+  const idle = new Set(input.poolWorkers?.filter(worker => !worker.assignment &&
+    ["idle", "paused", "retiring"].includes(worker.state) && !(worker.agentId && pending.has(worker.agentId)))
+    .map(worker => worker.workerId));
+  return measureCapacity({
+    ...input,
+    poolWorkers: input.poolWorkers?.filter(worker => !idle.has(worker.workerId)),
+    workerLeases: input.workerLeases?.filter(lease => !idle.has(lease.workerId)),
+  });
+}
+
+export function fitsSwarmCapacity(capacity: SwarmAuthoritativeCapacity, roleId: string, extra: number) {
+  const role = capacity.byRole[roleId.toLowerCase()];
+  const total = capacity.totalRunning + capacity.totalReserved + capacity.totalPendingWakeup;
+  return capacity.capacityKnown && (capacity.totalCap === null || total + extra <= capacity.totalCap)
+    && !!role && role.effectiveCap > 0 && role.running + role.reserved + extra <= role.effectiveCap;
 }
 
 export type SwarmReservationRejection =
