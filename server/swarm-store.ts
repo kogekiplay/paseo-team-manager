@@ -1682,6 +1682,7 @@ export class SwarmStore {
       }
       const cancelledBrief = patch?.context?.action === "decide_brief" && state.board.status === "active" &&
         state.board.brief?.status === "pending" && !state.board.tasks.length && !board.brief && board.status === "completed";
+      // Tasks, claims and undelivered notices continue where the drain left them.
       const resumed = patch?.context?.action === "resume_run" && state.board.status === "draining" && board.status === "active";
       if (board.status !== state.board.status && !cancelledBrief && !resumed) return { ok: false, code: "INVALID_TRANSITION" };
       if (!cancelledBrief && board.status === "completed" && board !== state.board) return { ok: false, code: "RUN_DRAINING" };
@@ -1707,11 +1708,6 @@ export class SwarmStore {
 
   markDraining(serverId: string, rootCommanderId: string, shouldCommit?: CommitGuard, receipt?: LifecycleReceipt) {
     return this.transition(serverId, rootCommanderId, "draining", receipt, shouldCommit);
-  }
-
-  /** Tasks, claims and undelivered notices continue where the drain left them. */
-  resumeRun(serverId: string, rootCommanderId: string, shouldCommit?: CommitGuard) {
-    return this.transition(serverId, rootCommanderId, "active", undefined, shouldCommit);
   }
 
   completeRun(serverId: string, rootCommanderId: string, receipt?: LifecycleReceipt, shouldCommit?: CommitGuard) {

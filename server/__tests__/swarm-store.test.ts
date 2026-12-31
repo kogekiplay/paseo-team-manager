@@ -1426,8 +1426,9 @@ test("draining keeps undelivered notices and backoff, and completion retires the
   assert.equal(completed.board.status, "completed");
   assert.deepEqual([completed.pendingNotifications, completed.criticalAlerts, completed.capacityDeferrals], [[], [], undefined]);
   assert.deepEqual(Object.values(completed.deliveryState!).map(item => [item.retryCount, item.nextRetryAtMs]), [[0, null]]);
-  assert.equal((await store.resumeRun(server, root)).ok, false);
-  assert.equal(store.getState(server, root), completed);
+  assert.deepEqual(await store.saveState(completed, {
+    board: { ...completed.board, revision: completed.board.revision + 1, status: "active" }, context: { action: "resume_run" },
+  }), { ok: false, code: "INVALID_TRANSITION" });
 
   const next = success(await store.getOrCreateRun(server, root, generation, { newRun: true }));
   const [key, cursor] = Object.entries(notices(next).deliveryState)[0];
@@ -1442,14 +1443,15 @@ test("a draining run resumes with its tasks and undelivered notices", async t =>
   const store = new SwarmStore({ directory: await temporaryDirectory(t), now });
   t.after(() => store.dispose());
   const initial = success(await store.getOrCreateRun(server, root, generation));
-  assert.equal(success(await store.resumeRun(server, root)), initial);
   success(await store.saveState(initial, { board: enqueue(initial.board, "work"), ...notices(initial) }));
   const draining = success(await store.markDraining(server, root));
-  assert.deepEqual(await store.resumeRun(server, root, phase => phase !== "afterRename"), { ok: false, code: "VERSION_CONFLICT" });
+  const patch = { board: reactivate(draining.board), context: { action: "resume_run" } };
+  assert.deepEqual(await store.saveState(draining, { ...patch, shouldCommit: phase => phase !== "afterRename" }),
+    { ok: false, code: "VERSION_CONFLICT" });
   assert.equal(store.getState(server, root), draining);
   const events: SwarmStoreChangeEvent[] = [];
   store.subscribe(event => events.push(event));
-  const resumed = success(await store.resumeRun(server, root));
+  const resumed = success(await store.saveState(draining, patch));
   assert.deepEqual(events.map(event => [event.reason, event.status, event.runId]), [["lifecycle", "active", initial.board.runId]]);
   assert.partialDeepStrictEqual(resumed, notices(initial));
   assert.deepEqual(resumed.board.tasks, draining.board.tasks);

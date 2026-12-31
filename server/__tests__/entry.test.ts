@@ -2165,9 +2165,9 @@ test("Paseo 0.22.4 opens bind labels once, route Helper cleanup to Root and resu
   fixture = boot(active);
   for (const cache of ["cold", "warm"]) {
     const resumed = await open(root);
-    assert.deepEqual(names(resumed), [board], cache);
-    assert.match(resumed!.appendSystemPrompt!.join(""), /排空/);
-    assert.doesNotMatch(resumed!.appendSystemPrompt!.join(""), /高扇出|每批≤32项|team_swarm_plan/);
+    assert.deepEqual(names(resumed), [board, plan], cache);
+    assert.doesNotMatch(resumed!.appendSystemPrompt!.join(""), /排空/);
+    assert.match(resumed!.appendSystemPrompt!.join(""), /高扇出.*每批≤32项/);
   }
   await fixture.dispose();
   fixture = boot();

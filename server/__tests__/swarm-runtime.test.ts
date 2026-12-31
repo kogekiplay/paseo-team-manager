@@ -3658,6 +3658,265 @@ test("lazy expiry drains, allows integration and dead-owner failure, and complet
     { ok: true, replayed: true, status: "completed", runId: batch.runId });
 });
 
+const HALF_HOUR_MS = 30 * 60_000;
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+
+function toggled({ settings, now }: Fixture["env"], enabled: boolean) {
+  return { swarmMode: buildSwarmModeTogglePatch(settings.swarmMode, enabled, { nowMs: now }) };
+}
+
+async function applySettings({ env, runtime }: Fixture, patch: Partial<Fixture["env"]["settings"]>, service = runtime) {
+  const previous = env.settings;
+  env.settings = { ...previous, ...patch };
+  await service.onSettingsChanged(env.settings, previous);
+}
+
+function statusChanges(state: SwarmRootRuntimeState) {
+  return state.journal?.events.filter(event => event.kind === "run_status_changed").map(event => event.runStatus);
+}
+
+for (const change of ["toggle", "expiry", "team", "directory"] as const) {
+  test("a run drained by a settings change continues once the settings return, " + change, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const f = await fixture(t);
+    const { env, runtime, dispatch, board, attach, state, paseo } = f;
+    if (change === "expiry") env.settings.swarmMode.expiresAt = env.now + 10;
+    const { dispatches } = success(await dispatch({
+      operationId: "work", tasks: ["a", "b"].map(taskId => ({ ...task, taskId })),
+    }));
+    const worker = await attach(dispatches[0], "worker");
+    success(await board(claim("a"), worker));
+    await runtime.flush();
+    const { board: before, reservations } = state();
+    if (change === "expiry") {
+      env.now += 10;
+      t.mock.timers.tick(10);
+      await runtime.flush();
+    } else {
+      await applySettings(f, change === "toggle" ? toggled(env, false)
+        : change === "team" ? { enabled: false } : { excludedDirectories: [root.cwd] });
+    }
+    assert.equal(state().board.status, "draining");
+    env.now += 5_000;
+    const updates: SwarmUpdatesEvent[] = [];
+    runtime.subscribeUpdates({ workspaceId: root.workspaceId }, event => updates.push(event));
+    await applySettings(f, change === "team" ? { enabled: true }
+      : change === "directory" ? { excludedDirectories: [] } : toggled(env, true));
+    const resumed = state();
+    assert.equal(resumed.board.status, "active");
+    assert.equal(resumed.board.runId, before.runId);
+    assert.deepEqual(resumed.board.tasks, before.tasks);
+    assert.deepEqual(resumed.reservations, reservations);
+    assert.deepEqual(statusChanges(resumed), ["draining", "active"]);
+    assert.equal(updates.at(-1)?.status, "active");
+    assert.ok(updates.some(event => event.status === "active" && event.requiresFullRefresh));
+    assert.equal((await runtime.getWorkspaceBoardSummary(paseo, root.id))?.status, "active");
+    // The claimed task goes on, and the unused ticket still opens the second worker.
+    success(await board({ action: "update", taskId: "a", status: "in_progress", operationId: "go", expectedVersion: 2 }, worker));
+    success(await board(claim("b"), await attach(dispatches[1], "second")));
+  });
+}
+
+test("only an unfinished run whose drain began at most 30 minutes ago resumes by itself", async t => {
+  for (const reason of ["in time", "late", "finished", "completed", "archived"] as const) {
+    const f = await fixture(t);
+    const { env, rows, runtime, dispatch, board, attach, state, paseo } = f;
+    const worker = await attach(success(await dispatch(plan("work"))).dispatches[0], "worker");
+    success(await board(claim("work"), worker));
+    await runtime.flush();
+    await applySettings(f, toggled(env, false));
+    const finish = { action: "update", taskId: "work", status: "done", evidence: "ok", operationId: "finish", expectedVersion: 2 };
+    if (reason === "finished" || reason === "completed") success(await board(finish, worker));
+    if (reason === "completed") {
+      success(await board({ action: "complete_run", operationId: "complete", expectedVersion: state().board.revision }));
+    }
+    if (reason === "archived") {
+      rows[0] = { ...root, status: "closed", archivedAt: "2027-01-15T08:00:00.000Z" };
+      await runtime.onAgentEnded(paseo, { id: root.id });
+    }
+    env.now += HALF_HOUR_MS + (reason === "late" ? 1 : 0);
+    await applySettings(f, toggled(env, true));
+    await runtime.flush();
+    assert.equal(state().board.status, reason === "in time" ? "active" : reason === "completed" ? "completed" : "draining", reason);
+  }
+});
+
+test("a run that its commander is closing, or whose drain has left the journal, waits for the commander", async t => {
+  for (const reason of ["complete_run", "journal"] as const) {
+    const f = await fixture(t);
+    const { env, runtime, dispatch, board, state, paseo, options, directory } = f;
+    success(await dispatch(plan("pending")));
+    await runtime.flush();
+    if (reason === "complete_run") {
+      // An alert that may already be in the commander's queue postpones the completion.
+      const alert = stageSwarmParentAlert(state(), {}, {
+        ticket: { ...state().reservations[0], deliveryOwner: "native" }, kind: "turn_failed",
+      }, env.now)!;
+      success(await runtime["store"].saveState(state(), { parentAlerts: [{
+        ...alert, status: "frozen", frozenRecipientId: root.id, frozenSourceAgentId: alert.sourceAgentId, sendAttempted: true,
+      }] }));
+      const ref = paseo.agents.ref.bind(paseo.agents);
+      t.mock.method(paseo.agents, "ref", (id: string) => Object.assign(ref(id), {
+        queue: { list: async () => { throw new Error("offline"); } },
+      }));
+      denied(await board({ action: "complete_run", operationId: "close", expectedVersion: state().board.revision }), "INVALID_TRANSITION");
+    }
+    assert.equal(state().board.status, reason === "complete_run" ? "draining" : "active");
+    await applySettings(f, toggled(env, false));
+    assert.equal(state().board.status, "draining");
+    await runtime.dispose();
+    if (reason === "journal") {
+      const path = join(directory, fileName("local", root.id));
+      const { journal, ...snapshot } = JSON.parse(await readFile(path, "utf8"));
+      assert.ok(journal);
+      await writeFile(path, JSON.stringify(snapshot));
+    }
+    const cold = new SwarmRuntimeService(options);
+    t.after(() => cold.dispose());
+    cold["observedPaseo"] = paseo;
+    env.now += 5_000;
+    env.settings = { ...env.settings, ...toggled(env, true) };
+    assert.equal((await cold.loadRun("local", root.id))?.board.status, "draining", reason);
+    await cold.flush();
+    assert.equal(cold.getRootRunSnapshot("local", root.id)?.board.status, "draining", reason);
+  }
+});
+
+for (const order of ["Swarm on before the reload", "Swarm on after the reload", "commander opens first"] as const) {
+  test("a drained run resumes across a plugin reload, " + order, async t => {
+    const f = await fixture(t);
+    const { env, runtime, options, dispatch, state, paseo } = f;
+    success(await dispatch(plan("pending")));
+    await runtime.flush();
+    await applySettings(f, toggled(env, false));
+    const { runId } = state().board;
+    await runtime.dispose();
+    env.now += 5_000;
+    Object.assign(paseo, { hosts: { list: async () => ({ self: { serverId: "local" } }) } });
+    const cold = new SwarmRuntimeService(options);
+    t.after(() => cold.dispose());
+    const current = () => cold.getRootRunSnapshot("local", root.id);
+    if (order === "Swarm on after the reload") {
+      cold.observePaseo(paseo);
+      await cold.flush();
+      assert.equal(current()?.board.status, "draining");
+      await applySettings(f, toggled(env, true), cold);
+    } else {
+      env.settings = { ...env.settings, ...toggled(env, true) };
+      if (order === "commander opens first") {
+        cold["observedPaseo"] = paseo;
+        assert.partialDeepStrictEqual(await cold.loadRun("local", root.id), { board: { runId, status: "active" } });
+      } else cold.observePaseo(paseo);
+    }
+    await cold.flush();
+    assert.partialDeepStrictEqual(current(), { reconciled: true, board: { runId, status: "active" } });
+    assert.deepEqual(statusChanges(current()!), ["draining", "active"]);
+  });
+}
+
+test("reopening before the drain is published still leaves the run active", async t => {
+  const f = await fixture(t);
+  const { env, runtime, dispatch, state } = f;
+  success(await dispatch(plan("pending")));
+  await runtime.flush();
+  const store = runtime["store"];
+  const drain = store.markDraining.bind(store);
+  let reopened: Promise<void> | undefined;
+  t.mock.method(store, "markDraining", (...[server, id, shouldCommit]: Parameters<typeof drain>) => drain(server, id, async phase => {
+    const allowed = await shouldCommit!(phase);
+    // The write has passed its last check when the setting changes again.
+    if (phase === "afterRename") reopened ??= Promise.resolve().then(() => applySettings(f, toggled(env, true)));
+    return allowed;
+  }));
+  await applySettings(f, toggled(env, false));
+  assert.ok(reopened);
+  await reopened;
+  assert.equal(state().board.status, "active");
+  assert.deepEqual(statusChanges(state()), ["draining", "active"]);
+});
+
+for (const last of [true, false]) {
+  test("rapid toggles across two runs settle on the last setting, enabled=" + last, async t => {
+    const f = await fixture(t);
+    const { env, rows, runtime, dispatch } = f;
+    const other = { ...root, id: "other" };
+    rows.push(other);
+    success(await dispatch(plan("one")));
+    success(await dispatch(plan("two"), other));
+    await runtime.flush();
+    const statuses = () => [root.id, other.id].map(id => runtime.getRootRunSnapshot("local", id)?.board.status);
+    // Each pause lets the previous change get a little further before the next one overtakes it.
+    for (const pauseMs of [0, 1, 2, 4, 8, 16, 32]) {
+      const changes: Promise<void>[] = [];
+      for (const enabled of [!last, last, !last, last]) {
+        changes.push(applySettings(f, toggled(env, enabled)));
+        if (pauseMs) await new Promise<void>(resolve => setTimeout(resolve, pauseMs));
+      }
+      await Promise.all(changes);
+      await runtime.flush();
+      assert.deepEqual(statuses(), Array(2).fill(last ? "active" : "draining"), "pause " + pauseMs);
+    }
+  });
+}
+
+test("one run that cannot be written neither delays the other nor waits for another settings change", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = await fixture(t);
+  const { env, rows, runtime, dispatch, state } = f;
+  const other = { ...root, id: "other" };
+  rows.push(other);
+  success(await dispatch(plan("one")));
+  success(await dispatch(plan("two"), other));
+  await runtime.flush();
+  await applySettings(f, toggled(env, false));
+  const store = runtime["store"];
+  const save = store.saveState.bind(store);
+  let failures = 0;
+  t.mock.method(store, "saveState", async (...[base, patch]: Parameters<typeof save>) => {
+    if (patch.context?.action === "resume_run" && base.rootCommanderId === root.id && ++failures <= 2) {
+      return { ok: false, code: "WRITE_FAILED" };
+    }
+    return save(base, patch);
+  });
+  await applySettings(f, toggled(env, true));
+  assert.equal(store.getState("local", other.id)?.board.status, "active");
+  assert.equal(state().board.status, "draining");
+  assert.equal(runtime["watchdog"].getNextDeadlineMs(), env.now + 2_000);
+  env.now += 2_000;
+  t.mock.timers.tick(2_000);
+  await runtime.flush();
+  assert.equal(failures, 3);
+  assert.equal(state().board.status, "active");
+});
+
+test("a run resumes for a sleeping commander, and an unreadable commander is asked for again", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = await fixture(t);
+  const { env, rows, runtime, dispatch, state, paseo } = f;
+  success(await dispatch(plan("pending")));
+  await runtime.flush();
+  await applySettings(f, toggled(env, false));
+  rows[0] = { ...root, status: "closed" };
+  await runtime.onAgentEnded(paseo, { id: root.id });
+  const ref = paseo.agents.ref.bind(paseo.agents);
+  let offline = true;
+  t.mock.method(paseo.agents, "ref", (id: string) => {
+    const handle = ref(id);
+    if (offline) Object.assign(handle, { refresh: async () => { throw new Error("offline"); } });
+    return handle;
+  });
+  runtime["observedPaseo"] = paseo;
+  await applySettings(f, toggled(env, true));
+  assert.equal(state().board.status, "draining");
+  assert.equal(runtime["watchdog"].getNextDeadlineMs(), env.now + 2_000);
+  offline = false;
+  env.now += 2_000;
+  t.mock.timers.tick(2_000);
+  await runtime.flush();
+  assert.equal(state().board.status, "active");
+  assert.equal(runtime["watchdog"].getNextDeadlineMs(), null);
+});
+
 test("queued settings changes and old close events cannot drain or release a reopened run", async t => {
   let openSeq = 1;
   const { env, runtime, state, dispatch, board, attach, paseo, options } = await fixture(t, 2, { getOpenSeq: () => openSeq });

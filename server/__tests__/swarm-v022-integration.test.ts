@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, rename, rm, rmdir, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { setImmediate } from "node:timers/promises";
+import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { computeTeamSyncFingerprint, DEFAULT_TEAM_SETTINGS, PARENT_AGENT_ID_LABEL, PLUGIN_ID, type TeamSettingsValues } from "../../shared/settings.ts";
 import {
   buildSwarmModeTogglePatch, computeSwarmGeneration, computeSwarmPoolPolicyGeneration, resolveSwarmModeState,
@@ -1194,6 +1194,87 @@ function stableGeneration(settings: TeamSettingsValues) {
   return computeSwarmGeneration({
     ...resolveSwarmModeState(settings.swarmMode), catalogVersion: null,
     presetId: settings.presets[0].id, teamSyncFingerprint: computeTeamSyncFingerprint(settings),
+  });
+}
+
+// The doorbell merges notices for half a second before it sends them.
+async function until(check: () => unknown) {
+  for (let waited = 0; !check(); waited += 25) {
+    assert.ok(waited < 5_000, "timed out");
+    await delay(25);
+  }
+}
+
+async function toggleSwarm(f: Awaited<ReturnType<typeof fixture>>, enabled: boolean, policy = {}) {
+  const previous = structuredClone(f.settings);
+  // Two toggles in the same millisecond would not open a new window.
+  const nowMs = Date.now() + (enabled ? 1_000 : 0);
+  Object.assign(f.settings.swarmMode, buildSwarmModeTogglePatch(f.settings.swarmMode, enabled, { nowMs }), policy);
+  await f.runtime.onSettingsChanged(f.settings, previous);
+}
+
+test("a resumed run keeps the claim in progress and its worker goes on to the pending task", async t => {
+  const f = await fixture(t);
+  await f.plan({ operationId: "launch", pool: pool(1), tasks: [task("first"), task("next")] });
+  const first = await f.pull();
+  const worker = f.worker();
+  await toggleSwarm(f, false);
+  assert.equal(f.state().board.status, "draining");
+  await toggleSwarm(f, true);
+  await f.runtime["scheduler"](f.paseo, scope.serverId).flush(rootKey);
+  assert.equal(f.state().board.status, "active");
+  assert.deepEqual(f.state().board.claims, [first]);
+  assert.deepEqual(f.worker(), worker);
+  const result = await f.done(first, true);
+  assert.ok("next" in result && result.next?.taskId === "next");
+  assert.equal(result.next.workerId, first.workerId);
+  assert.equal(f.afterCreate.mock.callCount(), 1);
+});
+
+for (const reload of [false, true]) {
+  test("a worker that finished during the drain is assigned the pending task after the resume, reload=" + reload, async t => {
+    const f = await fixture(t);
+    await f.plan({ operationId: "launch", pool: pool(1), tasks: [task("first"), task("next")] });
+    const first = await f.pull();
+    await toggleSwarm(f, false);
+    const result = await f.done(first, true);
+    assert.ok("next" in result && result.next === null);
+    f.agent().status = "idle";
+    if (reload) {
+      await f.restart();
+      f.runtime.observePaseo(f.paseo);
+      await f.runtime.flush();
+    }
+    const messages = f.workerMessages.length;
+    await toggleSwarm(f, true);
+    await f.runtime.flush();
+    await f.runtime["scheduler"](f.paseo, scope.serverId).flush(rootKey);
+    assert.equal(f.state().board.status, "active");
+    assert.partialDeepStrictEqual(f.state().board.claims, [{ taskId: "next", workerId: first.workerId, agentId: first.agentId }]);
+    await until(() => f.workerMessages.length > messages);
+    assert.deepEqual(f.workerMessages.slice(messages).map(message => message.agentId), [first.agentId]);
+    assert.equal(f.state().workerPool?.workers.length, 1);
+    assert.equal(f.afterCreate.mock.callCount(), 1);
+  });
+}
+
+for (const change of ["window", "pool policy"] as const) {
+  test("a resumed run adopts the settings that the user enabled, so another worker needs no approval, " + change, async t => {
+    const f = await fixture(t);
+    await f.plan({ operationId: "launch", pool: pool(1), tasks: [task("first"), task("second")] });
+    await f.pull();
+    const { configGeneration, poolPolicyGeneration } = f.state();
+    await toggleSwarm(f, false);
+    await toggleSwarm(f, true, change === "pool policy" ? { maxParticipants: 5 } : {});
+    const resumed = f.state();
+    assert.equal(resumed.board.status, "active");
+    assert.notEqual(resumed.configGeneration, configGeneration);
+    assert.equal(resumed.configGeneration, stableGeneration(f.settings));
+    assert.equal(resumed.poolPolicyGeneration, computeSwarmPoolPolicyGeneration(f.settings.swarmMode));
+    assert.equal(resumed.poolPolicyGeneration === poolPolicyGeneration, change === "window");
+    await f.plan({ operationId: "grow", pool: pool(2), expectedVersion: resumed.workerPool!.poolVersion });
+    assert.deepEqual(f.state().workerDispatchJobs?.map(job => [job.phase, job.errorCode]), [["queued", null], ["queued", null]]);
+    assert.equal((await f.pull(1)).taskId, "second");
   });
 }
 
