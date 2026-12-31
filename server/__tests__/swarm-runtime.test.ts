@@ -1995,6 +1995,68 @@ test("quarantine blocks planning and forbids member reset until explicit Command
   assert.equal(success(await cold.planDispatch(paseo, root, plan("next"))).runId, restored.runId);
 });
 
+test("a bound Lead can plan while its commander sleeps", async t => {
+  const { runtime, paseo, rows, dispatch, board, attach } = await fixture(t);
+  const initial = success(await dispatch({ operationId: "group", tasks: [{ ...task, taskId: "lead", allowLeadSpawn: true }] }));
+  const lead = await attach(initial.dispatches[0], "lead-agent");
+  success(await board(claim("lead"), lead));
+  rows[0] = { ...root, status: "closed" };
+  await runtime.onAgentEnded(paseo, root);
+  const ref = paseo.agents.ref;
+  const reload = t.mock.fn(async () => {
+    rows[0] = root;
+    await runtime.onAgentOpened(paseo, root);
+  });
+  t.mock.method(paseo.agents, "ref", (id: string) => ({ ...ref(id), reload }));
+  const result = success(await runtime.planSwarm(paseo, lead, plan("helper")));
+  assert.partialDeepStrictEqual(result, { tasks: [{ taskId: "helper", parentTaskId: "lead" }] });
+  assert.equal(reload.mock.callCount(), 1);
+});
+
+test("a Helper can resume and report to a sleeping Lead after both ancestors close", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { runtime, env, paseo, rows, dispatch, board, attach, state } = await fixture(t);
+  const initial = success(await dispatch({ operationId: "group", tasks: [{ ...task, taskId: "lead", allowLeadSpawn: true }] }));
+  const lead = await attach(initial.dispatches[0], "lead-agent");
+  success(await board(claim("lead"), lead));
+  const child = success(await dispatch(plan("child"), lead));
+  const helper = await attach(child.dispatches[0], "helper", lead.id);
+  success(await board(claim("child"), helper));
+  lead.status = "closed";
+  await runtime.onAgentEnded(paseo, lead);
+  rows[0] = { ...root, status: "closed" };
+  await runtime.onAgentEnded(paseo, root);
+  const loads: string[] = [];
+  const deliveries: string[] = [];
+  const ref = paseo.agents.ref;
+  t.mock.method(paseo.agents, "ref", (id: string) => ({
+    ...ref(id),
+    async reload() {
+      loads.push(id);
+      const agent = rows.find(row => row.id === id)!;
+      agent.status = "idle";
+      await runtime.onAgentOpened(paseo, agent);
+    },
+    queue: { list: async () => ({ items: [], held: false }) },
+    async send() { deliveries.push(id); },
+  }));
+  assert.equal(state().reservations[0].status, "bound");
+  const auth = await runtime.authorizeOpenBefore(paseo, {
+    ...nativeOpen(child.dispatches[0], helper.id), reason: "resume", metadata: helper.metadata, parentAgentId: lead.id,
+  }, { root: { ...root, status: "closed" }, parent: { ...lead, status: "closed" }, maxDepth: 2 });
+  assert.equal(auth.authorized, true);
+  assert.deepEqual(loads, []);
+  success(await board({ action: "post", operationId: "report", taskId: "child", expectedVersion: 2,
+    messageKind: "mention", toAgentId: lead.id, body: "Ready for review" }, helper));
+  assert.deepEqual(loads, [root.id, lead.id]);
+  for (let i = 0; i < 20; i++) {
+    env.now += 500;
+    t.mock.timers.tick(500);
+    await runtime.flush();
+  }
+  assert.deepEqual(deliveries.filter(id => id === lead.id), [lead.id]);
+});
+
 test("Lead authorization is live, requires ownership, native create, depth, and current subtree", async t => {
   const { dispatch, attach, board, env, state, rows } = await fixture(t, 10);
   const initial = success(await dispatch({ operationId: "group", tasks: [

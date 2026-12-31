@@ -94,7 +94,8 @@ async function fixture(t: TestContext, faults: {
     directory: join(directory, "state"), homeDir: directory, getSettings: () => settings, isReady: () => true,
     permissionReconcileMs: faults.permissionReconcileMs, getOpenSeq: faults.getOpenSeq,
     getDesktopProtectedAgentIds: () => desktop,
-    getAgentCapabilities: () => ({ tools: true, disabledTools: [], limited: false, reasons: [], appendSystemPrompt: true,
+    getAgentCapabilities: id => rows.get(id)?.status === "closed" ? undefined : ({
+      tools: true, disabledTools: [], limited: false, reasons: [], appendSystemPrompt: true,
       workspaceManage: typeof paseo.workspaces.create === "function" }),
     catalogCache: { ensureFreshDetailed: async () => ({
       fresh: true, version: "catalog", providers: [{ provider: "codex", status: "ready" as const, label: "Codex",
@@ -364,6 +365,92 @@ async function planHelper(f: Fixture) {
   success(await f.runtime.planDispatch(f.paseo, lead, { operationId: "delegate", tasks: [task("helper")] }));
   return { lead, helper: f.agent("helper") };
 }
+
+test("an SDK Helper resumes under sleeping ancestors and delivers one completion to its Lead", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const f = await fixture(t);
+  const { lead, helper } = await planHelper(f);
+  await f.board({ operationId: "take-helper", taskId: "helper", action: "claim", expectedVersion: 1 }, helper);
+  await f.board({ operationId: "start-helper", taskId: "helper", action: "update", status: "in_progress", expectedVersion: 2 }, helper);
+  f.sends.length = 0;
+  for (const agent of [f.root, lead]) {
+    Object.assign(agent, { status: "closed" });
+    await f.runtime.onAgentEnded(f.paseo, agent);
+  }
+  const resume = (agent: typeof lead, parent: typeof lead) => f.runtime.authorizeOpenBefore(f.paseo, {
+    ...agent, agentId: agent.id, purpose: "interactive", reason: "resume",
+  }, { root: f.root, parent, maxDepth: 2 });
+  assert.partialDeepStrictEqual(await resume(lead, f.root), { authorized: true, binding: { roleKind: "lead" } });
+  assert.partialDeepStrictEqual(await resume(helper, lead), { authorized: true, binding: { roleKind: "helper" } });
+  helper.currentModeId = "admin";
+  assert.equal((await resume(helper, lead)).authorized, false);
+  helper.currentModeId = "plan";
+  Object.assign(lead, { disabledTools: ["create_agent"] });
+  assert.equal((await resume(helper, lead)).authorized, false);
+  Object.assign(lead, { disabledTools: [] });
+  const loads: string[] = [];
+  const ref = f.paseo.agents.ref;
+  t.mock.method(f.paseo.agents, "ref", (id: string) => ({
+    ...ref(id),
+    async reload() {
+      loads.push(id);
+      const agent = f.rows.get(id)!;
+      if (id === lead.id) assert.ok((await resume(lead, f.root)).authorized);
+      agent.status = "idle";
+      await f.runtime.onAgentOpened(f.paseo, agent);
+    },
+  }));
+  await f.board({ operationId: "done-helper", taskId: "helper", action: "update", status: "done", expectedVersion: 3,
+    evidence: "tests passed" }, helper);
+  assert.deepEqual(loads, [f.root.id, lead.id]);
+  t.mock.timers.tick(500);
+  await until(() => !!f.state().journal?.events.some(event => event.wakeReason === "completion" && event.deliveryStatus === "queued"));
+  t.mock.timers.tick(10_000);
+  await f.runtime.flush();
+  assert.deepEqual(f.sends.map(send => send.id), [lead.id]);
+  assert.match(f.sends[0].text, /helper 已完成/);
+});
+
+test("a ticket-only Lead keeps its place while an awake Helper is bound", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const f = await fixture(t);
+  const group = await f.plan([{ ...task("lead"), allowLeadSpawn: true }], { autoDispatch: false });
+  const lead = { ...f.root, id: "lead", parentAgentId: f.root.id, labels: group.dispatches[0].createAgentParams.labels };
+  f.rows.set(lead.id, lead);
+  assert.ok((await f.open(lead)).authorized);
+  await f.board({ action: "claim", taskId: "lead", operationId: "claim", expectedVersion: 1 }, lead);
+  const child = success(await f.runtime.planDispatch(f.paseo, lead,
+    { operationId: "child", tasks: [task("helper")], autoDispatch: false }));
+  const helper = { ...f.root, id: "helper", parentAgentId: lead.id, labels: child.dispatches[0].createAgentParams.labels };
+  f.rows.set(helper.id, helper);
+  const open = (reason: "create" | "resume") => f.runtime.authorizeOpenBefore(f.paseo, {
+    ...helper, agentId: helper.id, purpose: "interactive", reason,
+  }, { root: f.root, parent: lead, maxDepth: 2 });
+  assert.ok((await open("create")).authorized);
+  await f.board({ action: "claim", taskId: "helper", operationId: "take-helper", expectedVersion: 1 }, helper);
+  t.mock.timers.tick(60 * 60_000);
+  Object.assign(lead, { status: "closed" });
+  await f.runtime.onAgentEnded(f.paseo, lead);
+  await f.board({ action: "read" });
+  assert.ok(f.state().reservations.every(ticket => ticket.status === "bound"));
+  assert.ok((await open("resume")).authorized);
+  const ref = f.paseo.agents.ref;
+  const loads: string[] = [];
+  t.mock.method(f.paseo.agents, "ref", (id: string) => ({
+    ...ref(id), async reload() {
+      loads.push(id);
+      Object.assign(lead, { status: "idle" });
+      await f.runtime.onAgentOpened(f.paseo, lead);
+    },
+  }));
+  await f.board({ action: "read" }, helper);
+  assert.deepEqual(loads, [lead.id]);
+  Object.assign(lead, { status: "closed" });
+  await f.runtime.onAgentEnded(f.paseo, lead);
+  f.rows.delete(helper.id);
+  await f.runtime.onAgentEnded(f.paseo, helper);
+  assert.ok(f.state().reservations.every(ticket => ticket.status !== "bound"));
+});
 
 test("opening and ending 1,000 non-Root sessions leaves no permission checks or closure fences", async t => {
   const f = await fixture(t);
