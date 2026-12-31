@@ -2023,6 +2023,39 @@ test("current worker distinguishes unavailable evidence from changed model and t
   assert.deepEqual((await f.open("resume"))?.tools.map(tool => tool.name), ["team_swarm_board"]);
 });
 
+test("restoring a resident board defers reload until background commands finish", async t => {
+  const f = await residentEntry(t, "active", false);
+  assert.deepEqual((await f.open("refresh"))?.tools ?? [], []);
+  const runtime = f.runtime();
+  const ref = f.paseo.agents.ref;
+  const work: { count: number; runningCount?: number } = { count: 2, runningCount: 1 };
+  Object.assign(f.agent, { backgroundWork: work });
+  const reload = t.mock.fn(async () => {
+    const opened = await f.open("resume");
+    assert.deepEqual(opened?.tools.map(tool => tool.name), ["team_swarm_board"]);
+  });
+  t.mock.method(f.paseo.agents, "ref", (id: string) => id === f.agent.id ? { ...ref(id), reload } : ref(id));
+  f.setTeam(true);
+  success(await runtime.executeBoardAction(f.paseo, f.root, { action: "read" }));
+  success(await runtime.planSwarm(f.paseo, f.root, { operationId: "assign", pool: [],
+    tasks: [{ taskId: "next", title: "Verify", roleId: "backend", goal: "Run checks" }] }));
+  const advance = async () => {
+    t.mock.timers.tick(2_100);
+    await runtime["scheduler"](f.paseo, "local").flush();
+    return runtime.getRootRunSnapshot("local", f.root.id)!.board.claims ?? [];
+  };
+  assert.deepEqual(await advance(), []);
+  assert.equal(reload.mock.callCount(), 0);
+  delete work.runningCount;
+  assert.deepEqual(await advance(), []);
+  assert.equal(reload.mock.callCount(), 0);
+  work.runningCount = 0;
+  let claims = await advance();
+  for (let i = 0; i < 5 && !claims.length; i++) claims = await advance();
+  assert.equal(reload.mock.callCount(), 1);
+  assert.equal(claims[0]?.agentId, f.agent.id);
+});
+
 for (const mode of ["assigned", "active"] as const) {
   test("resident opened without a team regains its board before " + (mode === "assigned" ? "a mention" : "a new claim"), async t => {
     const f = await residentEntry(t, mode, false);

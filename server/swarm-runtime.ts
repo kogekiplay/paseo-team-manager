@@ -43,7 +43,7 @@ import {
   hasSwarmBatchConflict, buildSwarmNativeDispatchSpec, containsPrivateDiagnostic, detectSensitiveSwarmUrlUserinfo,
   expandSwarmPlanInput, isSwarmMemberDispatchable, redactSwarmReadableText,
   SWARM_TICKET_LABEL_KEY, type SwarmDispatchResultItem, type SwarmPoolTarget,
-  isSensitiveSwarmIssue, sanitizeSwarmHint, sanitizeSwarmPublicSummary, sanitizeSwarmReadableMessage,
+  isSafeSwarmPublicId, isSensitiveSwarmIssue, sanitizeSwarmHint, sanitizeSwarmPublicSummary, sanitizeSwarmReadableMessage,
   sanitizeSwarmReadableSummary, sensitiveSwarmTextReason,
   serializeSwarmPlanRequest, validateSwarmTaskDag, type ExpandedSwarmTask, type SwarmNativeDispatchSpec,
 } from "../shared/swarm-plan.ts";
@@ -348,6 +348,7 @@ const MAX_SCAN_REFRESHES = 3;
 // catalog and the original operation.
 const ANCESTOR_RELOAD_TIMEOUT_MS = 12_000;
 const MAX_CLOSED_AGENTS = 4096;
+const MAX_INTERRUPTED_TURN_READS = 5;
 const STARTUP_RESUME_GRACE_MS = 5 * 60_000;
 
 function inputFailure(issues: readonly z.core.$ZodIssue[]): SwarmRuntimeFailure {
@@ -2726,7 +2727,9 @@ export class SwarmRuntimeService {
   private readonly taskBindings = new Map<string, Map<string, { runId: string; attempt: number; scanSeq: number }>>();
   private readonly closedAgents = new Map<string, CloseEvidence & { openSeq?: number; interrupted?: boolean }>();
   private readonly startupResumeDeadline: number;
-  private readonly closedWorkerTurns = new Map<string, { runId: string; claimId: string; check: Promise<boolean> }>();
+  private readonly closedWorkerTurns = new Map<string, {
+    runId: string; claimId: string; attempts: number; check?: Promise<boolean | null>;
+  }>();
   private readonly activeCloseSeqs = new Map<string, number>();
   private readonly retiredCloseSeqByAgent = new Map<string, CloseEvidence>();
   private readonly treeCloseSeqByOwner = new Map<string, CloseEvidence>();
@@ -4771,8 +4774,8 @@ export class SwarmRuntimeService {
     const page = await boundedRead(() => ref.timeline.refetch({ direction: "tail", limit: 20 }), this.signal, 2_000);
     const agent = page.agent;
     if (ref.address.serverId !== serverId || page.agentId !== id || page.error || page.reset || page.gap ||
-        page.staleCursor || page.hasNewer || agent?.id !== id || agent.status !== "closed" || agent.archivedAt ||
-        agent.lastError || !("lastSettledTurnId" in agent)) return false;
+        page.staleCursor || page.hasNewer || agent?.id !== id) return null;
+    if (agent.status !== "closed" || agent.archivedAt || agent.lastError || !("lastSettledTurnId" in agent)) return false;
     // The first interrupted turn has an explicit null settlement. Older hosts
     // omit this field, and untagged history is not proof of an interruption.
     const settled = agent.lastSettledTurnId;
@@ -4787,14 +4790,23 @@ export class SwarmRuntimeService {
     if (this.closedAgents.get(key)?.interrupted || this.turns.has(agentId)) return true;
     let probe = this.closedWorkerTurns.get(key);
     if (!probe || probe.runId !== runId || probe.claimId !== claimId) {
-      const check = this.readInterruptedTurn(paseo, serverId, agentId).catch(() => false);
-      probe = { runId, claimId, check };
+      probe = { runId, claimId, attempts: 0 };
       this.closedWorkerTurns.set(key, probe);
       if (this.closedWorkerTurns.size > MAX_CLOSED_AGENTS) {
         this.closedWorkerTurns.delete(this.closedWorkerTurns.keys().next().value!);
       }
     }
-    if (!await probe.check || this.closedWorkerTurns.get(key) !== probe || this.disposed) return false;
+    // Share the in-flight read. Only a later scan retries an inconclusive result for the same claim.
+    if (!probe.check) {
+      if (probe.attempts >= MAX_INTERRUPTED_TURN_READS) return false;
+      probe.attempts++;
+      probe.check = this.readInterruptedTurn(paseo, serverId, agentId).catch(() => null);
+    }
+    const check = probe.check;
+    const interrupted = await check;
+    if (this.closedWorkerTurns.get(key) !== probe || this.disposed || probe.check !== check) return false;
+    if (interrupted === null) delete probe.check;
+    if (!interrupted) return false;
     const close = this.closedAgents.get(key);
     if (close) close.interrupted = true;
     return true;
@@ -5724,6 +5736,9 @@ export class SwarmRuntimeService {
         state.workerPool.poolVersion !== expected.workerPool.poolVersion ||
         this.authorizationVersion(state) !== expected.authorizationVersion ||
         this.options.getDesktopProtectedAgentIds?.().has(id) || this.turns.has(id)) return "stale";
+    // Unlike sending a notification, a host reload clears the session's background commands.
+    const work = agent?.backgroundWork;
+    if ((work?.runningCount ?? work?.count ?? 0) > 0) return "stale";
     if (restoring) {
       if (!agent || agent.id !== id || !queue || isSwarmAgentBusy({ ...agent, queue }) ||
           !this.options.needsWorkerBoard?.(id) || !this.enabled()) return "stale";
@@ -7621,7 +7636,9 @@ export class SwarmRuntimeService {
       };
     });
     const contracts = board.contracts.slice(-64).map(contract => ({
-      contractKey: contract.contractKey, version: contract.version, status: contract.status,
+      // A legacy key can be a host path. Keep the contract row without publishing that identifier.
+      contractKey: isSafeSwarmPublicId(contract.contractKey) ? contract.contractKey : "[REDACTED]",
+      version: contract.version, status: contract.status,
       summary: sanitizeSwarmReadableMessage(contract.title, 300),
       taskId: contract.taskId ?? null, breaking: contract.breaking, updatedAtMs: contract.updatedAtMs,
     }));

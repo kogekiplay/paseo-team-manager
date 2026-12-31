@@ -158,6 +158,24 @@ test("a crash without close hooks stages one exit at the end of startup grace", 
   assert.equal(host.sent.length, 1);
 });
 
+test("a crash without close hooks retries a timed out timeline scan and reports exactly one exit", async t => {
+  const host = await swarmHost(t, { timers: t.mock.timers });
+  const [claim] = await host.start();
+  await host.before(host.agent(), "interrupted");
+  const reads = host.calls.get("timeline.refetch") ?? 0;
+  host.timeoutNext("timeline.refetch");
+  await host.restart();
+  await host.summary();
+  await run(host, grace - 1);
+  assert.deepEqual(exits(host), []);
+  await run(host, 15_000);
+  assert.equal(exits(host, claim.taskId).length, 1);
+  await host.summary();
+  await run(host, 15_000);
+  assert.equal(exits(host).length, 1);
+  assert.equal(host.calls.get("timeline.refetch"), reads + 2);
+});
+
 test("reopening after delivery leaves the receipt and allows a later interruption", async t => {
   const host = await swarmHost(t, { timers: t.mock.timers });
   const [claim] = await host.start();

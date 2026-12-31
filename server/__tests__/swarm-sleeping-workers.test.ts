@@ -335,18 +335,19 @@ for (const resume of [false, true]) {
   });
 }
 
-test("an unreadable timeline keeps a sleeping owner reachable without repeated probes", async t => {
-  const host = await swarmHost(t, { timers: t.mock.timers });
+test("a persistently unreadable timeline keeps a sleeping owner reachable after five probes", async t => {
+  const failAt: number[] = [];
+  const host = await swarmHost(t, { timers: t.mock.timers, faults: { "timeline.refetch": { failAt } } });
   const [claim] = await host.start();
   await host.before(host.agent(), "unfinished");
   await host.reload();
   const reads = host.calls.get("timeline.refetch") ?? 0;
-  host.timeoutNext("timeline.refetch");
+  for (let i = 1; i <= 5; i++) failAt.push(reads + i);
   await host.close(host.agent());
   await host.advance(grace);
-  await host.summary();
+  for (let i = 0; i < 8; i++) await host.summary();
   assert.ok(!exitReported(host));
-  assert.equal(host.calls.get("timeline.refetch"), reads + 1);
+  assert.equal(host.calls.get("timeline.refetch"), reads + 5);
   success(await host.board(mention(claim.taskId)));
   await receive(host, "mention");
 });

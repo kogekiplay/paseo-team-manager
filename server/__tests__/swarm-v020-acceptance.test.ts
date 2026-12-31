@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -12,11 +12,13 @@ import {
 } from "../../shared/contracts.ts";
 import { DEFAULT_TEAM_SETTINGS, LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL, parseTeamSettings } from "../../shared/settings.ts";
 import { buildSwarmModeTogglePatch } from "../../shared/swarm-mode.ts";
-import { SWARM_TICKET_LABEL_KEY } from "../../shared/swarm-plan.ts";
+import { postSwarmMessage } from "../../shared/swarm-board.ts";
+import { swarmContractKeyInput, SWARM_TICKET_LABEL_KEY } from "../../shared/swarm-plan.ts";
 import type { HostPaseoApi } from "../paseo-types.ts";
 import { SWARM_LAUNCH_DIGEST_KEY } from "../swarm-dispatch.ts";
 import { SwarmLaunchRejected, SwarmPlanRequiredError, SwarmRuntimeService, type SwarmDispatch } from "../swarm-runtime.ts";
 import { scanSwarmHostAgents } from "../swarm-scope.ts";
+import { SwarmRootSnapshotSchema } from "../swarm-snapshot-compat.ts";
 import { fileName, SwarmStore } from "../swarm-store.ts";
 import { capabilities, commanderSnapshot, notifications } from "./test-helpers.ts";
 
@@ -28,7 +30,7 @@ const scope = { workspaceId: "main", rootCommanderId: "root" };
 const task = (taskId: string) => ({ taskId, roleId: "backend", title: taskId, goal: "Review " + taskId });
 
 async function fixture(t: TestContext, {
-  withHistory = false, invalidSettings = false, workspaceEnabled = true, backendAutoAccept = false,
+  withHistory = false, legacyContractKeys = [] as string[], invalidSettings = false, workspaceEnabled = true, backendAutoAccept = false,
 } = {}) {
   const cwd = await mkdtemp(join(tmpdir(), "swarm-v020-"));
   const [preset, ...otherPresets] = DEFAULT_TEAM_SETTINGS.presets;
@@ -115,7 +117,7 @@ async function fixture(t: TestContext, {
     await dispose?.();
     await rm(cwd, { recursive: true, force: true });
   });
-  if (withHistory) {
+  if (withHistory || legacyContractKeys.length) {
     const store = new SwarmStore({ paseoHome: cwd });
     try {
       const run = await store.getOrCreateRun("local", root.id, "history");
@@ -130,6 +132,22 @@ async function fixture(t: TestContext, {
       assert.ok(saved.ok, JSON.stringify(saved.ok ? null : saved));
     } finally {
       await store.dispose();
+    }
+    if (legacyContractKeys.length) {
+      // Older snapshots can contain keys that are no longer valid event IDs. Restore them before the plugin boots.
+      const path = join(cwd, "plugin-data", "paseo-team-manager", "swarm-v1", fileName("local", root.id));
+      const saved = SwarmRootSnapshotSchema.parse(JSON.parse(await readFile(path, "utf8")));
+      const { serverId, rootCommanderId, runId, generation } = saved.board;
+      const actor = { serverId, rootCommanderId, runId, generation, agentId: root.id, roleId: "commander", bound: true };
+      for (const [index, contractKey] of legacyContractKeys.entries()) {
+        const result = postSwarmMessage(saved.board, {
+          actor, operationId: "old-" + index, nowMs: saved.updatedAtMs, kind: "contract", contractKey,
+          body: "Contract " + index, summary: "Title " + index,
+        });
+        assert.ok(result.ok);
+        saved.board = result.board;
+      }
+      await writeFile(path, JSON.stringify(SwarmRootSnapshotSchema.parse(saved)));
     }
   }
   process.env.PASEO_HOME = cwd;
@@ -1655,6 +1673,18 @@ test("workspace, detail and changes redact whole historical messages before trun
   assert.deepEqual(board.recentMessages.map(message => message.body), [
     ...Array(secrets.length * 2).fill("[REDACTED]"), "", "保留\t换行\n和路径 /tmp/log", "GET /api",
   ]);
+});
+
+test("legacy path contract keys keep detail, changes and workspace readable after cold load", async t => {
+  const f = await fixture(t, { legacyContractKeys: ["/api/v1", "api/v1", "orders"] });
+  assert.equal(swarmContractKeyInput.safeParse("/api/v1").success, false);
+  const { board, dashboard } = await messageViews(f);
+  assert.deepEqual(board.contracts?.map(item => [item.contractKey, item.summary]), [
+    ["[REDACTED]", "Title 0"], ["api/v1", "Title 1"], ["orders", "Title 2"],
+  ]);
+  assert.deepEqual(board.recentMessages.slice(-3).map(message => message.body), ["Contract 0", "Contract 1", "Contract 2"]);
+  assert.equal(dashboard.messageRoutes.at(-1)?.contractKey, "orders");
+  assert.doesNotMatch(JSON.stringify([board, dashboard]), /"\/api\/v1"/);
 });
 
 test("persisted directed messages stay aligned with routes cropped to 256 KiB", async t => {
