@@ -1,8 +1,9 @@
 import { commanderSnapshot, capabilities, createScope, notifications } from "./test-helpers.ts";
+import { success, swarmHost } from "./helpers/swarm-host.ts";
 import { applyDesktopQaPatch } from "../../shared/desktop-qa-settings.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rename, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -17,7 +18,7 @@ import {
 } from "../../shared/contracts.ts";
 import { LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL, parseTeamSettings, teamSettings } from "../../shared/settings.ts";
 import { buildSwarmModeTogglePatch } from "../../shared/swarm-mode.ts";
-import { SWARM_LABEL_KEYS, SWARM_METADATA_KEYS } from "../../shared/swarm-scope.ts";
+import { SWARM_LABEL_KEYS, SWARM_METADATA_KEYS, SWARM_WORKER_LABEL_KEYS } from "../../shared/swarm-scope.ts";
 import { SwarmRuntimeService, type SwarmDispatch } from "../swarm-runtime.ts";
 import { SwarmStore } from "../swarm-store.ts";
 import { SwarmWatchdogScheduler } from "../swarm-watchdog.ts";
@@ -1891,6 +1892,210 @@ test("live queues require a ready cache and stop on invalidation, disable or dis
   onList = undefined;
   await verifyUnqueried(panel);
   await verifyUnqueried(history);
+});
+
+async function residentEntry(t: TestContext,
+  mode: "active" | "completed" | "replaced" | "missing" | "assigned" | "retired" | "draining" = "active", enabled = true) {
+  // after hooks run in order. Stop the new contribution before the host
+  // removes its temporary snapshot directory and restores PASEO_HOME.
+  let dispose: ReturnType<typeof contribute> | undefined;
+  t.after(async () => { await dispose?.(); });
+  const host = await swarmHost(t, { timers: t.mock.timers });
+  const { root, paseo, settings } = host;
+  if (mode === "assigned") await host.start();
+  else success(await host.submit({ operationId: "first", pool: [{ roleId: "backend", count: 1 }] }));
+  const agent = host.agent();
+  await host.complete(agent);
+  if (mode === "completed" || mode === "replaced") {
+    success(await host.board({ action: "complete_run", operationId: "finish", expectedVersion: host.state().board.revision }));
+    if (mode === "replaced") {
+      success(await host.submit({ operationId: "second", newRun: true, pool: [{ roleId: "backend", count: 1 }] }));
+    }
+  }
+  if (mode === "retired") {
+    success(await host.submit({ operationId: "retire", pool: [{ roleId: "backend", count: 0 }] }));
+    assert.equal(host.state().workerPool?.workers[0].state, "retired");
+  }
+  if (mode === "draining") success(await host.runtime["store"].markDraining("local", root.id));
+  await host.runtime.dispose();
+  // Boot a fresh contribution with the dispatcher's actual persisted snapshot.
+  if (mode !== "missing") {
+    const data = join(process.env.PASEO_HOME!, "plugin-data", "paseo-team-manager");
+    await mkdir(data, { recursive: true });
+    await rename(join(root.cwd, "state"), join(data, "swarm-v1"));
+  }
+  const observer = t.mock.method(SwarmRuntimeService.prototype, "observePaseo");
+  const fixture = createServerFixture(async () => ({ status: "ready", revision: "1", values: { ...settings, enabled } }));
+  dispose = contribute(fixture.context);
+  const labels = { ...agent.labels, [PARENT_AGENT_ID_LABEL]: root.id };
+  const metadata = agent.metadata as typeof interactiveOpen.metadata;
+  const open = async (reason: typeof interactiveOpen.reason, patch: Partial<typeof interactiveOpen> = {}) => {
+    const request = { ...interactiveOpen, agentId: agent.id, provider: agent.provider, workspaceId: agent.workspaceId,
+      cwd: agent.cwd, labels, metadata, reason, ...patch };
+    return await fixture.hooks.get("agent.open.before")!({ request }, { paseo }) as typeof interactiveOpen | undefined;
+  };
+  const runtime = () => observer.mock.calls[0].this as SwarmRuntimeService;
+  const setTeam = (enabled: boolean) => fixture.updateSettings({
+    status: "ready", revision: enabled ? "3" : "2", values: { ...settings, enabled },
+  });
+  return { host, agent, labels, metadata, root, paseo, open, runtime, setTeam, fixture };
+}
+
+function ordinaryWorker(result: typeof interactiveOpen | undefined) {
+  assert.deepEqual(result?.tools, []);
+  assert.match(result!.appendSystemPrompt!.join(""), /团队子智能体.*backend/);
+  assert.doesNotMatch(result!.appendSystemPrompt!.join(""), /team_swarm_|claim_next/);
+}
+
+for (const mode of ["completed", "replaced", "missing", "retired"] as const) {
+  test("Paseo 0.23.2 resumes and refreshes an ordinary member after worker removal: " + mode, async t => {
+    const f = await residentEntry(t, mode);
+    f.agent.status = "closed";
+    ordinaryWorker(await f.open("resume"));
+    f.agent.status = "idle";
+    ordinaryWorker(await f.open("refresh", { capabilities: { ...capabilities, disabledTools: ["create_agent"] } }));
+    f.host.timeoutNext("agents.refresh");
+    ordinaryWorker(await f.open("resume"));
+    const state = f.runtime()["store"].getState("local", f.root.id);
+    assert.ok(!state || state.board.status === "completed" ||
+      !state.workerPool?.workers.some(worker => worker.agentId === f.agent.id && worker.state !== "retired"));
+    const pull = await f.runtime().executeBoardAction(f.paseo, f.agent, {
+      action: "claim_next", operationId: "old-pull", expectedVersion: 1,
+    });
+    assert.equal(pull.ok, false);
+    const child = { ...interactiveOpen, agentId: "child", reason: "create", labels: {
+      [PARENT_AGENT_ID_LABEL]: f.agent.id, [LABEL_KEYS.role]: "backend",
+    } };
+    await f.fixture.hooks.get("agent.open.before")!({ request: child }, { paseo: f.paseo });
+  });
+}
+
+for (const mode of ["active", "draining"] as const) {
+  test("Paseo 0.23.2 verifies a resident on both resume and refresh: " + mode, async t => {
+    const f = await residentEntry(t, mode);
+    f.agent.status = "closed";
+    assert.deepEqual((await f.open("resume"))?.tools.map(tool => tool.name), ["team_swarm_board"]);
+    f.agent.status = "idle";
+    assert.deepEqual((await f.open("refresh"))?.tools.map(tool => tool.name), ["team_swarm_board"]);
+  });
+}
+
+test("resident history skips authorization while create still requires the original launch receipt", async t => {
+  const f = await residentEntry(t, "completed");
+  const { [SWARM_WORKER_LABEL_KEYS.workerId]: id, ...metadata } = f.metadata;
+  assert.ok(id);
+  for (const patch of [{}, { metadata }, { metadata: { ...metadata, [SWARM_WORKER_LABEL_KEYS.workerId]: "changed" } }]) {
+    await assert.rejects(f.open("create", patch), /SWARM_LAUNCH_MISMATCH/);
+    for (const reason of ["create", "resume", "refresh"] as const) {
+      assert.equal(await f.open(reason, { ...patch, purpose: "history" }), undefined);
+    }
+  }
+});
+
+test("resident reopens after archival or disabling the commander, Swarm, or team", async t => {
+  const f = await residentEntry(t);
+  Object.assign(f.root, { archivedAt: new Date().toISOString() });
+  ordinaryWorker(await f.open("refresh"));
+  Object.assign(f.root, { archivedAt: null, metadata: { [METADATA_KEYS.teamEnabled]: false } });
+  ordinaryWorker(await f.open("resume"));
+  Object.assign(f.root, { metadata: {} });
+  f.fixture.updateSettings({ status: "ready", revision: "2", values: {
+    ...f.host.settings, swarmMode: buildSwarmModeTogglePatch(f.host.settings.swarmMode, false),
+  } });
+  ordinaryWorker(await f.open("refresh"));
+  f.setTeam(false);
+  assert.deepEqual((await f.open("resume"))?.tools ?? [], []);
+});
+
+test("current worker distinguishes unavailable evidence from changed model and tools", async t => {
+  const f = await residentEntry(t);
+  f.host.timeoutNext("agents.refresh");
+  await assert.rejects(f.open("resume"), /暂时.*重发/);
+  const store = f.runtime()["store"];
+  t.mock.method(store, "ensureLoaded", async () => { throw new Error("unreadable"); }, { times: 1 });
+  await assert.rejects(f.open("refresh"), /暂时.*重发/);
+  f.agent.model = "other";
+  await assert.rejects(f.open("resume"), /模型.*恢复/);
+  f.agent.model = "main";
+  for (const patch of [{ tools: false }, { disabledTools: ["create_agent"] }]) {
+    await assert.rejects(f.open("refresh", { capabilities: { ...capabilities, ...patch } }), /工具.*恢复/);
+  }
+  assert.deepEqual((await f.open("resume"))?.tools.map(tool => tool.name), ["team_swarm_board"]);
+});
+
+for (const mode of ["assigned", "active"] as const) {
+  test("resident opened without a team regains its board before " + (mode === "assigned" ? "a mention" : "a new claim"), async t => {
+    const f = await residentEntry(t, mode, false);
+    assert.deepEqual((await f.open("refresh"))?.tools ?? [], []);
+    const runtime = f.runtime();
+    const state = () => runtime["store"].getState("local", f.root.id)!;
+    const ref = f.paseo.agents.ref;
+    const events: string[] = [];
+    let allowReload = false;
+    let attempts = 0;
+    t.mock.method(f.paseo.agents, "ref", (id: string) => {
+      const handle = ref(id);
+      if (id !== f.agent.id) return handle;
+      return {
+        ...handle,
+        async reload() {
+          attempts++;
+          if (!allowReload) throw new Error("Host busy");
+          if (mode === "active" && state().board.claims?.length) events.push("premature claim");
+          const opened = await f.open("resume");
+          events.push(...opened?.tools.map(tool => tool.name) ?? []);
+        },
+        async send(...args: Parameters<typeof handle.send>) {
+          events.push("send");
+          return handle.send(...args);
+        },
+      };
+    });
+    f.setTeam(true);
+    success(await runtime.executeBoardAction(f.paseo, f.root, { action: "read" }));
+    if (mode === "assigned") {
+      success(await runtime.executeBoardAction(f.paseo, f.root, { action: "post", operationId: "reply",
+        messageKind: "mention", toTaskId: state().board.claims![0].taskId, body: "Please check" }));
+    } else {
+      success(await runtime.planSwarm(f.paseo, f.root, { operationId: "assign", pool: [],
+        tasks: [{ taskId: "next", title: "Verify", roleId: "backend", goal: "Run checks" }] }));
+    }
+    const advance = async () => {
+      t.mock.timers.tick(500);
+      await runtime["scheduler"](f.paseo, "local").flush();
+      if (state().board.claims?.length) await runtime["doorbell"](f.paseo, "local").ring(f.root.id, f.agent.id);
+    };
+    for (let i = 0; i < 10 && !attempts; i++) await advance();
+    assert.ok(attempts);
+    assert.equal(events.length, 0);
+    assert.equal(state().board.claims?.length, mode === "assigned" ? 1 : 0);
+    allowReload = true;
+    for (let i = 0; i < 20 && !events.includes("send"); i++) await advance();
+    assert.deepEqual(events, ["team_swarm_board", "send"]);
+    assert.equal(state().board.claims?.[0].agentId, f.agent.id);
+  });
+}
+
+test("a previous resident's still attached tool explains completion without accessing the replacement board", async t => {
+  const f = await residentEntry(t);
+  const tool = (await f.open("resume"))!.tools.find(tool => tool.name === "team_swarm_board")!;
+  const runtime = f.runtime();
+  const call = (input: object) => runtime.executeBoardAction(f.paseo, f.root, input);
+  const read = success(await call({ action: "read" }));
+  success(await call({ action: "complete_run", operationId: "finish", expectedVersion: read.revision }));
+  const board = t.mock.method(runtime, "executeBoardAction");
+  const context = { paseo: f.paseo, notifications, signal: new AbortController().signal,
+    agent: { ...commanderSnapshot(f.agent.id, f.agent.cwd), ...f.agent, metadata: f.metadata } };
+  for (const replacement of [false, true]) {
+    if (replacement) {
+      success(await runtime.planSwarm(f.paseo, f.root, { operationId: "replace", newRun: true,
+        pool: [{ roleId: "backend", count: 0 }] }));
+    }
+    const result = await tool.execute({ action: "read" }, context);
+    assert.match(result.text ?? "", /已结束.*直接回复/);
+    assert.doesNotMatch(result.text ?? "", /FORBIDDEN_ROLE|HOST_UNAVAILABLE/);
+    assert.equal(board.mock.callCount(), 0);
+  }
 });
 
 test("Paseo 0.22.4 opens bind labels once, route Helper cleanup to Root and resume draining on disk", async t => {

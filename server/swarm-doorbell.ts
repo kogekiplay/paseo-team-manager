@@ -91,6 +91,7 @@ export interface SwarmDoorbellDependencies {
   withdrawAgentMessage?(agentId: string, messageId: string): Promise<{ withdrawn: boolean; reason?: string } | boolean | void>;
   currentRootState?(rootId: string): SwarmDoorbellRoot | null;
   refreshCapacity?(rootId: string): Promise<void>;
+  restoreWorkerBoard?(rootId: string, agentId: string): Promise<void>;
   inspectAgentState(agentId: string): Promise<SwarmDoorbellAgentState | null>;
   listReceiptIds?(agentId: string): Promise<ReadonlySet<string>>;
   /** Post-commit observer. The patch already contains the journal draft. */
@@ -2275,6 +2276,11 @@ export class SwarmDoorbell {
     if (agentId !== rootId) await this.deps.refreshCapacity?.(rootId);
     const snapshot = this.deps.currentRootState ? this.deps.currentRootState(rootId)
       : await this.deps.withRootLock(rootId, async () => this.deps.readRootState(rootId));
+    // Reopening re-enters the plugin. Do it outside the Root lock, before
+    // inspecting the live queue and rechecking the delivery gates.
+    if (snapshot?.swarmActive && snapshot.board.status === "active" && targetFor(snapshot, agentId, options.deliveryKey)?.member.workerId) {
+      await this.deps.restoreWorkerBoard?.(rootId, agentId);
+    }
     const alerts = snapshot?.parentAlerts?.filter(item => item.recipientId === agentId && pendingParentAlert(item));
     const missing = alerts?.length && !targetFor(snapshot, agentId);
     const host = missing ? "permanent" : await this.inspect(agentId);

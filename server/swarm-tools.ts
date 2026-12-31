@@ -5,7 +5,7 @@ import {
 import {
   containsPrivateDiagnostic, isSafeSwarmPublicId, MAX_SWARM_PLAN_BATCH, redactSwarmReadableText, sanitizeSwarmHint, SWARM_TICKET_LABEL_KEY,
 } from "../shared/swarm-plan.ts";
-import { SWARM_METADATA_KEYS } from "../shared/swarm-scope.ts";
+import { parseSwarmWorkerMarkers, SWARM_METADATA_KEYS } from "../shared/swarm-scope.ts";
 import { SWARM_SNAPSHOT_WARNING } from "../shared/swarm-board.ts";
 import { workspaceDispatchHint } from "./swarm-dispatch.ts";
 import type { SwarmDispatch, SwarmRuntimeFailure, SwarmRuntimeService } from "./swarm-runtime.ts";
@@ -170,6 +170,11 @@ export function createSwarmBoardTool(runtime: SwarmRuntimeService, isReady = () 
     async execute(input, { agent, paseo, signal }) {
       try {
         if (!isReady()) return failure({ ok: false, code: "SWARM_INACTIVE" });
+        const worker = parseSwarmWorkerMarkers(undefined, agent.metadata);
+        if (worker && await runtime.isFormerWorker(paseo, agent.id, worker)) {
+          const hint = "本轮已结束，直接回复即可。";
+          return swarmResponse(hint, { ok: false, status: "completed", retry: "no", hint });
+        }
         const result = await runtime.executeBoardAction(paseo, agent, input, signal);
         if (!result.ok) return failure(result);
         let text = "**蜂群黑板** · " + result.status + " · 修订 " + result.revision;
