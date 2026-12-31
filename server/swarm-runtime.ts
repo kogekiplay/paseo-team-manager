@@ -42,7 +42,7 @@ import {
   hasSwarmBatchConflict, buildSwarmNativeDispatchSpec, containsPrivateDiagnostic, detectSensitiveSwarmUrlUserinfo,
   expandSwarmPlanInput, isSwarmMemberDispatchable, redactSwarmReadableText,
   SWARM_TICKET_LABEL_KEY, type SwarmDispatchResultItem, type SwarmPoolTarget,
-  isSafeSwarmPublicText, isSensitiveSwarmIssue, sanitizeSwarmHint, sanitizeSwarmPublicSummary, sanitizeSwarmReadableMessage,
+  isSensitiveSwarmIssue, sanitizeSwarmHint, sanitizeSwarmPublicSummary, sanitizeSwarmReadableMessage,
   sanitizeSwarmReadableSummary, sensitiveSwarmTextReason,
   serializeSwarmPlanRequest, validateSwarmTaskDag, type ExpandedSwarmTask, type SwarmNativeDispatchSpec,
 } from "../shared/swarm-plan.ts";
@@ -126,7 +126,7 @@ import {
 import { claimDetails, evidenceNotice, taskDependencies, taskIndexEntry } from "./swarm-board-read.ts";
 import { SwarmWatchdogRetry, SwarmWatchdogScheduler } from "./swarm-watchdog.ts";
 import { queueCommanderWrite, readToolCatalog, type CatalogCache } from "./tools.ts";
-import { buildSwarmDashboardProjection, dashboardPublicSummary, projectSwarmBoardSnapshot, requiresSwarmMessageRedaction } from "./swarm-dashboard.ts";
+import { buildSwarmDashboardProjection, projectSwarmBoardSnapshot } from "./swarm-dashboard.ts";
 
 const turnOutcomePriority = { completed: 0, canceled: 1, failed: 2 };
 const deterministicDispatchErrors = new Set([
@@ -467,17 +467,16 @@ function journalPosition(state: SwarmRootRuntimeState) {
   return { eventSeq: seq, evictedThroughSeq };
 }
 
-function publicSummary(text: string) {
-  const line = sanitizeSwarmReadableSummary(text);
-  return isSafeSwarmPublicText(line) ? line : "[REDACTED]";
-}
-
 function publicBriefSummary(brief: SwarmBrief) {
   const summary = summarizeSwarmBrief(brief);
-  const redact = (text: string) => sanitizeSwarmReadableMessage(text, 300);
+  // A stored brief can predate control stripping. Its fields must still be non-empty.
+  function field(text: string) {
+    const readable = redactSwarmReadableText(text);
+    return readable.trim() ? readable : "[REDACTED]";
+  }
   return {
-    ...summary, goal: sanitizeSwarmReadableMessage(summary.goal, 1000),
-    acceptance: summary.acceptance.map(redact), nonGoals: summary.nonGoals.map(redact),
+    ...summary, goal: field(summary.goal),
+    acceptance: summary.acceptance.map(field), nonGoals: summary.nonGoals.map(field),
   };
 }
 
@@ -1980,25 +1979,10 @@ function workspaceDashboard(view: RootView, state: SwarmRootRuntimeState | null)
   for (const job of state?.dispatchJobs ?? []) {
     if (holdsSwarmDispatchSlot(job)) bindingAgentIds.add(job.preallocatedAgentId);
   }
-  const projection = buildSwarmDashboardProjection({
+  return buildSwarmDashboardProjection({
     rootCommanderId, localServerId, agentsById, pendingWakeupAgentIds, bindingAgentIds, directoryComplete,
     routing: state ? routingContext(context, state) : null,
   });
-  if (!state) return projection;
-
-  // The public graph selects visible rows and applies its byte budget. Only the
-  // same-Root panel can show routes in an independently authored summary.
-  const messages = new Map(state.board.messages.map(message => [message.messageId, message]));
-  for (const row of projection.recentMessages) {
-    if (row.body !== "[REDACTED]") continue;
-    const message = messages.get(row.messageId);
-    if (!message || requiresSwarmMessageRedaction(message)) continue;
-    const summary = sanitizeSwarmReadableSummary(message.summary);
-    if (/\b(?:systemPrompt|initialPrompt|prompt|contractValue|handoff)["']?\s*[:=]/i.test(summary) ||
-        message.body.replace(/[\r\n\t]+/g, " ").trim().startsWith(summary)) continue;
-    row.body = summary;
-  }
-  return projection;
 }
 
 function deliveryReady(state: SwarmRootRuntimeState, member: SwarmRunMember) {
@@ -7017,18 +7001,21 @@ export class SwarmRuntimeService {
     const board = manager.state?.board;
     const task = board?.tasks.find(item => item.taskId === parsed.data.taskId);
     if (!task?.claimMode || !board) return denied("TASK_NOT_FOUND");
-    const participants = (board.claims ?? []).filter(row => row.taskId === task.taskId).map(row => ({
-      claimId: row.claimId, slotId: row.slotId, workerId: row.workerId, agentId: row.agentId, roleId: row.roleId,
-      workspaceId: row.workspaceId, status: row.status, updatedAtMs: row.lastProgressAtMs ?? row.claimedAtMs,
-      ...(row.progressNote && { summary: publicSummary(row.progressNote) }),
-    }));
+    const participants = (board.claims ?? []).filter(row => row.taskId === task.taskId).map(row => {
+      const note = row.progressNote ?? row.blocker;
+      return {
+        claimId: row.claimId, slotId: row.slotId, workerId: row.workerId, agentId: row.agentId, roleId: row.roleId,
+        workspaceId: row.workspaceId, status: row.status, updatedAtMs: row.lastProgressAtMs ?? row.claimedAtMs,
+        ...(note && { summary: sanitizeSwarmReadableMessage(note, 300) }),
+      };
+    });
     const participations = task.participations?.map(({ version, workerEpoch, ...entry }) =>
-      ({ ...entry, summary: publicSummary(entry.summary) })) ?? [];
+      ({ ...entry, summary: sanitizeSwarmReadableMessage(entry.summary, 300) })) ?? [];
     const output = swarmPoolDetailOutputSchema.safeParse({
       ok: true, taskId: task.taskId, claimMode: task.claimMode, settlement: task.settlement, quorum: task.quorum,
       participants, participations,
       ...(parsed.data.includeLateProposals && { lateProposals: task.lateProposals.map(({ evidence, blocker, ...item }) =>
-        ({ ...item, summary: publicSummary(evidence ?? blocker ?? item.status) })) }),
+        ({ ...item, summary: sanitizeSwarmReadableMessage(evidence ?? blocker ?? item.status, 300) })) }),
     });
     return output.success ? output.data : denied("INVALID_SNAPSHOT");
   }
@@ -7176,7 +7163,7 @@ export class SwarmRuntimeService {
     });
     const contracts = board.contracts.slice(-64).map(contract => ({
       contractKey: contract.contractKey, version: contract.version, status: contract.status,
-      summary: dashboardPublicSummary(contract.title, contract.body),
+      summary: sanitizeSwarmReadableMessage(contract.title, 300),
       taskId: contract.taskId ?? null, breaking: contract.breaking, updatedAtMs: contract.updatedAtMs,
     }));
     const fileClaims = (board.fileClaims ?? []).slice(-128).map(claim => ({
@@ -7190,7 +7177,7 @@ export class SwarmRuntimeService {
       fromRoleId: message.authorRoleId, toAgentId: message.toAgentIds[0] ?? null, toRoleId: message.toRoleIds[0] ?? null,
       ...(message.toTaskId && { toTaskId: message.toTaskId }),
       taskId: message.taskId ?? null, createdAtMs: message.createdAtMs,
-      body: requiresSwarmMessageRedaction(message) ? "[REDACTED]" : sanitizeSwarmText(message.body, 300),
+      body: message.body,
     }));
     const summary = WorkspaceSwarmBoardSummarySchema.parse({
       snapshotUpdatedAtMs: nowMs, contracts, fileClaims, ...journalPosition(state),
@@ -7245,13 +7232,14 @@ export class SwarmRuntimeService {
     onAgents?.(snapshot.titleDirectory, snapshot.state.serverId, summary);
     const { nextBeforeSeq, ...page } = projectedEventPage(snapshot.state, { afterSeq, limit }, poolRequested);
     const { sections, ids } = changedFields(page.events);
+    const includeMessages = page.events.some(event => event.kind === "message_posted" || event.kind === "contract_updated");
     const { tasks, counts, contracts, fileClaims, recentMessages, authoritativeCapacity, watchdog, brief } = summary;
     return {
       ...page, ...pool, changedSections: [...sections],
       // Workers and file claims can change pending reasons without an event for the waiting task.
       tasks: tasks.filter(task => ids.has(task.taskId) || (pool && task.status === "pending") ||
         (dashboard && task.ownerAgentId !== null && !task.ownerNavigable)),
-      counts, contracts, fileClaims, recentMessages, authoritativeCapacity, watchdog, brief,
+      counts, contracts, fileClaims, ...(includeMessages && { recentMessages }), authoritativeCapacity, watchdog, brief,
       ...(dashboard && { dashboard }),
     };
   }

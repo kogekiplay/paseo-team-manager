@@ -135,14 +135,15 @@ test("pool dashboard counts only live and current submitted seats and keeps coll
   const third = claim(second.board, a);
   const board = structuredClone(success(updateSwarmClaim(third.board, {
     actor: second.member, nowMs: 4, operationId: "submit", claimId: second.claim.claimId, claimVersion: 1,
-    status: "done", evidence: "Tests passed",
+    status: "done", evidence: "Tests passed /tmp/log\nstack: ok",
   }, second.context)).board);
   const submitted = board.tasks[0].participations![0];
   board.tasks[0].participations!.push(
     { ...submitted, claimId: "failed", status: "failed" }, { ...submitted, claimId: "revoked", status: "revoked" },
     { ...submitted, claimId: "old-seat", slotAttempt: 2 },
   );
-  board.claims![0].progressNote = "systemPrompt: private";
+  board.claims![0].progressNote = "systemPrompt: /tmp/path\nTypeError: ".padEnd(400, "字");
+  board.claims![1].progressNote = "x".repeat(310) + " non\u202ece=example";
   const assigned = (row: PoolWorker): PoolWorker => ({ ...row, state: "assigned", updatedAtMs: 3, idleSinceMs: null,
     assignment: { taskId: "joint", attempt: 1 } });
   const { dashboard, summary: snapshot, pool } = project(board, [assigned(c), b, assigned(a)]);
@@ -164,10 +165,11 @@ test("pool dashboard counts only live and current submitted seats and keeps coll
   });
   assert.equal("pendingReason" in joint, false);
   assert.equal(joint.participants?.length, 3);
-  assert.equal(joint.participants?.[0].summary, "[REDACTED]");
+  assert.equal(joint.participants?.[0].summary, board.claims![0].progressNote.slice(0, 300));
+  assert.equal(joint.participants?.[1].summary, "[REDACTED]");
   assert.deepEqual(joint.participants?.[2], {
     agentId: "b", workerId: "w-b", workspaceId: "ws", claimId: second.claim.claimId, slotId: second.claim.slotId,
-    roleId: "backend", status: "submitted", summary: "Tests passed", updatedAtMs: 4,
+    roleId: "backend", status: "submitted", summary: "Tests passed /tmp/log\nstack: ok", updatedAtMs: 4,
   });
   assert.deepEqual(dashboard.coParticipationEdges, [
     { fromAgentId: "a", toAgentId: "b", taskId: "joint", claimIds: [third.claim.claimId, second.claim.claimId] },
@@ -176,7 +178,7 @@ test("pool dashboard counts only live and current submitted seats and keeps coll
   ]);
   assert.deepEqual(dashboard.graph.edges, []);
   assert.equal(dashboard.graph.retainedMessageCount, 0);
-  assert.doesNotMatch(JSON.stringify(snapshot), /systemPrompt|Private objective|workerEpoch|old-seat/);
+  assert.doesNotMatch(JSON.stringify(snapshot), /example|Private objective|workerEpoch|old-seat/);
 });
 
 test("pending reasons follow approval, dependency, resource, role and ready order, with scoped file claims", () => {

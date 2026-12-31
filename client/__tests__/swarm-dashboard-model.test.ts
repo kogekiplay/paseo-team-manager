@@ -2151,6 +2151,32 @@ function makeRunDelta(
   };
 }
 
+it("keeps message bodies across pages that omit them and replaces the window on a message page", () => {
+  const recentMessages = Array.from({ length: 51 }, (_, index) => ({
+    messageId: "message-" + index,
+    kind: "mention" as const,
+    fromAgentId: "root",
+    fromRoleId: "commander",
+    toAgentId: "worker",
+    toRoleId: null,
+    taskId: null,
+    body: ("消息" + index).padEnd(1500, "文"),
+    createdAtMs: index,
+  }));
+  const initial = makeRunBoard({ recentMessages: recentMessages.slice(0, 50) });
+  const first = applySwarmChangesToBoard(initial,
+    makeRunDelta({ hasMore: true, eventSeq: 7, nextAfterSeq: 6 }));
+  assert.ok(first);
+  assert.deepEqual(first.recentMessages, initial.recentMessages);
+  const last = applySwarmChangesToBoard(first, makeRunDelta({
+    eventSeq: 7, nextAfterSeq: 7, recentMessages: recentMessages.slice(1),
+  }));
+  assert.ok(last);
+  assert.deepEqual(last.recentMessages, recentMessages.slice(1));
+  const idle = applySwarmChangesToBoard(last, makeRunDelta({ eventSeq: 7, nextAfterSeq: 7 }));
+  assert.deepEqual(idle?.recentMessages, last.recentMessages);
+});
+
 describe("v0.22.0 W4B: worker pool projection model", () => {
   it("uses fixtures the wire schema accepts", () => {
     WorkspaceSwarmBoardSummarySchema.parse(makeRunBoard());
