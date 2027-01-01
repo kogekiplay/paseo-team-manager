@@ -4,7 +4,7 @@
 
 让 Paseo 顶层会话与显式指定的下级指挥（「指挥 / Commander」）**自动知道**自己需要统筹当前工作区项目、如何组建并调度子智能体团队，同时坚持**指挥只负责规划、拆解、派发与验收，不直接修改业务代码**。
 
-v0.23.1 使用开发 SDK `@getpaseo/plugin@0.22.3`，daemon 和 app 均要求 Paseo `>=0.22.0`。插件由宿主提供运行环境，零运行时第三方依赖，兼容桌面端、Web 与移动端（iOS/Android）及明暗主题、中英文界面。
+v0.24.0 使用开发 SDK `@getpaseo/plugin@0.22.3`，daemon 和 app 均要求 Paseo `>=0.22.0`。插件由宿主提供运行环境，零运行时第三方依赖，兼容桌面端、Web 与移动端（iOS/Android）及明暗主题、中英文界面。
 
 自 v0.22.1 起，同一 Paseo 宿主的黑板协作文本保留 Web/API 路由和本机文件路径。密钥、密码、带凭据的 URL 和内部票据仍须脱敏。共享投影继续省略私有字段，黑板可见性在同一宿主上仍严格按 Root 隔离。
 
@@ -574,6 +574,14 @@ Swarm 启用后，指挥可随时通过 `team_swarm_plan` 提交任务或 `pool`
 - 对已归档的 `poolProtocol=1` 运行，冷恢复核验工作树缺失及相关持有者状态后，在一次快照提交中撤销对应的 `board.claims`，向 `participations` 写入标记为 `WORKSPACE_RETIRED` 的撤销记录，清空对应席位，退役工人并释放租约。协作任务保留其他工作区的活跃席位。其他工作区的在线空闲工人或在途通知只延后运行结束，缺失工作区的认领仍可释放。单次恢复最多退役 256 个不同的 Root 与工作区组合，独立于 12 次重建重试预算。查询缺失工作区期间遇到本地并发写入会重新扫描，避免旧认领导致全服持续返回 `CLAIM_INDEX_UNAVAILABLE`。
 - 输入框团队胶囊始终请求 `team.session_state`。当 `projectId === null`、请求失败且没有可用快照时，客户端进入 `projectless-unavailable`，以中性只读样式展示本地识别的成员角色和重试入口。升级至服务端插件可读取无项目工作区的 Paseo 版本后，首次成功响应即恢复服务端授权的团队控制。
 
+**v0.24.0 结构化审查阻断裁决与双向版本协商**
+
+- `blocker` 和 `finding` 在原消息上保存可选的 `ruling`，包含 `decision`（`accepted` 或 `rejected`）、必填的 `reason`、裁决人及角色、时间和裁决修订号。运行处于 `active` 时，根指挥或管理该任务的 Lead 可通过 `rule_finding` 裁决，禁止自裁。Dashboard 的 `accept_finding` 与 `reject_finding` 复用同一写入路径。
+- CAS 按消息校验 `expectedVersion = ruling?.revision ?? revision`。首次裁决使用原消息版本，改判使用上次裁决版本。原消息 ID 和修订号保持稳定，增量读取按最新变更分页。每次成功写入追加 `finding_ruled`，记录消息 ID 和 `ACCEPTED` 或 `REJECTED`。活动流仅在事件版本与当前裁决版本一致时展示理由。
+- Doorbell 按原消息版本清理对应的阻塞提醒。内存中有批次投递记录时，逐项确认已读或失效后才撤回整批。冷恢复后，只有回执满足 `count === 1 && fromSeq === throughSeq` 且该事件确认为过期阻塞提醒时，才因裁决撤回。多条批次保留，避免误撤同批定向消息。
+- 服务端在 `team.workspace_state` 声明 `reviewRulingsSupported: true`，内嵌消息沿用旧结构。客户端仅在能力值为 `true` 时向详情、增量和事件接口传 `includeReviewRulings: true`。未声明能力时省略参数，兼容 v0.23.1 的严格输入。服务端仅按此参数返回裁决字段和事件，工人池投影独立协商，事件过滤先于分页。
+- 概览与消息板在打开裁决草稿时冻结 `expectedVersion`。并发改判触发 `VERSION_CONFLICT`，用户重新打开表单后按最新版本提交。未确认写入以 `rule:${messageId}:${expectedVersion}` 区分目标，同版本相同内容的断线重试沿用 `operationId`，跨版本改判生成新操作 ID。
+
 #### v0.20.0 看板只读投影与目录失效
 
 `team.workspace_state` 声明 `dashboardVersion: 1` 后，客户端才在 `team.swarm_board_detail` 和 `team.swarm_changes` 中请求该版本并订阅目录变化。旧服务端沿用原输入和黑板订阅。V1 由 `server/swarm-dashboard.ts` 的 `buildSwarmDashboardProjection` 基于同次 Root 扫描、绑定和可见消息创建，只读 DTO `SwarmDashboardProjectionV1` 随响应返回，运行快照仍为 v1。客户端按 Root、`runId`、`generation` 和 `revision` 核对投影与黑板。
@@ -915,4 +923,4 @@ v0.21.1 新增两项预检。
 
 推送到 `main` 或更新拉取请求时，GitHub Actions 在 macOS 和 Linux 上使用 Node 26.14.0，依次执行 `npm ci`、`npm run typecheck`、`npm test` 和 `npm run version:check`。`main` 的推送另跑 `npm run test:scale`，验证 128 个常驻工人的基线。
 
-准备发版时运行 `npm run version:set -- 0.23.1`（把示例替换成目标版本）。脚本同步 npm 清单与锁文件、插件清单及文档开头的当前版本。运行 `npm run version:check` 可检查一致性，失败时会列出文件和行号。
+准备发版时运行 `npm run version:set -- 0.24.0`（把示例替换成目标版本）。脚本同步 npm 清单与锁文件、插件清单及文档开头的当前版本。运行 `npm run version:check` 可检查一致性，失败时会列出文件和行号。

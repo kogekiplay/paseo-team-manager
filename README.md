@@ -1,6 +1,6 @@
 # Paseo Team Manager
 
-Paseo Team Manager v0.23.1 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The plugin pins the development SDK to `0.22.3` and declares zero third-party runtime dependencies. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
+Paseo Team Manager v0.24.0 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The plugin pins the development SDK to `0.22.3` and declares zero third-party runtime dependencies. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
 
 Starting in v0.22.1, collaboration text on the same Paseo host's Swarm board preserves web and API routes and local file paths. Swarm still redacts secrets such as keys, passwords, URLs with embedded credentials and internal tickets. Private fields remain outside shared projections, and board visibility still enforces strict isolation between Roots on the same host.
 
@@ -758,6 +758,15 @@ The Commander instructions now say to follow the host's MCP calling convention. 
 - **Review reminders.** Once all tasks end, Stall sends at most one review reminder for the current progress cycle and skips failures from earlier cycles. Swarm saves the pause immediately when the Commander reads the full board, reads the latest progress or Stall event (even across a gap in the read cursor), or submits a plan that only shrinks the pool. A new plan commits the tasks and the updated progress sequence together. The Watchdog restarts and Doorbell discards unsent reminders from the previous cycle.
 - **Deleted worktrees.** After verifying an archived pool run, Swarm revokes claims for the missing checkout, records `WORKSPACE_RETIRED` in each affected task’s participation history, and releases the corresponding workers and leases. Collaborators and idle workers in other checkouts keep their seats. Each recovery can retire up to 256 missing workspaces and has a separate retry budget for concurrent writes. This lets other Commanders claim work again after a deleted checkout caused `CLAIM_INDEX_UNAVAILABLE`.
 - **Managed workspaces without a project.** If an older Paseo server cannot read the session, the composer’s team pill shows a read-only label, the local role when available, and **Retry**. The session stays usable. The pill still requests session state, so team controls return automatically after upgrading to a Paseo version that supports these workspaces.
+
+## Structured review rulings in v0.24.0
+
+During an active Swarm run, the root Commander can accept or reject a blocker or finding. A Lead can use the board tool for tasks they manage. Authors cannot rule on their own reports. Every decision, including a change of ruling, requires a reason.
+
+- **Dashboard.** For worker pools, open **Overview → Review Rulings** to see pending blockers and findings from Reviewers and Advisors alongside earlier decisions. In runs with or without a pool, **Board** cards show the current status, decision maker and reason. You can rule or change a ruling inline. **Activity** records each decision and shows the reason only when it matches that revision. The sidebar feed shows the latest outcome.
+- **Write a ruling.** Use MCP `team_swarm_board(action:"resolve", resolution:"rule_finding")` with `decision` set to `accepted` or `rejected`, or RPC `team.swarm_pool_decide(decision:"accept_finding"|"reject_finding")`. Supply `messageId`, `reason`, `operationId` and `expectedVersion = ruling?.revision ?? revision` from the message. The RPC also takes the workspace and root Commander IDs. Each successful write emits a `finding_ruled` audit event. A stale version returns `VERSION_CONFLICT`. Read the latest ruling before submitting a new decision. Retry an unconfirmed write with the same operation ID and version.
+- **Reminders.** Doorbell retires the pending alert for the ruled blocker. It withdraws a queued batch only when every reminder in it has been read or is stale. After a restart, it keeps multi-item batches and withdraws a stale blocker only when the receipt identifies that single event.
+- **Compatibility with v0.23.1.** Check `team.workspace_state.reviewRulingsSupported === true` before sending `includeReviewRulings: true` to `team.swarm_board_detail`, `team.swarm_changes` or `team.swarm_events`. Omit the flag on older servers. The embedded workspace board and requests without this opt-in retain the earlier message and event formats, including for clients that request `poolProjectionVersion: 1`.
 
 ## Installation
 
