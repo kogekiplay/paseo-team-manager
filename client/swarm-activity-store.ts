@@ -402,6 +402,8 @@ export interface SwarmActivitySnapshot {
   readonly focusedMemberId?: string | null;
   /** Negotiated pool projection version (`1` when enabled, `null` for servers without the pool). */
   readonly poolProjectionVersion: SwarmPoolProjectionVersion | null;
+  /** True when the server advertised review ruling support and the controller opts into ruling projections. */
+  readonly includeReviewRulings?: boolean;
   /**
    * Worker pool of the current run, or null when it has none. Read the pool from
    * here: the copy on `dashboard` can be older after an incremental sync.
@@ -450,6 +452,7 @@ export const EMPTY_SWARM_ACTIVITY_SNAPSHOT: SwarmActivitySnapshot = {
   }),
   focusedMemberId: null,
   poolProjectionVersion: null,
+  includeReviewRulings: false,
   pool: null,
   poolDetail: IDLE_SWARM_POOL_DETAIL,
 };
@@ -600,6 +603,13 @@ export interface SwarmActivityControllerOptions {
    * the worker pool or call its RPCs.
    */
   readonly poolProjectionVersion?: SwarmPoolProjectionVersion | null;
+  /**
+   * Negotiated from `team.workspace_state.reviewRulingsSupported`, separately from
+   * `dashboardVersion` and `poolProjectionVersion`. Only when explicitly `true`
+   * does the controller pass `includeReviewRulings: true` on board/changes/events
+   * RPCs and permit `accept_finding`/`reject_finding` decisions.
+   */
+  readonly includeReviewRulings?: boolean;
   readonly coalesceDelayMs?: number;
   readonly pageSize?: number;
   readonly reconnectDelaysMs?: readonly number[];
@@ -658,6 +668,7 @@ export class SwarmActivityController {
   private readonly dashboardVersion: SwarmDashboardProjectionVersion | null;
   private readonly dashboardV1Enabled: boolean;
   private readonly poolProjectionVersion: SwarmPoolProjectionVersion | null;
+  private readonly includeReviewRulings: boolean;
   private readonly coalesceDelayMs: number;
   private readonly pageSize: number;
   private readonly reconnectDelaysMs: readonly number[];
@@ -738,6 +749,7 @@ export class SwarmActivityController {
       options.poolProjectionVersion === SWARM_POOL_PROJECTION_VERSION
         ? SWARM_POOL_PROJECTION_VERSION
         : null;
+    this.includeReviewRulings = options.includeReviewRulings === true;
     this.projectionAvailable = this.dashboardV1Enabled;
     this.directorySubscriptionSupported =
       this.dashboardV1Enabled &&
@@ -786,6 +798,7 @@ export class SwarmActivityController {
       scopeKey: this.buildScopeKey(null, 0),
       focusedMemberId: null,
       poolProjectionVersion: this.poolProjectionVersion,
+      includeReviewRulings: this.includeReviewRulings,
       pool: null,
       poolDetail: IDLE_SWARM_POOL_DETAIL,
     };
@@ -818,10 +831,17 @@ export class SwarmActivityController {
     );
   }
 
+  private buildReviewRulingsOption(): Pick<
+    SwarmBoardDetailInput,
+    "includeReviewRulings"
+  > {
+    return this.includeReviewRulings ? { includeReviewRulings: true } : {};
+  }
+
   /** Older servers reject unknown keys, so a version is sent only once negotiated. */
   private buildProjectionVersions(): Pick<
     SwarmBoardDetailInput,
-    "dashboardVersion" | "poolProjectionVersion"
+    "dashboardVersion" | "poolProjectionVersion" | "includeReviewRulings"
   > {
     return {
       ...(this.dashboardVersion !== null && {
@@ -830,6 +850,7 @@ export class SwarmActivityController {
       ...(this.poolProjectionVersion !== null && {
         poolProjectionVersion: this.poolProjectionVersion,
       }),
+      ...this.buildReviewRulingsOption(),
     };
   }
 
@@ -1425,6 +1446,7 @@ export class SwarmActivityController {
         runId: detailBoard.runId,
         generation: detailBoard.generation,
         limit: this.pageSize,
+        ...this.buildReviewRulingsOption(),
       });
 
       if (this.disposed || epoch !== this.requestEpoch) {
@@ -2372,16 +2394,23 @@ export class SwarmActivityController {
   }
 
   /**
-   * Approves or rejects a proposed task or a worker waiting for authorization.
+   * Approves or rejects a proposed task, a worker waiting for authorization,
+   * or a blocker/finding review ruling.
    *
-   * `expectedVersion` is the task's own `version` for a proposal and `poolVersion`
-   * for an authorization.
+   * `expectedVersion` is the task's own `version` for a proposal, `poolVersion`
+   * for an authorization, and `ruling?.revision ?? revision` for a finding ruling.
    */
   async decidePool(
     request: SwarmPoolDecideRequest,
   ): Promise<SwarmPoolWriteResult> {
     const send = this.transport.decidePool?.bind(this.transport);
-    if (!send || !this.canUsePool()) {
+    const isFindingRuling =
+      request.decision === "accept_finding" ||
+      request.decision === "reject_finding";
+    const allowed = isFindingRuling
+      ? this.canRuleFindings()
+      : this.canUsePool();
+    if (!send || !allowed) {
       return { status: "unavailable" };
     }
     const input = { ...request, ...this.buildPoolWriteScope(request) };
@@ -2390,6 +2419,10 @@ export class SwarmActivityController {
 
   private canUsePool(): boolean {
     return !this.disposed && this.poolProjectionVersion !== null;
+  }
+
+  private canRuleFindings(): boolean {
+    return !this.disposed && this.includeReviewRulings;
   }
 
   private buildPoolWriteScope(request: {
@@ -2546,6 +2579,7 @@ export class SwarmActivityController {
         generation: targetGeneration,
         beforeSeq,
         limit: this.pageSize,
+        ...this.buildReviewRulingsOption(),
       });
 
       const currentBoard = this.snapshot.board;

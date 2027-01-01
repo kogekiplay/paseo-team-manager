@@ -34,6 +34,7 @@ import type {
 import {
   buildBoardActivityNotes,
   isRedactedSwarmText,
+  parseBoardMessageRevision,
   type BoardActivityNote,
 } from "./swarm-board-model.ts";
 import {
@@ -53,6 +54,7 @@ const QUICK_EVENT_KIND_FILTERS: readonly SwarmEventKind[] = [
   "peer_wake",
   "status_changed",
   "review_rejected",
+  "finding_ruled",
   "blocked",
   "file_conflict",
   "contract_updated",
@@ -76,10 +78,14 @@ function formatEventTimestamp(tsMs: number): string {
 }
 
 function getEventTone(
-  { kind, severity }: SwarmEvent,
+  { kind, severity, summary }: SwarmEvent,
   colors: PluginTheme["colors"],
 ): string {
   switch (kind) {
+    case "finding_ruled":
+      return summary === "ACCEPTED"
+        ? colors.statusSuccess
+        : colors.statusWarning;
     case "review_rejected":
     case "blocked":
     case "file_conflict":
@@ -440,6 +446,10 @@ interface SwarmEventItemProps
   readonly item: SwarmEvent;
   /** What a worker pool event says. Undefined for all other events. */
   readonly note: BoardActivityNote | undefined;
+  /** For `finding_ruled`, the ruling reason from the corresponding message if in window. */
+  readonly rulingReason?: string | null;
+  /** For `finding_ruled`, the original message revision if in window. */
+  readonly messageRevision?: number | null;
   readonly styles: ReturnType<typeof createStyles>;
 }
 
@@ -447,6 +457,8 @@ interface SwarmEventItemProps
 const SwarmEventItem = memo(function SwarmEventItem({
   item,
   note,
+  rulingReason = null,
+  messageRevision = null,
   agentLabelById,
   agentDisplayPartsById,
   theme,
@@ -553,7 +565,19 @@ const SwarmEventItem = memo(function SwarmEventItem({
         label: t(PEER_WAKE_DELIVERY_STATUS_LABEL_KEYS[peerWake.deliveryStatus]),
         color: toneColor,
       }
-    : (poolEvent?.badge ?? null);
+    : item.kind === "finding_ruled"
+      ? {
+          label: t(
+            item.summary === "ACCEPTED"
+              ? "events.findingRuled.acceptedBadge"
+              : "events.findingRuled.rejectedBadge",
+          ),
+          color:
+            item.summary === "ACCEPTED"
+              ? theme.colors.statusSuccess
+              : theme.colors.statusWarning,
+        }
+      : (poolEvent?.badge ?? null);
   const wakeRouteLine = peerWake
     ? t("events.peerWakeRoute", {
         source: peerWake.sourceLabel ?? t("events.peerWakeSystemActor"),
@@ -566,6 +590,38 @@ const SwarmEventItem = memo(function SwarmEventItem({
   const describeEvent = (): string | null => {
     if (peerWake) return describePeerWakeSummary(peerWake.summary, t);
     if (poolEvent) return poolEvent.text;
+    if (item.kind === "finding_ruled") {
+      const accepted = item.summary === "ACCEPTED";
+      const rev = parseBoardMessageRevision(
+        item.messageId ?? "",
+        messageRevision,
+      );
+      const cleanReason =
+        rulingReason && !isRedactedSwarmText(rulingReason)
+          ? rulingReason.trim()
+          : "";
+      if (rev !== null) {
+        if (cleanReason) {
+          return t(
+            accepted
+              ? "events.findingRuled.acceptedWithReason"
+              : "events.findingRuled.rejectedWithReason",
+            { revision: rev, reason: cleanReason },
+          );
+        }
+        return t(
+          accepted
+            ? "events.findingRuled.acceptedSummary"
+            : "events.findingRuled.rejectedSummary",
+          { revision: rev },
+        );
+      }
+      return t(
+        accepted
+          ? "events.findingRuled.acceptedFallback"
+          : "events.findingRuled.rejectedFallback",
+      );
+    }
     if (item.kind === "watchdog_flagged") {
       // A worker that fails to start is flagged with an error code.
       if (item.workerId && item.summary) return t("events.workerStartFailed");
@@ -819,9 +875,8 @@ export const SwarmEventFeed = memo(function SwarmEventFeed({
     ],
   );
 
-  const bodyByMessageId = useMemo(
-    () =>
-      new Map(recentMessages?.map(({ messageId, body }) => [messageId, body])),
+  const messageById = useMemo(
+    () => new Map(recentMessages?.map((msg) => [msg.messageId, msg])),
     [recentMessages],
   );
 
@@ -830,13 +885,30 @@ export const SwarmEventFeed = memo(function SwarmEventFeed({
   const hiddenMessageText = t("board.privateMessagePlaceholder");
   const renderEventItem = useCallback(
     ({ item }: { readonly item: SwarmEvent }) => {
-      const body = item.messageId && bodyByMessageId.get(item.messageId);
+      const matchedMessage = item.messageId
+        ? messageById.get(item.messageId)
+        : undefined;
+      const body = matchedMessage?.body;
       const isRedacted = isRedactedSwarmText(body);
+      const rulingReason =
+        item.kind === "finding_ruled"
+          ? (matchedMessage?.ruling?.reason ?? null)
+          : null;
+      const messageRevision =
+        item.kind === "finding_ruled"
+          ? (matchedMessage?.revision ?? null)
+          : null;
       return (
-        <View key={getEventKey(item)} style={styles.itemCard}>
+        <View
+          key={getEventKey(item)}
+          testID={`swarm-event-item-${item.seq}`}
+          style={styles.itemCard}
+        >
           <SwarmEventItem
             item={item}
             note={activityNotes.get(item.seq)}
+            rulingReason={rulingReason}
+            messageRevision={messageRevision}
             agentLabelById={agentLabelById}
             agentDisplayPartsById={agentDisplayPartsById}
             theme={theme}
@@ -858,8 +930,8 @@ export const SwarmEventFeed = memo(function SwarmEventFeed({
       activityNotes,
       agentDisplayPartsById,
       agentLabelById,
-      bodyByMessageId,
       hiddenMessageText,
+      messageById,
       onJumpToTask,
       styles,
       theme,

@@ -1871,7 +1871,10 @@ export async function readSwarmBoardChanges(
   board: WorkspaceSwarmBoardSummary,
   scope: Pick<
     SwarmChangesInput,
-    "workspaceId" | "rootCommanderId" | "poolProjectionVersion"
+    | "workspaceId"
+    | "rootCommanderId"
+    | "poolProjectionVersion"
+    | "includeReviewRulings"
   >,
   fetchChanges: (input: SwarmChangesInput) => Promise<SwarmChangesOutput>,
 ): Promise<SwarmBoardChanges | null> {
@@ -2619,6 +2622,9 @@ function buildRawSwarmDashboardAgentLabelMap(
     for (const msg of board.recentMessages) {
       register(msg.fromAgentId, msg.fromRoleId);
       register(msg.toAgentId, msg.toRoleId);
+      if (msg.ruling) {
+        register(msg.ruling.decidedByAgentId, msg.ruling.decidedByRoleId);
+      }
     }
   }
   if (dashboard) {

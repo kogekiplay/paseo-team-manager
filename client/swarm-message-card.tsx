@@ -2,8 +2,8 @@ import {
   useTranslation,
   type PluginSurfaceProps,
 } from "@getpaseo/plugin/client";
-import { Icon } from "@getpaseo/plugin/client/ui";
-import { memo, useCallback, useState } from "react";
+import { Icon, TextInput } from "@getpaseo/plugin/client/ui";
+import { memo, useCallback, useEffect, useState } from "react";
 import {
   PixelRatio,
   Pressable,
@@ -12,7 +12,12 @@ import {
   View,
   type LayoutChangeEvent,
 } from "react-native";
-import { getAccentTextColor } from "./accent-text.ts";
+import { MAX_SWARM_MESSAGE_CHARS } from "../shared/swarm-board.ts";
+import {
+  getAccentTextColor,
+  getMarkedTextStyle,
+  getToneTextColor,
+} from "./accent-text.ts";
 import {
   SWARM_BOARD_COLLAPSED_BODY_LINES,
   type BoardMessageKindFilter,
@@ -20,6 +25,7 @@ import {
   type BoardParticipantDisplay,
   type BoardReferenceToken,
   type BoardTaskCounts,
+  type SwarmFindingRulingDecision,
 } from "./swarm-board-model.ts";
 import { swarmMessages } from "./swarm-translations.ts";
 
@@ -246,6 +252,128 @@ export function createMessageCardStyles(theme: PluginTheme, compact: boolean) {
       fontSize: 11,
       lineHeight: 15,
     },
+    rulingBlock: {
+      gap: 4,
+      paddingHorizontal: 9,
+      paddingVertical: 7,
+      borderRadius: 8,
+      borderWidth: 1,
+      borderColor: theme.colors.border,
+      backgroundColor: theme.colors.surface1,
+    },
+    rulingBlockAccepted: {
+      borderColor: `${theme.colors.statusSuccess}50`,
+    },
+    rulingBlockRejected: {
+      borderColor: `${theme.colors.statusWarning}55`,
+    },
+    rulingBlockHeader: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      flexWrap: "wrap",
+      gap: 6,
+    },
+    rulingBlockTitleRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 5,
+      flexShrink: 1,
+    },
+    rulingBlockTitle: {
+      fontSize: 11.5,
+      fontWeight: "700",
+    },
+    rulingBlockReason: {
+      color: theme.colors.foreground,
+      fontSize: 12,
+      lineHeight: 17,
+    },
+    rulingActionsRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      flexWrap: "wrap",
+      gap: 6,
+    },
+    rulingForm: {
+      gap: 6,
+      paddingTop: 6,
+      borderTopWidth: 1,
+      borderTopColor: theme.colors.border,
+    },
+    rulingChoice: {
+      paddingHorizontal: 8,
+      paddingVertical: 3,
+      borderRadius: 999,
+      borderWidth: 1,
+      borderColor: theme.colors.border,
+      backgroundColor: theme.colors.surface1,
+    },
+    rulingChoiceSelected: {
+      borderColor: theme.colors.accent,
+      backgroundColor: `${theme.colors.accent}20`,
+    },
+    rulingChoiceText: {
+      color: theme.colors.foregroundMuted,
+      fontSize: 11,
+      fontWeight: "600",
+    },
+    rulingChoiceTextSelected: getMarkedTextStyle(
+      theme.colors,
+      "bold",
+      [theme.colors.surface0, `${theme.colors.accent}20`],
+      [theme.colors.surface1, `${theme.colors.accent}20`],
+    ),
+    rulingInput: {
+      width: "100%",
+      paddingHorizontal: 9,
+      paddingVertical: 6,
+      borderRadius: 6,
+      borderWidth: 1,
+      borderColor: theme.colors.border,
+      backgroundColor: theme.colors.surface1,
+      color: theme.colors.foreground,
+      fontSize: 12,
+      minHeight: 54,
+      textAlignVertical: "top",
+    },
+    rulingBtn: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "center",
+      gap: 4,
+      paddingHorizontal: 9,
+      paddingVertical: 4,
+      borderRadius: 6,
+      borderWidth: 1,
+      borderColor: theme.colors.border,
+      backgroundColor: theme.colors.surface1,
+    },
+    rulingBtnPrimary: {
+      borderColor: theme.colors.accent,
+      backgroundColor: theme.colors.accent,
+    },
+    rulingBtnDanger: {
+      borderColor: `${theme.colors.statusDanger}50`,
+      backgroundColor: `${theme.colors.statusDanger}18`,
+    },
+    rulingBtnDisabled: {
+      opacity: 0.5,
+    },
+    rulingBtnText: {
+      fontSize: 11,
+      fontWeight: "600",
+      color: theme.colors.foreground,
+    },
+    rulingBtnTextPrimary: {
+      color: theme.colors.accentForeground,
+    },
+    rulingBtnTextDanger: {
+      color: getToneTextColor(theme.colors, theme.colors.statusDanger, [
+        theme.colors.surface0,
+        `${theme.colors.statusDanger}18`,
+      ]),
+    },
   });
 }
 
@@ -288,6 +416,14 @@ export interface SwarmMessageCardProps {
   readonly onJumpToContract:
     | ((contractKey: string, contractVersion?: number | null) => void)
     | undefined;
+  readonly rulingLocked?: boolean;
+  readonly isRulingSubmitting?: boolean;
+  readonly onDecideFinding?: (
+    messageId: string,
+    decision: SwarmFindingRulingDecision,
+    reason: string,
+  ) => Promise<boolean>;
+  readonly onRulingFormToggle?: (messageId: string) => void;
 }
 
 export const SwarmMessageCard = memo(function SwarmMessageCard({
@@ -306,9 +442,18 @@ export const SwarmMessageCard = memo(function SwarmMessageCard({
   onJumpToMessage,
   onJumpToTask,
   onJumpToContract,
+  rulingLocked = false,
+  isRulingSubmitting = false,
+  onDecideFinding,
+  onRulingFormToggle,
 }: SwarmMessageCardProps) {
   const translate = useMessageBoardTranslator(t);
   const { messageId, presentation, bodyTokens } = card;
+  const [rulingDraft, setRulingDraft] = useState<{
+    readonly decision: SwarmFindingRulingDecision;
+    readonly reason: string;
+    readonly isOverride: boolean;
+  } | null>(null);
   // One function for as long as the card is mounted, so that React calls it only when the
   // card comes and goes.
   const attach = useCallback(
@@ -370,6 +515,50 @@ export const SwarmMessageCard = memo(function SwarmMessageCard({
   );
   const showTargetTaskPill = Boolean(presentation.targetTaskId);
   const showContractPill = Boolean(presentation.contractKey);
+
+  const openRulingForm = (
+    decision: SwarmFindingRulingDecision,
+    isOverride: boolean,
+  ) => {
+    setRulingDraft({ decision, reason: "", isOverride });
+    onRulingFormToggle?.(messageId);
+  };
+
+  const closeRulingForm = () => {
+    setRulingDraft(null);
+    onRulingFormToggle?.(messageId);
+  };
+
+  const formatRulingDecider = () => {
+    const ruling = presentation.ruling;
+    if (!ruling) return "";
+    const trimmedRole = ruling.decidedByRoleId.trim();
+    if (
+      trimmedRole &&
+      ruling.decidedBy.label.toLowerCase() !== trimmedRole.toLowerCase() &&
+      !ruling.decidedBy.fullLabel.toLowerCase().includes(trimmedRole.toLowerCase())
+    ) {
+      return translate("board.ruling.decidedByWithRole", {
+        decider: ruling.decidedBy.fullLabel,
+        role: trimmedRole,
+      });
+    }
+    return translate("board.ruling.decidedBy", {
+      decider: ruling.decidedBy.fullLabel,
+    });
+  };
+
+  const trimmedRulingReason = rulingDraft ? rulingDraft.reason.trim() : "";
+  const canSubmitRuling =
+    Boolean(rulingDraft) && !rulingLocked && trimmedRulingReason.length > 0;
+  const canRenderRulingControls =
+    presentation.canRule && typeof onDecideFinding === "function";
+
+  useEffect(() => {
+    if (!canRenderRulingControls) {
+      setRulingDraft(null);
+    }
+  }, [canRenderRulingControls]);
 
   const renderParticipantChip = (
     participant: BoardParticipantDisplay,
@@ -562,6 +751,48 @@ export const SwarmMessageCard = memo(function SwarmMessageCard({
             ) : null}
             <Text style={kindTextStyle}>{translate(kindLabelKey)}</Text>
           </View>
+          {presentation.showRulingStatus ? (
+            <View
+              testID={`board-ruling-status-${messageId}`}
+              style={[
+                styles.pill,
+                presentation.ruling?.decision === "accepted"
+                  ? styles.pillSuccess
+                  : styles.pillWarning,
+              ]}
+            >
+              {presentation.ruling ? (
+                <Icon
+                  name={
+                    presentation.ruling.decision === "accepted"
+                      ? "CheckCircle2"
+                      : "AlertCircle"
+                  }
+                  size={10}
+                  color={
+                    presentation.ruling.decision === "accepted"
+                      ? theme.colors.statusSuccess
+                      : theme.colors.statusWarning
+                  }
+                />
+              ) : null}
+              <Text
+                style={
+                  presentation.ruling?.decision === "accepted"
+                    ? styles.pillTextSuccess
+                    : styles.pillTextWarning
+                }
+              >
+                {translate(
+                  presentation.ruling
+                    ? presentation.ruling.decision === "accepted"
+                      ? "board.ruling.statusAccepted"
+                      : "board.ruling.statusRejected"
+                    : "board.ruling.statusPending",
+                )}
+              </Text>
+            </View>
+          ) : null}
           <Text
             style={styles.numberLabel}
             testID={`board-message-number-${messageId}`}
@@ -651,6 +882,279 @@ export const SwarmMessageCard = memo(function SwarmMessageCard({
           })}
         </Text>
       )}
+
+      {/* Structured Review Ruling Block */}
+      {presentation.ruling ? (
+        <View
+          testID={`board-ruling-block-${messageId}`}
+          style={[
+            styles.rulingBlock,
+            presentation.ruling.decision === "accepted"
+              ? styles.rulingBlockAccepted
+              : styles.rulingBlockRejected,
+          ]}
+        >
+          <View style={styles.rulingBlockHeader}>
+            <View style={styles.rulingBlockTitleRow}>
+              <Icon
+                name={
+                  presentation.ruling.decision === "accepted"
+                    ? "CheckCircle2"
+                    : "AlertCircle"
+                }
+                size={12}
+                color={
+                  presentation.ruling.decision === "accepted"
+                    ? theme.colors.statusSuccess
+                    : theme.colors.statusWarning
+                }
+              />
+              <Text
+                style={[
+                  styles.rulingBlockTitle,
+                  {
+                    color:
+                      presentation.ruling.decision === "accepted"
+                        ? theme.colors.statusSuccess
+                        : theme.colors.statusWarning,
+                  },
+                ]}
+              >
+                {translate(
+                  presentation.ruling.decision === "accepted"
+                    ? "board.ruling.decisionAccepted"
+                    : "board.ruling.decisionRejected",
+                )}
+              </Text>
+            </View>
+            {presentation.ruling.decidedTimeLabel ? (
+              <Text
+                testID={`board-ruling-time-${messageId}`}
+                style={styles.timeLabel}
+              >
+                {presentation.ruling.decidedTimeLabel}
+              </Text>
+            ) : null}
+          </View>
+          <Text
+            testID={`board-ruling-decider-${messageId}`}
+            style={styles.mutedText}
+          >
+            {formatRulingDecider()}
+          </Text>
+          <Text
+            testID={`board-ruling-reason-${messageId}`}
+            style={styles.rulingBlockReason}
+          >
+            {translate("board.ruling.reasonLabel", {
+              reason: presentation.ruling.reason,
+            })}
+          </Text>
+        </View>
+      ) : null}
+
+      {/* Inline Review Ruling Controls / Form */}
+      {canRenderRulingControls ? (
+        rulingDraft ? (
+          <View
+            testID={`board-ruling-form-${messageId}`}
+            style={styles.rulingForm}
+          >
+            {rulingDraft.isOverride || Boolean(presentation.ruling) ? (
+              <View style={styles.rulingActionsRow}>
+                {(["accept_finding", "reject_finding"] as const).map(
+                  (choice) => {
+                    const selected = rulingDraft.decision === choice;
+                    return (
+                      <Pressable
+                        key={choice}
+                        testID={`board-ruling-choice-${choice === "accept_finding" ? "accept" : "reject"}-${messageId}`}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected, disabled: rulingLocked }}
+                        disabled={rulingLocked}
+                        onPress={() =>
+                          setRulingDraft({ ...rulingDraft, decision: choice })
+                        }
+                        style={[
+                          styles.rulingChoice,
+                          selected ? styles.rulingChoiceSelected : null,
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.rulingChoiceText,
+                            selected ? styles.rulingChoiceTextSelected : null,
+                          ]}
+                        >
+                          {translate(
+                            choice === "accept_finding"
+                              ? "board.ruling.acceptAction"
+                              : "board.ruling.rejectAction",
+                          )}
+                        </Text>
+                      </Pressable>
+                    );
+                  },
+                )}
+              </View>
+            ) : null}
+            <Text style={styles.mutedText}>
+              {translate("board.ruling.reasonRequiredHint")}
+            </Text>
+            <TextInput
+              testID={`board-ruling-input-${messageId}`}
+              accessibilityLabel={translate("board.ruling.reasonPlaceholder")}
+              value={rulingDraft.reason}
+              onChangeText={(reason) =>
+                setRulingDraft({ ...rulingDraft, reason })
+              }
+              placeholder={translate("board.ruling.reasonPlaceholder")}
+              placeholderTextColor={theme.colors.foregroundMuted}
+              maxLength={MAX_SWARM_MESSAGE_CHARS}
+              multiline
+              editable={!rulingLocked}
+              style={styles.rulingInput}
+            />
+            <View style={styles.rulingActionsRow}>
+              <Pressable
+                testID={`board-ruling-submit-${messageId}`}
+                accessibilityRole="button"
+                accessibilityState={{
+                  disabled: !canSubmitRuling,
+                  busy: isRulingSubmitting,
+                }}
+                disabled={!canSubmitRuling}
+                onPress={() => {
+                  if (!trimmedRulingReason || !onDecideFinding) return;
+                  void onDecideFinding(
+                    messageId,
+                    rulingDraft.decision,
+                    trimmedRulingReason,
+                  ).then((accepted) => {
+                    if (accepted) closeRulingForm();
+                  });
+                }}
+                style={[
+                  styles.rulingBtn,
+                  rulingDraft.decision === "accept_finding"
+                    ? styles.rulingBtnPrimary
+                    : styles.rulingBtnDanger,
+                  !canSubmitRuling ? styles.rulingBtnDisabled : null,
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.rulingBtnText,
+                    rulingDraft.decision === "accept_finding"
+                      ? styles.rulingBtnTextPrimary
+                      : styles.rulingBtnTextDanger,
+                  ]}
+                >
+                  {isRulingSubmitting
+                    ? translate("board.ruling.submittingAction")
+                    : translate(
+                        rulingDraft.decision === "accept_finding"
+                          ? "board.ruling.submitAcceptAction"
+                          : "board.ruling.submitRejectAction",
+                      )}
+                </Text>
+              </Pressable>
+              <Pressable
+                testID={`board-ruling-cancel-${messageId}`}
+                accessibilityRole="button"
+                accessibilityState={{ disabled: isRulingSubmitting }}
+                disabled={isRulingSubmitting}
+                onPress={closeRulingForm}
+                style={[
+                  styles.rulingBtn,
+                  isRulingSubmitting ? styles.rulingBtnDisabled : null,
+                ]}
+              >
+                <Text style={styles.rulingBtnText}>
+                  {translate("board.ruling.cancelAction")}
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        ) : (
+          <View style={styles.rulingActionsRow}>
+            {!presentation.ruling ? (
+              <>
+                <Pressable
+                  testID={`board-ruling-accept-${messageId}`}
+                  accessibilityRole="button"
+                  accessibilityState={{
+                    disabled: rulingLocked,
+                    busy: isRulingSubmitting,
+                  }}
+                  disabled={rulingLocked}
+                  onPress={() => openRulingForm("accept_finding", false)}
+                  style={[
+                    styles.rulingBtn,
+                    styles.rulingBtnPrimary,
+                    rulingLocked ? styles.rulingBtnDisabled : null,
+                  ]}
+                >
+                  <Icon
+                    name="Check"
+                    size={11}
+                    color={theme.colors.accentForeground}
+                  />
+                  <Text
+                    style={[styles.rulingBtnText, styles.rulingBtnTextPrimary]}
+                  >
+                    {translate("board.ruling.acceptAction")}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  testID={`board-ruling-reject-${messageId}`}
+                  accessibilityRole="button"
+                  accessibilityState={{ disabled: rulingLocked }}
+                  disabled={rulingLocked}
+                  onPress={() => openRulingForm("reject_finding", false)}
+                  style={[
+                    styles.rulingBtn,
+                    rulingLocked ? styles.rulingBtnDisabled : null,
+                  ]}
+                >
+                  <Icon name="X" size={11} color={theme.colors.foreground} />
+                  <Text style={styles.rulingBtnText}>
+                    {translate("board.ruling.rejectAction")}
+                  </Text>
+                </Pressable>
+              </>
+            ) : (
+              <Pressable
+                testID={`board-ruling-change-${messageId}`}
+                accessibilityRole="button"
+                accessibilityState={{ disabled: rulingLocked }}
+                disabled={rulingLocked}
+                onPress={() =>
+                  openRulingForm(
+                    presentation.ruling!.decision === "accepted"
+                      ? "reject_finding"
+                      : "accept_finding",
+                    true,
+                  )
+                }
+                style={[
+                  styles.rulingBtn,
+                  rulingLocked ? styles.rulingBtnDisabled : null,
+                ]}
+              >
+                <Icon
+                  name="RefreshCw"
+                  size={11}
+                  color={theme.colors.foreground}
+                />
+                <Text style={styles.rulingBtnText}>
+                  {translate("board.ruling.changeAction")}
+                </Text>
+              </Pressable>
+            )}
+          </View>
+        )
+      ) : null}
 
       {/* Footer Row: Source Task / Target Task / Contract Pills + Show more or less */}
       {showSourceTaskPill ||

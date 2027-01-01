@@ -1227,7 +1227,7 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
     }
   });
 
-  it("interpolates all 149 swarm locale placeholder keys cleanly via Paseo SDK PluginTranslationRuntime in en and zh-CN", () => {
+  it("interpolates all 160 swarm locale placeholder keys cleanly via Paseo SDK PluginTranslationRuntime in en and zh-CN", () => {
     const swarmEnRaw = JSON.parse(
       fs.readFileSync(path.join(LOCALES_DIR, "swarm.en.json"), "utf8"),
     ) as Record<string, unknown>;
@@ -1417,6 +1417,17 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
       "pool.approval.proposedBy": { worker: "backend-2" },
       "pool.approval.sourceTask": { taskId: "T-12" },
       "pool.error.unknown": { code: "HOST_OFFLINE" },
+      "events.findingRuled.acceptedSummary": { revision: 14 },
+      "events.findingRuled.rejectedSummary": { revision: 14 },
+      "events.findingRuled.acceptedWithReason": { revision: 14, reason: "Confirmed fix" },
+      "events.findingRuled.rejectedWithReason": { revision: 14, reason: "Not reproducible" },
+      "board.ruling.decidedBy": { decider: "Commander" },
+      "board.ruling.decidedByWithRole": { decider: "Commander", role: "commander" },
+      "board.ruling.reasonLabel": { reason: "Confirmed fix" },
+      "pool.ruling.title": { count: 2 },
+      "pool.ruling.pendingGroupTitle": { count: 2 },
+      "pool.ruling.ruledGroupTitle": { count: 1 },
+      "pool.ruling.authorMeta": { author: "reviewer-1" },
     };
 
     try {
@@ -1425,13 +1436,13 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
       );
       assert.equal(
         interpolatedKeys.length,
-        149,
-        "Expected all 149 interpolated swarm locale keys to be covered",
+        160,
+        "Expected all 160 interpolated swarm locale keys to be covered",
       );
       assert.deepEqual(
         Object.keys(explicitParamsByKey).sort(),
         interpolatedKeys.map(([key]) => key).sort(),
-        "Explicit swarm interpolation test table must match all 149 interpolated keys exactly",
+        "Explicit swarm interpolation test table must match all 160 interpolated keys exactly",
       );
 
       for (const locale of ["en", "zh-CN"] as const) {

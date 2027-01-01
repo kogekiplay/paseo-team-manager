@@ -30,6 +30,7 @@ import {
 import {
   findPoolProposals,
   findPoolProposers,
+  findReviewRulings,
   listPoolDependencies,
   listPoolRoleIds,
   SwarmPoolSection,
@@ -77,7 +78,11 @@ export interface SwarmOverviewActions
     >,
     Pick<
       SwarmPoolSectionProps,
-      "onTogglePanel" | "onOpenWorkerPool" | "onEnqueueTasks" | "onDecideProposal"
+      | "onTogglePanel"
+      | "onOpenWorkerPool"
+      | "onEnqueueTasks"
+      | "onDecideProposal"
+      | "onDecideFinding"
     > {
   readonly onSelectSidePanel: (panel: SwarmDashboardSideRailTab) => void;
   readonly onOpenMembersTab: () => void;
@@ -207,6 +212,7 @@ export interface SwarmOverviewProps
   readonly emptyRun: boolean;
   readonly directoryRevoked: boolean;
   readonly isLegacyServer: boolean;
+  readonly reviewRulingsSupported: boolean;
   readonly workspaceId: string;
   readonly rootCommanderId: string | null;
   readonly memberIds: ReadonlySet<string>;
@@ -234,6 +240,7 @@ export const SwarmOverview = memo(function SwarmOverview({
   emptyRun,
   directoryRevoked,
   isLegacyServer,
+  reviewRulingsSupported,
   workspaceId,
   rootCommanderId,
   memberIds,
@@ -315,6 +322,33 @@ export const SwarmOverview = memo(function SwarmOverview({
       pool,
     ],
   );
+  const rulingGroups = useStableMemo(
+    () =>
+      board && reviewRulingsSupported
+        ? findReviewRulings(board.recentMessages, rootCommanderId)
+        : null,
+    [board?.recentMessages, reviewRulingsSupported, rootCommanderId],
+  );
+  const pendingRulingsCount = rulingGroups?.pending.length ?? 0;
+  const rulings = useStableMemo(
+    () =>
+      board && pool && openPoolPanel === "rulings"
+        ? {
+            pending: rulingGroups?.pending ?? [],
+            ruled: rulingGroups?.ruled ?? [],
+            agentDisplayMap: agentDisplayPartsById,
+            rootCommanderId,
+          }
+        : null,
+    [
+      agentDisplayPartsById,
+      board,
+      openPoolPanel,
+      pool,
+      rootCommanderId,
+      rulingGroups,
+    ],
+  );
 
   const otherAgents = (
     <SwarmOtherAgentsSummaryCard
@@ -385,9 +419,12 @@ export const SwarmOverview = memo(function SwarmOverview({
         metrics={metrics}
         queue={pool.queueSummary}
         isRunActive={board.status === "active"}
+        reviewRulingsSupported={reviewRulingsSupported}
+        pendingRulingsCount={pendingRulingsCount}
         openPanel={openPoolPanel}
         enqueueOptions={enqueueOptions}
         approvals={approvals}
+        rulings={rulings}
         draftsRef={draftsRef}
         activeWrite={activeWrite}
         problem={problem}
@@ -395,6 +432,7 @@ export const SwarmOverview = memo(function SwarmOverview({
         onOpenWorkerPool={actions.onOpenWorkerPool}
         onEnqueueTasks={actions.onEnqueueTasks}
         onDecideProposal={actions.onDecideProposal}
+        onDecideFinding={actions.onDecideFinding}
         onJumpToTask={actions.onJumpToTask}
         {...part}
       />

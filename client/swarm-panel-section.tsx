@@ -597,7 +597,16 @@ export function selectFresherSwarmBoard(
   }
   const parentTs = parentBoard.snapshotUpdatedAtMs ?? 0;
   const detailTs = detailBoard.snapshotUpdatedAtMs ?? 0;
-  return detailTs > parentTs ? detailBoard : parentBoard;
+  if (detailTs !== parentTs) {
+    return detailTs > parentTs ? detailBoard : parentBoard;
+  }
+  const hasReviewFields = (candidate: WorkspaceSwarmBoardSummary) =>
+    candidate.recentMessages.some(
+      (msg) => msg.ruling !== undefined || msg.revision !== undefined,
+    );
+  return hasReviewFields(detailBoard) && !hasReviewFields(parentBoard)
+    ? detailBoard
+    : parentBoard;
 }
 
 export function shouldClearSwarmDetailCache(params: {
@@ -1103,6 +1112,9 @@ export function buildSwarmPanelAgentLabelMap(
     for (const msg of board.recentMessages) {
       registerFallback(msg.fromAgentId, msg.fromRoleId);
       registerFallback(msg.toAgentId, msg.toRoleId);
+      if (msg.ruling) {
+        registerFallback(msg.ruling.decidedByAgentId, msg.ruling.decidedByRoleId);
+      }
     }
   }
   for (const ev of wakeEvents) {
@@ -1764,6 +1776,8 @@ export interface SwarmPanelSectionProps {
   readonly pool?: SwarmPoolProjection | null;
   /** Set if the host supports it. Older hosts reject a detail request that carries it. */
   readonly poolProjectionVersion?: SwarmPoolProjectionVersion | null;
+  /** Set if the host advertised review ruling support in workspace_state. */
+  readonly reviewRulingsSupported?: Bool;
   readonly boardVersionToken?: number;
   readonly panelVisible?: Bool;
   readonly authoritativeCapacityView: SwarmAuthoritativeCapacityView | null;
@@ -1797,6 +1811,7 @@ export function SwarmPanelSection({
   board,
   pool,
   poolProjectionVersion = null,
+  reviewRulingsSupported = false,
   boardVersionToken = 0,
   panelVisible = true,
   authoritativeCapacityView,
@@ -1969,7 +1984,11 @@ export function SwarmPanelSection({
       return Promise.resolve(false);
     }
     return loader.load(detailScopeKey, async () => {
-      const request = { workspaceId, rootCommanderId: trimmedRoot };
+      const request = {
+        workspaceId,
+        rootCommanderId: trimmedRoot,
+        ...(reviewRulingsSupported && { includeReviewRulings: true }),
+      };
       if (poolProjectionVersion !== null) {
         const detail = await fetchSwarmBoardDetail({
           ...request,
@@ -1985,6 +2004,7 @@ export function SwarmPanelSection({
     detailScopeKey,
     fetchSwarmBoardDetail,
     poolProjectionVersion,
+    reviewRulingsSupported,
     rootCommanderId,
     workspaceId,
   ]);
@@ -2428,6 +2448,7 @@ export function SwarmPanelSection({
               runId: effectiveRunId,
               generation: effectiveGeneration,
               limit: 40,
+              ...(reviewRulingsSupported && { includeReviewRulings: true }),
             },
             signal,
           ),
@@ -2441,6 +2462,7 @@ export function SwarmPanelSection({
               generation: effectiveGeneration,
               afterSeq,
               limit: 40,
+              ...(reviewRulingsSupported && { includeReviewRulings: true }),
             },
             signal,
           ),
@@ -2456,6 +2478,7 @@ export function SwarmPanelSection({
     boardVersionToken,
     workspaceId,
     rootCommanderId,
+    reviewRulingsSupported,
     fetchSwarmEvents,
     fetchSwarmChanges,
   ]);
@@ -3716,6 +3739,31 @@ export function SwarmPanelSection({
                               {t(MESSAGE_KIND_LABEL_KEYS[msg.kind])}
                             </Text>
                           </View>
+                          {msg.ruling ? (
+                            <View
+                              testID={`swarm-feed-ruling-${msg.messageId}`}
+                              style={[
+                                styles.pill,
+                                msg.ruling.decision === "accepted"
+                                  ? styles.pillSuccess
+                                  : styles.pillWarning,
+                              ]}
+                            >
+                              <Text
+                                style={
+                                  msg.ruling.decision === "accepted"
+                                    ? styles.pillTextSuccess
+                                    : styles.pillTextWarning
+                                }
+                              >
+                                {ts(
+                                  msg.ruling.decision === "accepted"
+                                    ? "board.ruling.statusAccepted"
+                                    : "board.ruling.statusRejected",
+                                )}
+                              </Text>
+                            </View>
+                          ) : null}
                           <Text style={styles.itemTitle}>{routeText}</Text>
                         </View>
                         {timeStr ? (

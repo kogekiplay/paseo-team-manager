@@ -9,6 +9,7 @@ import type {
   SwarmPoolMutateInput,
   SwarmPoolProjection,
   WorkspaceSwarmBoardSummary,
+  WorkspaceSwarmMessageSummary,
   WorkspaceSwarmTaskSummary,
 } from "../shared/contracts.ts";
 import { MAX_SWARM_MESSAGE_CHARS } from "../shared/swarm-board.ts";
@@ -24,11 +25,20 @@ import {
   type SwarmTaskSettlement,
 } from "../shared/swarm-mode.ts";
 import { MAX_SWARM_CONTRACT_CHARS } from "../shared/swarm-plan.ts";
-import { getAccentTextColor, getMarkedTextStyle } from "./accent-text.ts";
+import {
+  getAccentTextColor,
+  getMarkedTextStyle,
+  getToneTextColor,
+} from "./accent-text.ts";
 import type { SwarmPoolWriteResult } from "./swarm-activity-store.ts";
 import {
+  canRuleBoardMessage,
+  formatLocalTimeHHMM,
+  groupReviewRulingMessages,
+  isRedactedSwarmText,
   resolveBoardParticipantDisplay,
   type BoardAgentDisplayMap,
+  type SwarmFindingRulingDecision,
 } from "./swarm-board-model.ts";
 import {
   createSwarmPoolOperationId,
@@ -57,18 +67,23 @@ const POOL_QUEUE_REASONS = [
 export type PoolActionNotice = NonNullable<SwarmMembersViewProps["poolActionNotice"]>;
 export type PoolTaskSpecs = NonNullable<SwarmPoolMutateInput["tasks"]>;
 export type PoolTaskDecision = "approve_task" | "reject_task";
+export type PoolFindingDecision = SwarmFindingRulingDecision;
 export type PoolAuthorization = NonNullable<
   SwarmMembersViewProps["pendingAuthorization"]
 >;
 
 export interface PoolWrite {
-  readonly kind: "scale" | "enqueue" | "decide" | "authorize";
+  readonly kind: "scale" | "enqueue" | "decide" | "authorize" | "rule";
   /** The proposal, when `kind` is `decide`. */
   readonly taskId?: string;
+  /** The finding or blocker message, when `kind` is `rule`. */
+  readonly messageId?: string;
   /** The worker and the decision on it, when `kind` is `authorize`. */
   readonly authorization?: PoolAuthorization;
   readonly appliedText: string;
 }
+
+export const findReviewRulings = groupReviewRulingMessages;
 
 /** Whether a write comes from Members, so that its notice shows there and not on Overview. */
 export function isMembersPoolWrite(kind: PoolWrite["kind"]): boolean {
@@ -454,6 +469,57 @@ function createPoolFormStyles({ colors }: PluginTheme) {
     btnText: {
       fontSize: 11.5,
       fontWeight: "600",
+    },
+    rulingGroup: {
+      gap: 8,
+    },
+    rulingBadgeRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      flexWrap: "wrap",
+      gap: 6,
+    },
+    rulingPill: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 4,
+      paddingHorizontal: 7,
+      paddingVertical: 2,
+      borderRadius: 999,
+      borderWidth: 1,
+    },
+    rulingPillMuted: {
+      borderColor: colors.border,
+      backgroundColor: colors.surface1,
+    },
+    rulingPillSuccess: {
+      borderColor: `${colors.statusSuccess}50`,
+      backgroundColor: `${colors.statusSuccess}16`,
+    },
+    rulingPillWarning: {
+      borderColor: `${colors.statusWarning}50`,
+      backgroundColor: `${colors.statusWarning}16`,
+    },
+    rulingPillDanger: {
+      borderColor: `${colors.statusDanger}55`,
+      backgroundColor: `${colors.statusDanger}18`,
+    },
+    rulingPillText: {
+      fontSize: 10.5,
+      fontWeight: "700",
+    },
+    rulingSummaryBox: {
+      gap: 4,
+      paddingHorizontal: 9,
+      paddingVertical: 7,
+      borderRadius: 7,
+      borderWidth: 1,
+      backgroundColor: colors.surface1,
+    },
+    bodyText: {
+      color: colors.foreground,
+      fontSize: 12,
+      lineHeight: 17,
     },
   });
 }
@@ -1198,18 +1264,464 @@ const PoolApprovals = memo(function PoolApprovals({
   );
 });
 
-export type PoolPanel = "enqueue" | "approvals";
+export type PoolPanel = "enqueue" | "approvals" | "rulings";
+
+const EMPTY_AGENT_DISPLAY_MAP: BoardAgentDisplayMap = new Map();
+
+interface PoolReviewRulingsProps {
+  readonly pending: readonly WorkspaceSwarmMessageSummary[];
+  readonly ruled: readonly WorkspaceSwarmMessageSummary[];
+  readonly reviewRulingsSupported: boolean;
+  readonly isRunActive: boolean;
+  readonly rootCommanderId: string | null;
+  readonly agentDisplayMap: BoardAgentDisplayMap;
+  readonly locked: boolean;
+  readonly decidingMessageId: string | null;
+  readonly theme: PluginTheme;
+  readonly onDecide: (
+    message: WorkspaceSwarmMessageSummary,
+    decision: PoolFindingDecision,
+    reason: string,
+  ) => Promise<boolean>;
+  readonly onJumpToTask: (taskId: string) => void;
+}
+
+const PoolReviewRulings = memo(function PoolReviewRulings({
+  pending,
+  ruled,
+  reviewRulingsSupported,
+  isRunActive,
+  rootCommanderId,
+  agentDisplayMap,
+  locked,
+  decidingMessageId,
+  theme,
+  onDecide,
+  onJumpToTask,
+}: PoolReviewRulingsProps) {
+  const { t } = useTranslation(swarmMessages);
+  const styles = useMemo(() => createPoolFormStyles(theme), [theme]);
+  const [draft, setDraft] = useState<{
+    readonly messageId: string;
+    readonly decision: PoolFindingDecision;
+    readonly reason: string;
+    readonly isOverride: boolean;
+  } | null>(null);
+
+  if (!reviewRulingsSupported) {
+    return (
+      <View testID="swarm-pool-rulings" style={styles.panel}>
+        <Text testID="swarm-pool-rulings-unsupported" style={styles.mutedText}>
+          {t("pool.ruling.unsupportedNotice")}
+        </Text>
+      </View>
+    );
+  }
+
+  const formatDeciderLabel = (
+    agentId: string,
+    roleId: string,
+  ): string => {
+    const display = resolveBoardParticipantDisplay(
+      agentId,
+      roleId,
+      agentDisplayMap,
+    );
+    const trimmedRole = roleId.trim();
+    if (
+      trimmedRole &&
+      display.label.toLowerCase() !== trimmedRole.toLowerCase() &&
+      !display.fullLabel.toLowerCase().includes(trimmedRole.toLowerCase())
+    ) {
+      return t("board.ruling.decidedByWithRole", {
+        decider: display.fullLabel,
+        role: trimmedRole,
+      });
+    }
+    return t("board.ruling.decidedBy", { decider: display.fullLabel });
+  };
+
+  const renderItem = (msg: WorkspaceSwarmMessageSummary) => {
+    const { messageId, ruling } = msg;
+    const isBlocker = msg.kind === "blocker";
+    const isRedacted = isRedactedSwarmText(msg.body);
+    const author = resolveBoardParticipantDisplay(
+      msg.fromAgentId,
+      msg.fromRoleId,
+      agentDisplayMap,
+    );
+    const linkedTaskId = msg.taskId ?? msg.toTaskId ?? null;
+    const timeLabel = formatLocalTimeHHMM(msg.createdAtMs);
+    const isDeciding = decidingMessageId === messageId;
+    const canRule =
+      isRunActive && canRuleBoardMessage(msg, rootCommanderId);
+    const isEditing = draft?.messageId === messageId;
+    const trimmedReason = isEditing ? draft.reason.trim() : "";
+
+    const statusTone = ruling
+      ? ruling.decision === "accepted"
+        ? theme.colors.statusSuccess
+        : theme.colors.statusWarning
+      : theme.colors.statusWarning;
+    const statusPillStyle = ruling
+      ? ruling.decision === "accepted"
+        ? styles.rulingPillSuccess
+        : styles.rulingPillWarning
+      : styles.rulingPillWarning;
+    const statusTextColor = getToneTextColor(theme.colors, statusTone, [
+      theme.colors.surface0,
+      `${statusTone}16`,
+    ]);
+    const statusLabel = ruling
+      ? ruling.decision === "accepted"
+        ? t("board.ruling.statusAccepted")
+        : t("board.ruling.statusRejected")
+      : t("board.ruling.statusPending");
+
+    return (
+      <View
+        key={messageId}
+        testID={`swarm-pool-ruling-${messageId}`}
+        style={styles.item}
+      >
+        <View style={styles.itemHeader}>
+          <View style={styles.rulingBadgeRow}>
+            <View
+              style={[
+                styles.rulingPill,
+                isBlocker ? styles.rulingPillDanger : styles.rulingPillMuted,
+              ]}
+            >
+              {isBlocker ? (
+                <Icon
+                  name="AlertTriangle"
+                  size={10}
+                  color={theme.colors.statusDanger}
+                />
+              ) : null}
+              <Text
+                style={[
+                  styles.rulingPillText,
+                  {
+                    color: isBlocker
+                      ? getToneTextColor(
+                          theme.colors,
+                          theme.colors.statusDanger,
+                          [
+                            theme.colors.surface0,
+                            `${theme.colors.statusDanger}18`,
+                          ],
+                        )
+                      : theme.colors.foregroundMuted,
+                  },
+                ]}
+              >
+                {t(
+                  isBlocker
+                    ? "board.filterKindBlocker"
+                    : "board.filterKindFinding",
+                )}
+              </Text>
+            </View>
+            <View
+              testID={`swarm-pool-ruling-status-${messageId}`}
+              style={[styles.rulingPill, statusPillStyle]}
+            >
+              <Text style={[styles.rulingPillText, { color: statusTextColor }]}>
+                {statusLabel}
+              </Text>
+            </View>
+            {msg.revision ? (
+              <Text style={styles.mutedText}>
+                {t("board.messageNumber", { revision: msg.revision })}
+              </Text>
+            ) : null}
+          </View>
+          {timeLabel ? <Text style={styles.mutedText}>{timeLabel}</Text> : null}
+        </View>
+
+        <Text style={styles.mutedText}>
+          {t("pool.ruling.authorMeta", { author: author.fullLabel })}
+        </Text>
+
+        <Text
+          numberOfLines={3}
+          testID={`swarm-pool-ruling-body-${messageId}`}
+          style={isRedacted ? styles.mutedText : styles.bodyText}
+        >
+          {isRedacted ? t("board.privateMessagePlaceholder") : msg.body}
+        </Text>
+
+        {linkedTaskId ? (
+          <Pressable
+            testID={`swarm-pool-ruling-task-${messageId}-${linkedTaskId}`}
+            accessibilityRole="button"
+            accessibilityLabel={t("panel.jumpToTaskHint", {
+              taskId: linkedTaskId,
+            })}
+            onPress={() => onJumpToTask(linkedTaskId)}
+            style={styles.fieldLabelRow}
+          >
+            <Icon
+              name="CornerDownRight"
+              size={11}
+              color={theme.colors.accent}
+            />
+            <Text style={[styles.choiceText, styles.taskLinkText]}>
+              {linkedTaskId}
+            </Text>
+          </Pressable>
+        ) : null}
+
+        {ruling ? (
+          <View
+            testID={`swarm-pool-ruling-summary-${messageId}`}
+            style={[
+              styles.rulingSummaryBox,
+              { borderColor: `${statusTone}48` },
+            ]}
+          >
+            <View style={styles.itemHeader}>
+              <Text style={[styles.heading, { color: statusTextColor }]}>
+                {t(
+                  ruling.decision === "accepted"
+                    ? "board.ruling.decisionAccepted"
+                    : "board.ruling.decisionRejected",
+                )}
+              </Text>
+              {formatLocalTimeHHMM(ruling.decidedAtMs) ? (
+                <Text style={styles.mutedText}>
+                  {formatLocalTimeHHMM(ruling.decidedAtMs)}
+                </Text>
+              ) : null}
+            </View>
+            <Text style={styles.mutedText}>
+              {formatDeciderLabel(
+                ruling.decidedByAgentId,
+                ruling.decidedByRoleId,
+              )}
+            </Text>
+            <Text style={styles.bodyText}>
+              {t("board.ruling.reasonLabel", { reason: ruling.reason })}
+            </Text>
+          </View>
+        ) : null}
+
+        {canRule ? (
+          isEditing ? (
+            <View
+              testID={`swarm-pool-ruling-form-${messageId}`}
+              style={styles.field}
+            >
+              {draft.isOverride || Boolean(ruling) ? (
+                <View style={styles.choices}>
+                  {(["accept_finding", "reject_finding"] as const).map(
+                    (choice) => {
+                      const selected = draft.decision === choice;
+                      return (
+                        <Pressable
+                          key={choice}
+                          testID={`swarm-pool-ruling-choice-${choice === "accept_finding" ? "accept" : "reject"}-${messageId}`}
+                          accessibilityRole="button"
+                          accessibilityState={{ selected, disabled: locked }}
+                          disabled={locked}
+                          onPress={() => setDraft({ ...draft, decision: choice })}
+                          style={[
+                            styles.choice,
+                            selected ? styles.choiceSelected : null,
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.choiceText,
+                              selected ? styles.choiceTextSelected : null,
+                            ]}
+                          >
+                            {t(
+                              choice === "accept_finding"
+                                ? "board.ruling.acceptAction"
+                                : "board.ruling.rejectAction",
+                            )}
+                          </Text>
+                        </Pressable>
+                      );
+                    },
+                  )}
+                </View>
+              ) : null}
+              <Text style={styles.mutedText}>
+                {t("board.ruling.reasonRequiredHint")}
+              </Text>
+              <TextInput
+                testID={`swarm-pool-ruling-reason-${messageId}`}
+                accessibilityLabel={t("board.ruling.reasonPlaceholder")}
+                value={draft.reason}
+                onChangeText={(reason) => setDraft({ ...draft, reason })}
+                placeholder={t("board.ruling.reasonPlaceholder")}
+                placeholderTextColor={theme.colors.foregroundMuted}
+                maxLength={MAX_SWARM_MESSAGE_CHARS}
+                multiline
+                editable={!locked}
+                style={styles.textField}
+              />
+              <View style={styles.actions}>
+                <PoolButton
+                  testID={`swarm-pool-ruling-confirm-${messageId}`}
+                  busy={isDeciding}
+                  tone={
+                    draft.decision === "accept_finding" ? "primary" : "danger"
+                  }
+                  label={
+                    isDeciding
+                      ? t("pool.submittingAction")
+                      : t(
+                          draft.decision === "accept_finding"
+                            ? "board.ruling.submitAcceptAction"
+                            : "board.ruling.submitRejectAction",
+                        )
+                  }
+                  disabled={locked || trimmedReason.length === 0}
+                  theme={theme}
+                  styles={styles}
+                  onPress={() => {
+                    if (!trimmedReason) return;
+                    void onDecide(msg, draft.decision, trimmedReason).then(
+                      (accepted) => {
+                        if (accepted) setDraft(null);
+                      },
+                    );
+                  }}
+                />
+                <PoolButton
+                  testID={`swarm-pool-ruling-cancel-${messageId}`}
+                  label={t("pool.dismissAction")}
+                  disabled={isDeciding}
+                  theme={theme}
+                  styles={styles}
+                  onPress={() => setDraft(null)}
+                />
+              </View>
+            </View>
+          ) : (
+            <View style={styles.actions}>
+              {!ruling ? (
+                <>
+                  <PoolButton
+                    testID={`swarm-pool-ruling-accept-${messageId}`}
+                    busy={isDeciding}
+                    tone="primary"
+                    icon="Check"
+                    label={t("board.ruling.acceptAction")}
+                    disabled={locked}
+                    theme={theme}
+                    styles={styles}
+                    onPress={() =>
+                      setDraft({
+                        messageId,
+                        decision: "accept_finding",
+                        reason: "",
+                        isOverride: false,
+                      })
+                    }
+                  />
+                  <PoolButton
+                    testID={`swarm-pool-ruling-reject-${messageId}`}
+                    icon="X"
+                    label={t("board.ruling.rejectAction")}
+                    disabled={locked}
+                    theme={theme}
+                    styles={styles}
+                    onPress={() =>
+                      setDraft({
+                        messageId,
+                        decision: "reject_finding",
+                        reason: "",
+                        isOverride: false,
+                      })
+                    }
+                  />
+                </>
+              ) : (
+                <PoolButton
+                  testID={`swarm-pool-ruling-change-${messageId}`}
+                  icon="RefreshCw"
+                  label={t("board.ruling.changeAction")}
+                  disabled={locked}
+                  theme={theme}
+                  styles={styles}
+                  onPress={() =>
+                    setDraft({
+                      messageId,
+                      decision:
+                        ruling.decision === "accepted"
+                          ? "reject_finding"
+                          : "accept_finding",
+                      reason: "",
+                      isOverride: true,
+                    })
+                  }
+                />
+              )}
+            </View>
+          )
+        ) : null}
+      </View>
+    );
+  };
+
+  return (
+    <View testID="swarm-pool-rulings" style={styles.panel}>
+      {pending.length === 0 && ruled.length === 0 ? (
+        <Text style={styles.mutedText}>{t("pool.ruling.empty")}</Text>
+      ) : (
+        <>
+          {pending.length > 0 ? (
+            <View
+              testID="swarm-pool-rulings-pending-group"
+              style={styles.rulingGroup}
+            >
+              <Text style={styles.heading}>
+                {t("pool.ruling.pendingGroupTitle", { count: pending.length })}
+              </Text>
+              {pending.map(renderItem)}
+            </View>
+          ) : null}
+          {ruled.length > 0 ? (
+            <View
+              testID="swarm-pool-rulings-ruled-group"
+              style={styles.rulingGroup}
+            >
+              <Text style={styles.heading}>
+                {t("pool.ruling.ruledGroupTitle", { count: ruled.length })}
+              </Text>
+              {ruled.map(renderItem)}
+            </View>
+          ) : null}
+        </>
+      )}
+    </View>
+  );
+});
 
 export interface SwarmPoolSectionProps extends DashboardPartProps {
   readonly metrics: SwarmPoolMetrics;
   readonly queue: SwarmPoolProjection["queueSummary"];
   /** Whether the run still takes tasks. */
   readonly isRunActive: boolean;
+  /** Whether the host advertised review ruling support in workspace_state. */
+  readonly reviewRulingsSupported: boolean;
+  /** Count of pending blocker/reviewer-finding items awaiting a ruling. */
+  readonly pendingRulingsCount: number;
   readonly openPanel: PoolPanel | null;
   /** What a new task can refer to. Null while the form is closed. */
   readonly enqueueOptions: Pick<PoolEnqueueFormProps, "tasks" | "roleIds"> | null;
   /** The proposals and who made them. Null while the list is closed. */
   readonly approvals: Pick<PoolApprovalsProps, "proposals" | "proposerByTaskId"> | null;
+  /** Pending & ruled review findings. Null while the rulings panel is closed. */
+  readonly rulings: Pick<
+    PoolReviewRulingsProps,
+    "pending" | "ruled" | "agentDisplayMap" | "rootCommanderId"
+  > | null;
   readonly draftsRef: PoolEnqueueFormProps["draftsRef"];
   readonly activeWrite: PoolWrite | null;
   /** Why the last write from here did not go through. */
@@ -1218,6 +1730,7 @@ export interface SwarmPoolSectionProps extends DashboardPartProps {
   readonly onOpenWorkerPool: () => void;
   readonly onEnqueueTasks: PoolEnqueueFormProps["onSubmit"];
   readonly onDecideProposal: PoolApprovalsProps["onDecide"];
+  readonly onDecideFinding: PoolReviewRulingsProps["onDecide"];
   readonly onJumpToTask: PoolApprovalsProps["onJumpToTask"];
 }
 
@@ -1226,9 +1739,12 @@ export const SwarmPoolSection = memo(function SwarmPoolSection({
   metrics,
   queue,
   isRunActive,
+  reviewRulingsSupported,
+  pendingRulingsCount,
   openPanel,
   enqueueOptions,
   approvals,
+  rulings,
   draftsRef,
   activeWrite,
   problem,
@@ -1238,12 +1754,17 @@ export const SwarmPoolSection = memo(function SwarmPoolSection({
   onOpenWorkerPool,
   onEnqueueTasks,
   onDecideProposal,
+  onDecideFinding,
   onJumpToTask,
 }: SwarmPoolSectionProps) {
   const { t } = useTranslation(swarmMessages);
   const poolStyles = useMemo(() => createPoolFormStyles(theme), [theme]);
   const toggleEnqueue = useCallback(
     () => onTogglePanel("enqueue"),
+    [onTogglePanel],
+  );
+  const toggleRulings = useCallback(
+    () => onTogglePanel("rulings"),
     [onTogglePanel],
   );
   const locked = !isRunActive || activeWrite !== null;
@@ -1382,7 +1903,31 @@ export const SwarmPoolSection = memo(function SwarmPoolSection({
           styles={poolStyles}
           onPress={() => onTogglePanel("approvals")}
         />
+        {reviewRulingsSupported ? (
+          <PoolButton
+            testID="swarm-overview-pool-rulings"
+            icon="ShieldAlert"
+            tone={pendingRulingsCount > 0 ? "warning" : undefined}
+            label={t("pool.ruling.title", { count: pendingRulingsCount })}
+            expanded={openPanel === "rulings"}
+            theme={theme}
+            styles={poolStyles}
+            onPress={toggleRulings}
+          />
+        ) : null}
       </View>
+
+      {!reviewRulingsSupported ? (
+        <View
+          testID="swarm-overview-pool-rulings-unsupported"
+          style={styles.noticeBanner}
+        >
+          <Icon name="Info" size={13} color={theme.colors.foregroundMuted} />
+          <Text style={styles.noticeBannerText}>
+            {t("pool.ruling.unsupportedNotice")}
+          </Text>
+        </View>
+      ) : null}
 
       {!isRunActive ? (
         <View testID="swarm-overview-pool-draining" style={styles.noticeBanner}>
@@ -1412,6 +1957,22 @@ export const SwarmPoolSection = memo(function SwarmPoolSection({
           decidingTaskId={activeWrite?.taskId ?? null}
           theme={theme}
           onDecide={onDecideProposal}
+          onJumpToTask={onJumpToTask}
+        />
+      ) : openPanel === "rulings" ? (
+        <PoolReviewRulings
+          pending={rulings?.pending ?? []}
+          ruled={rulings?.ruled ?? []}
+          reviewRulingsSupported={reviewRulingsSupported}
+          isRunActive={isRunActive}
+          rootCommanderId={rulings?.rootCommanderId ?? null}
+          agentDisplayMap={rulings?.agentDisplayMap ?? EMPTY_AGENT_DISPLAY_MAP}
+          locked={locked}
+          decidingMessageId={
+            activeWrite?.kind === "rule" ? (activeWrite.messageId ?? null) : null
+          }
+          theme={theme}
+          onDecide={onDecideFinding}
           onJumpToTask={onJumpToTask}
         />
       ) : null}

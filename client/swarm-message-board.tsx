@@ -49,6 +49,7 @@ import {
   type BoardOutOfWindowActivityClue,
   type BoardParticipantDisplay,
   type BoardTask,
+  type SwarmFindingRulingDecision,
 } from "./swarm-board-model.ts";
 import {
   createMessageCardStyles,
@@ -179,6 +180,22 @@ export interface SwarmMessageBoardProps {
   readonly jumpRequest?: SwarmMessageBoardJumpRequest | null;
   /** True when connected to a legacy server without dashboard v1 projection. */
   readonly isLegacyServer?: boolean;
+  /** True when the host advertised review ruling support in workspace_state. */
+  readonly reviewRulingsSupported?: boolean;
+  /** True when the current Swarm run is active and accepts new rulings. */
+  readonly isRunActive?: boolean;
+  /** True while a pool/ruling write is in flight (prevents duplicate submissions). */
+  readonly rulingBusy?: boolean;
+  /** Message ID currently being submitted for a ruling, if any. */
+  readonly rulingMessageId?: string | null;
+  /** Error message from the most recent failed ruling write, if any. */
+  readonly rulingProblem?: string | null;
+  /** Inline ruling submission handler (shared with Overview for both pooled and non-pooled runs). */
+  readonly onDecideFinding?: (
+    message: WorkspaceSwarmMessageSummary,
+    decision: SwarmFindingRulingDecision,
+    reason: string,
+  ) => Promise<boolean>;
   /** True when the commander has an authoritative empty run (no active Swarm run). */
   readonly emptyRun?: boolean;
   /** Number of off-board subagents under this commander (used for empty-run guidance copy). */
@@ -675,6 +692,12 @@ export const SwarmMessageBoard = memo(function SwarmMessageBoard({
   onClearFocusMember,
   jumpRequest,
   isLegacyServer = false,
+  reviewRulingsSupported = false,
+  isRunActive = false,
+  rulingBusy = false,
+  rulingMessageId = null,
+  rulingProblem = null,
+  onDecideFinding,
   emptyRun = false,
   otherAgentsCount = 0,
   directoryRevoked = false,
@@ -907,6 +930,9 @@ export const SwarmMessageBoard = memo(function SwarmMessageBoard({
   const showLegacyBanner = isLegacyServer;
   const showRoutesDegradedBanner =
     !isLegacyServer && index.routesDegraded && index.entries.length > 0;
+  const canRuleFindings = Boolean(
+    isRunActive && reviewRulingsSupported && onDecideFinding,
+  );
   const rawSearchQuery = effectiveFilter.query ?? "";
   const isSearchTruncated =
     rawSearchQuery.trim().length > SWARM_BOARD_SEARCH_MAX_LENGTH;
@@ -992,6 +1018,7 @@ export const SwarmMessageBoard = memo(function SwarmMessageBoard({
         selectedParticipantIds.join(","),
         showParticipantFilter ? "1" : "0",
         effectiveFilter.taskId ?? "",
+        rulingProblem ? "1" : "0",
       ].join("|"),
     [
       effectiveFilter.fromAgentId,
@@ -1002,6 +1029,7 @@ export const SwarmMessageBoard = memo(function SwarmMessageBoard({
       hasActiveFilters,
       isSearchTruncated,
       jumpBanner?.kind,
+      rulingProblem,
       selectedParticipantIds,
       showLegacyBanner,
       showParticipantFilter,
@@ -1542,6 +1570,23 @@ export const SwarmMessageBoard = memo(function SwarmMessageBoard({
     setExpandedBodyIds((prev) => toggleId(prev, messageId));
   });
 
+  const handleCardRulingFormToggle = useStableCallback((messageId: string) => {
+    forgetCardOffsetsBelow(messageId);
+  });
+
+  const handleCardDecideFinding = useStableCallback(
+    async (
+      messageId: string,
+      decision: SwarmFindingRulingDecision,
+      reason: string,
+    ): Promise<boolean> => {
+      if (!onDecideFinding) return false;
+      const entry = index.byMessageId.get(messageId);
+      if (!entry) return false;
+      return onDecideFinding(entry.message, decision, reason);
+    },
+  );
+
   const handleJumpToMessage = useStableCallback((revision: number) =>
     handleJumpToReference({ kind: "message", revision }),
   );
@@ -1623,6 +1668,8 @@ export const SwarmMessageBoard = memo(function SwarmMessageBoard({
       const presentation = buildBoardMessagePresentation(entry, {
         agentDisplayMap,
         roleKindByAgentId,
+        canRuleFindings,
+        rootCommanderId: effectiveRootCommanderId,
       });
       return {
         messageId: entry.messageId,
@@ -1649,6 +1696,8 @@ export const SwarmMessageBoard = memo(function SwarmMessageBoard({
   }, [
     agentDisplayMap,
     canNavigateAgent,
+    canRuleFindings,
+    effectiveRootCommanderId,
     filterResult.items,
     hasPool,
     index,
@@ -2119,6 +2168,24 @@ export const SwarmMessageBoard = memo(function SwarmMessageBoard({
         </View>
       ) : null}
 
+      {/* 3.5 Ruling Write Error Banner */}
+      {rulingProblem ? (
+        <View
+          style={[styles.noticeBanner, styles.noticeBannerWarning]}
+          accessibilityRole="alert"
+          testID="swarm-message-board-ruling-notice"
+        >
+          <View style={styles.noticeContentRow}>
+            <Icon
+              name="AlertCircle"
+              size={13}
+              color={theme.colors.statusDanger}
+            />
+            <Text style={styles.noticeText}>{rulingProblem}</Text>
+          </View>
+        </View>
+      ) : null}
+
       {/* 4. Message Feed or Empty States */}
       {index.entries.length === 0 ? (
         <View style={styles.stateCard} testID="swarm-message-board-empty">
@@ -2193,6 +2260,12 @@ export const SwarmMessageBoard = memo(function SwarmMessageBoard({
               onJumpToMessage={handleJumpToMessage}
               onJumpToTask={onJumpToTask}
               onJumpToContract={onJumpToContract}
+              rulingLocked={rulingBusy}
+              isRulingSubmitting={rulingMessageId === card.messageId}
+              onDecideFinding={
+                canRuleFindings ? handleCardDecideFinding : undefined
+              }
+              onRulingFormToggle={handleCardRulingFormToggle}
             />
           ))}
         </View>

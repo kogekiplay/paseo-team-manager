@@ -8,6 +8,7 @@ import type {
   WorkspaceSwarmMessageSummary,
   WorkspaceSwarmTaskSummary,
 } from "../shared/contracts.ts";
+import type { SwarmReviewRuling } from "../shared/swarm-board.ts";
 import {
   formatShortAgentIdTag,
   type SwarmAgentDisplayParts,
@@ -95,11 +96,21 @@ export interface BoardParticipantDisplay {
   readonly iconName: string;
 }
 
+export type SwarmFindingRulingDecision = "accept_finding" | "reject_finding";
+
+export interface BoardMessageRulingPresentation extends SwarmReviewRuling {
+  readonly decidedBy: BoardParticipantDisplay;
+  readonly decidedTimeLabel: string;
+}
+
 export interface BoardMessageEntry {
   readonly message: WorkspaceSwarmMessageSummary;
   readonly messageId: string;
   readonly kind: WorkspaceSwarmMessageSummary["kind"];
   readonly revision: number | null;
+  /** Positive integer revision explicitly projected by the server on the message itself. */
+  readonly messageRevision: number | null;
+  readonly ruling: SwarmReviewRuling | null;
   readonly fromAgentId: string;
   readonly fromRoleId: string;
   readonly toAgentIds: readonly string[];
@@ -248,12 +259,20 @@ export interface BoardMessagePresentationOptions {
   readonly collapsedRecipientLimit?: number;
   readonly formatTime?: (timestampMs: number) => string;
   readonly roleKindByAgentId?: ReadonlyMap<string, SwarmRoleKind> | null;
+  /** When false, disables interactive ruling controls while keeping read-only ruling state. */
+  readonly canRuleFindings?: boolean;
+  /** Root commander ID, used to prevent self-ruling controls on commander-authored posts. */
+  readonly rootCommanderId?: string | null;
 }
 
 export interface BoardMessagePresentation {
   readonly messageId: string;
   readonly kind: WorkspaceSwarmMessageSummary["kind"];
   readonly revision: number | null;
+  readonly hasReviewRevision: boolean;
+  readonly ruling: BoardMessageRulingPresentation | null;
+  readonly canRule: boolean;
+  readonly showRulingStatus: boolean;
   readonly numberLabel: string | null;
   readonly fallbackIdLabel: string;
   readonly canReferenceByNumber: boolean;
@@ -350,6 +369,103 @@ function normalizeOptionalId(value: string | null | undefined): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
+}
+
+const REVIEW_AUTHOR_ROLES: ReadonlySet<string> = new Set([
+  "reviewer",
+  "advisor",
+]);
+
+export function isReviewAuthorRole(roleId: string | null | undefined): boolean {
+  const normalized = (roleId ?? "").trim().toLowerCase();
+  return REVIEW_AUTHOR_ROLES.has(normalized);
+}
+
+export function getReviewRulingRevision(
+  message: Pick<WorkspaceSwarmMessageSummary, "revision">,
+): number | null {
+  return typeof message.revision === "number" &&
+    Number.isSafeInteger(message.revision) &&
+    message.revision >= 1
+    ? message.revision
+    : null;
+}
+
+export function getReviewRulingExpectedVersion(
+  message: Pick<WorkspaceSwarmMessageSummary, "revision" | "ruling">,
+): number | null {
+  const rulingRev = message.ruling?.revision;
+  if (
+    typeof rulingRev === "number" &&
+    Number.isSafeInteger(rulingRev) &&
+    rulingRev >= 1
+  ) {
+    return rulingRev;
+  }
+  return getReviewRulingRevision(message);
+}
+
+export function canRuleBoardMessage(
+  message: Pick<WorkspaceSwarmMessageSummary, "kind" | "revision" | "fromAgentId">,
+  rootCommanderId?: string | null,
+): boolean {
+  if (message.kind !== "blocker" && message.kind !== "finding") {
+    return false;
+  }
+  if (getReviewRulingRevision(message) === null) {
+    return false;
+  }
+  const normalizedRoot = normalizeOptionalId(rootCommanderId);
+  if (normalizedRoot && normalizeOptionalId(message.fromAgentId) === normalizedRoot) {
+    return false;
+  }
+  return true;
+}
+
+export function isPendingReviewRulingMessage(
+  message: WorkspaceSwarmMessageSummary,
+  rootCommanderId?: string | null,
+): boolean {
+  if (message.ruling) return false;
+  if (!canRuleBoardMessage(message, rootCommanderId)) return false;
+  return (
+    message.kind === "blocker" ||
+    (message.kind === "finding" && isReviewAuthorRole(message.fromRoleId))
+  );
+}
+
+export interface SwarmReviewRulingGroups {
+  readonly pending: readonly WorkspaceSwarmMessageSummary[];
+  readonly ruled: readonly WorkspaceSwarmMessageSummary[];
+}
+
+export function groupReviewRulingMessages(
+  messages: readonly WorkspaceSwarmMessageSummary[],
+  rootCommanderId?: string | null,
+): SwarmReviewRulingGroups {
+  const pending: WorkspaceSwarmMessageSummary[] = [];
+  const ruled: WorkspaceSwarmMessageSummary[] = [];
+  for (const msg of messages) {
+    if (getReviewRulingRevision(msg) === null) continue;
+    if (msg.kind !== "blocker" && msg.kind !== "finding") continue;
+    if (msg.ruling) {
+      ruled.push(msg);
+    } else if (isPendingReviewRulingMessage(msg, rootCommanderId)) {
+      pending.push(msg);
+    }
+  }
+  pending.sort(
+    (a, b) =>
+      b.createdAtMs - a.createdAtMs || (b.revision ?? 0) - (a.revision ?? 0),
+  );
+  ruled.sort(
+    (a, b) =>
+      (b.ruling?.decidedAtMs ?? b.createdAtMs) -
+        (a.ruling?.decidedAtMs ?? a.createdAtMs) ||
+      (b.ruling?.revision ?? b.revision ?? 0) -
+        (a.ruling?.revision ?? a.revision ?? 0),
+  );
+  return { pending, ruled };
 }
 
 /** An empty selection matches everything. */
@@ -745,9 +861,11 @@ export function buildBoardMessageIndex(
       routesDegraded = true;
     }
 
+    const messageRevision = getReviewRulingRevision(msg);
+    const ruling = msg.ruling ?? null;
     const revision = parseBoardMessageRevision(
       messageId,
-      route ? route.revision : null,
+      messageRevision ?? (route ? route.revision : null),
     );
     const fromAgentId = msg.fromAgentId.trim();
     const fromRoleId = msg.fromRoleId.trim();
@@ -840,6 +958,19 @@ export function buildBoardMessageIndex(
           recipientDisplay.disambiguator,
         );
       }
+      if (ruling) {
+        const deciderDisplay = resolveBoardParticipantDisplay(
+          ruling.decidedByAgentId,
+          ruling.decidedByRoleId,
+          agentDisplayMap,
+        );
+        searchableParts.push(
+          ruling.reason,
+          deciderDisplay.fullLabel,
+          deciderDisplay.label,
+          ruling.decidedByRoleId,
+        );
+      }
       searchableText = normalizeSearchableDocument(searchableParts);
     }
 
@@ -848,6 +979,8 @@ export function buildBoardMessageIndex(
       messageId,
       kind: msg.kind,
       revision,
+      messageRevision,
+      ruling,
       fromAgentId,
       fromRoleId,
       toAgentIds,
@@ -1618,10 +1751,33 @@ export function buildBoardMessagePresentation(
   const fallbackIdLabel =
     numberLabel ?? formatBoardMessageShortId(entry.messageId);
 
+  const ruling: BoardMessageRulingPresentation | null = entry.ruling
+    ? {
+        ...entry.ruling,
+        decidedBy: resolveBoardParticipantDisplay(
+          entry.ruling.decidedByAgentId,
+          entry.ruling.decidedByRoleId,
+          agentDisplayMap,
+          roleKindByAgentId?.get(entry.ruling.decidedByAgentId) ?? null,
+        ),
+        decidedTimeLabel: formatTime(entry.ruling.decidedAtMs),
+      }
+    : null;
+  const structurallyRulable = canRuleBoardMessage(
+    entry.message,
+    options?.rootCommanderId,
+  );
+  const canRule = structurallyRulable && options?.canRuleFindings !== false;
+  const showRulingStatus = ruling !== null || structurallyRulable;
+
   return {
     messageId: entry.messageId,
     kind: entry.kind,
     revision: entry.revision,
+    hasReviewRevision: entry.messageRevision !== null,
+    ruling,
+    canRule,
+    showRulingStatus,
     numberLabel,
     fallbackIdLabel,
     canReferenceByNumber: entry.revision !== null,

@@ -231,6 +231,16 @@
       "worker_changed": "Worker Update",
       "participant_changed": "Participant Update",
       "pool_changed": "Worker Pool Update"
+    },
+    "findingRuled": {
+      "acceptedBadge": "Accepted",
+      "rejectedBadge": "Rejected",
+      "acceptedSummary": "Accepted review finding #{{revision}}",
+      "rejectedSummary": "Rejected review finding #{{revision}}",
+      "acceptedWithReason": "Accepted review finding #{{revision}}: {{reason}}",
+      "rejectedWithReason": "Rejected review finding #{{revision}}: {{reason}}",
+      "acceptedFallback": "Accepted a review finding.",
+      "rejectedFallback": "Rejected a review finding."
     }
   },
   "collaboration": {
@@ -380,6 +390,25 @@
       "settledToast": "Results settled.",
       "lateTitle": "Late Results ({{count}})",
       "lateHint": "Arrived after the seat closed. For reference only."
+    },
+    "ruling": {
+      "statusPending": "Pending ruling",
+      "statusAccepted": "Accepted",
+      "statusRejected": "Rejected",
+      "decisionAccepted": "Ruling: Accepted",
+      "decisionRejected": "Ruling: Rejected",
+      "decidedBy": "By {{decider}}",
+      "decidedByWithRole": "By {{decider}} ({{role}})",
+      "reasonLabel": "Reason: {{reason}}",
+      "acceptAction": "Accept",
+      "rejectAction": "Reject",
+      "changeAction": "Change ruling",
+      "reasonRequiredHint": "Enter a reason to record this ruling (required).",
+      "reasonPlaceholder": "Reason for this ruling (required)",
+      "submitAcceptAction": "Confirm Accept",
+      "submitRejectAction": "Confirm Reject",
+      "submittingAction": "Submitting...",
+      "cancelAction": "Cancel"
     }
   },
   "members": {
@@ -657,6 +686,16 @@
       "missingModel": "This role's model is unavailable. Refresh the model list or choose another model.",
       "authorizationApprovedToast": "Authorization granted.",
       "authorizationRejectedToast": "Authorization denied."
+    },
+    "ruling": {
+      "title": "Review Rulings ({{count}})",
+      "pendingGroupTitle": "Pending Ruling ({{count}})",
+      "ruledGroupTitle": "Ruled & Overridable ({{count}})",
+      "empty": "No blockers or review findings need a ruling.",
+      "unsupportedNotice": "This host version doesn't support review rulings yet.",
+      "authorMeta": "From {{author}}",
+      "acceptedToast": "Review finding accepted.",
+      "rejectedToast": "Review finding rejected."
     },
     "error": {
       "VERSION_CONFLICT": "The board has changed. Check the latest state and try again.",

@@ -1486,6 +1486,8 @@ function TeamPanelView({
     scopedState?.poolProjectionVersion === SWARM_POOL_PROJECTION_VERSION
       ? SWARM_POOL_PROJECTION_VERSION
       : null;
+  const swarmReviewRulingsSupported =
+    scopedState?.reviewRulingsSupported === true;
 
   partReadsRef.current = {
     canReadParts: () =>
@@ -1509,6 +1511,7 @@ function TeamPanelView({
             workspaceId: scopedSwarmWorkspaceId,
             rootCommanderId: swarmRootCommanderId,
             ...(swarmPoolVersion && { poolProjectionVersion: swarmPoolVersion }),
+            ...(swarmReviewRulingsSupported && { includeReviewRulings: true }),
           },
           fetchSwarmChanges,
         );
@@ -1579,6 +1582,7 @@ function TeamPanelView({
       workspaceId: scopedSwarmWorkspaceId,
       rootCommanderId: swarmRootCommanderId,
       poolProjectionVersion: swarmPoolVersion,
+      ...(swarmReviewRulingsSupported && { includeReviewRulings: true }),
     }).then(({ board: detailBoard }) => {
       if (detailBoard && canAcceptSwarmDetail(scopeKey, detailBoard)) {
         keepSwarmPoolSource(scopeKey, detailBoard);
@@ -1595,6 +1599,7 @@ function TeamPanelView({
     scopedSwarmWorkspaceId,
     swarmDetailScopeKey,
     swarmPoolVersion,
+    swarmReviewRulingsSupported,
     swarmRootCommanderId,
   ]);
 
@@ -5285,6 +5290,7 @@ function TeamPanelView({
             board={scopedState.swarmBoard ?? null}
             pool={swarmPool}
             poolProjectionVersion={swarmPoolVersion}
+            reviewRulingsSupported={swarmReviewRulingsSupported}
             boardVersionToken={swarmBoardVersionToken}
             panelVisible={panelVisible}
             authoritativeCapacityView={unifiedSwarmCapacityView}

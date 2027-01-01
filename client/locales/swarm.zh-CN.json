@@ -231,6 +231,16 @@
       "worker_changed": "工人变更",
       "participant_changed": "参与者变更",
       "pool_changed": "工人池变更"
+    },
+    "findingRuled": {
+      "acceptedBadge": "已采纳",
+      "rejectedBadge": "已驳回",
+      "acceptedSummary": "已采纳审查意见 #{{revision}}",
+      "rejectedSummary": "已驳回审查意见 #{{revision}}",
+      "acceptedWithReason": "已采纳审查意见 #{{revision}}：{{reason}}",
+      "rejectedWithReason": "已驳回审查意见 #{{revision}}：{{reason}}",
+      "acceptedFallback": "已采纳一条审查意见。",
+      "rejectedFallback": "已驳回一条审查意见。"
     }
   },
   "collaboration": {
@@ -380,6 +390,25 @@
       "settledToast": "结算完成。",
       "lateTitle": "迟到结果（{{count}}）",
       "lateHint": "席位关闭后才提交，仅供参考。"
+    },
+    "ruling": {
+      "statusPending": "待裁决",
+      "statusAccepted": "已采纳",
+      "statusRejected": "已驳回",
+      "decisionAccepted": "裁决：已采纳",
+      "decisionRejected": "裁决：已驳回",
+      "decidedBy": "裁决人：{{decider}}",
+      "decidedByWithRole": "裁决人：{{decider}}（{{role}}）",
+      "reasonLabel": "理由：{{reason}}",
+      "acceptAction": "采纳",
+      "rejectAction": "驳回",
+      "changeAction": "改判",
+      "reasonRequiredHint": "请填写裁决理由（必填）。",
+      "reasonPlaceholder": "填写裁决理由（必填）",
+      "submitAcceptAction": "确认采纳",
+      "submitRejectAction": "确认驳回",
+      "submittingAction": "提交中...",
+      "cancelAction": "取消"
     }
   },
   "members": {
@@ -657,6 +686,16 @@
       "missingModel": "找不到这个角色的模型，请刷新模型列表或更换模型。",
       "authorizationApprovedToast": "已批准授权。",
       "authorizationRejectedToast": "已拒绝授权。"
+    },
+    "ruling": {
+      "title": "审查裁决（{{count}}）",
+      "pendingGroupTitle": "待裁决（{{count}}）",
+      "ruledGroupTitle": "已裁决（含改判）（{{count}}）",
+      "empty": "暂无需要裁决的阻塞项或审查意见。",
+      "unsupportedNotice": "当前宿主版本暂不支持审查裁决。",
+      "authorMeta": "作者：{{author}}",
+      "acceptedToast": "已采纳该审查意见。",
+      "rejectedToast": "已驳回该审查意见。"
     },
     "error": {
       "VERSION_CONFLICT": "看板已有更新，请核对后重试。",

@@ -58,6 +58,7 @@ import {
 } from "./swarm-activity-store.ts";
 import {
   DEFAULT_BOARD_MESSAGE_FILTER,
+  getReviewRulingExpectedVersion,
   type BoardMessageFilter,
   type BoardOutOfWindowActivityClue,
 } from "./swarm-board-model.ts";
@@ -107,6 +108,7 @@ import {
   sendRetryablePoolWrite,
   type PoolActionNotice,
   type PoolAuthorization,
+  type PoolFindingDecision,
   type PoolPanel,
   type PoolTaskDecision,
   type PoolTaskDraft,
@@ -336,6 +338,7 @@ export function SwarmDashboardPanel({
     readonly rootCommanderId: string | null;
     readonly dashboardVersion: SwarmDashboardProjectionVersion | null;
     readonly poolProjectionVersion: SwarmPoolProjectionVersion | null;
+    readonly reviewRulingsSupported: boolean;
     readonly error: string | null;
   }>({
     scopeKey: "",
@@ -343,6 +346,7 @@ export function SwarmDashboardPanel({
     rootCommanderId: null,
     dashboardVersion: null,
     poolProjectionVersion: null,
+    reviewRulingsSupported: false,
     error: null,
   });
 
@@ -356,6 +360,7 @@ export function SwarmDashboardPanel({
       rootCommanderId: null,
       dashboardVersion: null,
       poolProjectionVersion: null,
+      reviewRulingsSupported: false,
       error: null,
     });
 
@@ -378,6 +383,8 @@ export function SwarmDashboardPanel({
           dashboardVersion: negotiatedDashboardVersion,
           poolProjectionVersion:
             workspaceState.poolProjectionVersion === 1 ? 1 : null,
+          reviewRulingsSupported:
+            workspaceState.reviewRulingsSupported === true,
           error: null,
         });
       })
@@ -389,6 +396,7 @@ export function SwarmDashboardPanel({
           rootCommanderId: null,
           dashboardVersion: null,
           poolProjectionVersion: null,
+          reviewRulingsSupported: false,
           error: err instanceof Error ? err.message : String(err),
         });
       });
@@ -413,12 +421,15 @@ export function SwarmDashboardPanel({
           rootCommanderId: null,
           dashboardVersion: null as SwarmDashboardProjectionVersion | null,
           poolProjectionVersion: null as SwarmPoolProjectionVersion | null,
+          reviewRulingsSupported: false,
           error: null,
         };
   const effectiveRootCommanderId = activeRootResolution.rootCommanderId;
   const effectiveDashboardVersion = activeRootResolution.dashboardVersion;
   const effectivePoolProjectionVersion =
     activeRootResolution.poolProjectionVersion;
+  const effectiveReviewRulingsSupported =
+    activeRootResolution.reviewRulingsSupported;
   const isLegacyServer = effectiveDashboardVersion !== 1;
   const presenceRootCommanderId =
     effectiveRootCommanderId?.trim() || params.agentId.trim();
@@ -493,6 +504,7 @@ export function SwarmDashboardPanel({
       dashboardVersion: effectiveDashboardVersion,
       // A server that did not offer the pool must never be asked for it.
       poolProjectionVersion: effectivePoolProjectionVersion ?? undefined,
+      includeReviewRulings: effectiveReviewRulingsSupported,
       transport,
     });
   }, [
@@ -501,6 +513,7 @@ export function SwarmDashboardPanel({
     host.id,
     effectiveDashboardVersion,
     effectivePoolProjectionVersion,
+    effectiveReviewRulingsSupported,
     transport,
   ]);
 
@@ -1791,6 +1804,47 @@ export function SwarmDashboardPanel({
     },
   );
 
+  const handleDecideFinding = useStableCallback(
+    async (
+      message: WorkspaceSwarmMessageSummary,
+      decision: PoolFindingDecision,
+      reason: string,
+    ): Promise<boolean> => {
+      if (!controller || !board || !effectiveReviewRulingsSupported) {
+        return false;
+      }
+      const trimmedReason = reason.trim();
+      const expectedVersion = getReviewRulingExpectedVersion(message);
+      if (!trimmedReason || expectedVersion === null) {
+        return false;
+      }
+      return runPoolWrite(
+        {
+          kind: "rule",
+          messageId: message.messageId,
+          appliedText:
+            decision === "accept_finding"
+              ? t("pool.ruling.acceptedToast")
+              : t("pool.ruling.rejectedToast"),
+        },
+        () =>
+          sendRetryablePoolWrite({
+            unconfirmed: unconfirmedPoolWritesRef.current,
+            target: `rule:${message.messageId}`,
+            content: {
+              decision,
+              messageId: message.messageId,
+              reason: trimmedReason,
+              runId: board.runId,
+              generation: board.generation,
+            },
+            expectedVersion,
+            send: (request) => controller.decidePool(request),
+          }),
+      );
+    },
+  );
+
   const handleDecideAuthorization = useStableCallback(
     async (workerId: string, decision: PoolAuthorization["decision"]) => {
       if (!controller || !board || !pool) return;
@@ -1943,6 +1997,7 @@ export function SwarmDashboardPanel({
     onOpenWorkerPool: handleOpenWorkerPool,
     onEnqueueTasks: handleEnqueueTasks,
     onDecideProposal: handleDecideProposal,
+    onDecideFinding: handleDecideFinding,
     onSelectSidePanel: handleSelectSidePanel,
     onOpenMembersTab: handleOpenMembersTab,
   });
@@ -2070,6 +2125,7 @@ export function SwarmDashboardPanel({
             emptyRun={emptyRun}
             directoryRevoked={directoryRevoked}
             isLegacyServer={isLegacyServer}
+            reviewRulingsSupported={effectiveReviewRulingsSupported}
             workspaceId={workspaceId}
             rootCommanderId={effectiveRootCommanderId}
             memberIds={officialMemberIds}
@@ -2124,6 +2180,17 @@ export function SwarmDashboardPanel({
               onClearFocusMember={handleClearFocusMember}
               jumpRequest={boardJumpRequest}
               isLegacyServer={isLegacyServer}
+              reviewRulingsSupported={effectiveReviewRulingsSupported}
+              isRunActive={board?.status === "active"}
+              rulingBusy={poolWrite !== null}
+              rulingMessageId={
+                poolWrite?.kind === "rule" ? (poolWrite.messageId ?? null) : null
+              }
+              rulingProblem={
+                poolNotice?.source === "rule" ? poolNotice.notice.text : null
+              }
+              onDecideFinding={handleDecideFinding}
+              rootCommanderId={effectiveRootCommanderId}
               emptyRun={emptyRun}
               otherAgentsCount={headerMetrics.otherAgentCount}
               directoryRevoked={directoryRevoked}
@@ -2225,8 +2292,10 @@ export function SwarmDashboardPanel({
         ref={scrollViewRef}
         style={styles.screen}
         contentContainerStyle={styles.content}
-        // With the keyboard open, a press must reach the pool form's buttons.
-        keyboardShouldPersistTaps={pool ? "handled" : undefined}
+        // With the keyboard open, a press must reach the pool or ruling form's buttons.
+        keyboardShouldPersistTaps={
+          pool || effectiveReviewRulingsSupported ? "handled" : undefined
+        }
       >
         <SwarmDashboardHeader
           controller={controller}
