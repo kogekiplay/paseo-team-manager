@@ -24,10 +24,11 @@ import {
   type SwarmRuntimePrivateState, type SwarmParentAlertRecord, type SwarmParentAlertOverflow, type SwarmCapacityDeferral,
 } from "../shared/swarm-runtime-state.ts";
 import { hasPendingParentReceipt, swarmPrivateFields } from "./swarm-snapshot-compat.ts";
+import { isAllSwarmTasksTerminal, isSwarmAgentBusy, isSwarmStallPauseConfirmed, pauseSwarmReview } from "./swarm-stall.ts";
 import type { HostAgentQueueState } from "./paseo-types.ts";
 import type { SwarmTurnErrorCode } from "./swarm-turn-error.ts";
 
-export { swarmMemberDeliveryKey };
+export { isSwarmAgentBusy, swarmMemberDeliveryKey };
 
 export interface SwarmDoorbellAgentState {
   status: string;
@@ -49,12 +50,6 @@ export interface SwarmDoorbellAgentState {
   queue: { held: boolean; items: readonly Pick<HostAgentQueueState["items"][number], "id">[] };
 }
 
-export function isSwarmAgentBusy(state: SwarmDoorbellAgentState): boolean {
-  return state.status !== "idle" || !!(state.isBusy || state.activeTurn || state.nextTurnPending ||
-    state.pendingPermission || state.pendingPermissions?.length || state.pendingPermissionsCount ||
-    state.waitingOn || state.localWaitingOn || state.queue.held || state.queue.items.length);
-}
-
 export interface SwarmDoorbellRoot extends SwarmRoutingContext, SwarmRuntimePrivateState {
   journal?: SwarmJournal;
   resumingOwners?: ReadonlySet<string>;
@@ -69,7 +64,7 @@ export interface SwarmDoorbellRoot extends SwarmRoutingContext, SwarmRuntimePriv
 }
 
 export interface SwarmDoorbellPatch extends Pick<SwarmRuntimePrivateState,
-  "deliveryState" | "pendingNotifications" | "criticalAlerts" | "wakeAttempts" | "failureKeys" |
+  "deliveryState" | "stallState" | "pendingNotifications" | "criticalAlerts" | "wakeAttempts" | "failureKeys" |
   "parentAlerts" | "parentAlertOverflows" | "parentAlertDedupKeys" | "capacityDeferrals"> {
   context?: { explicitEvents: SwarmEventDraft[] };
   parentAlertOverflowAdded?: number;
@@ -1001,6 +996,20 @@ function unreadRequests(cursor: SwarmDeliveryState, through: number, items: Auth
   const delivered = items.filter(item => item.reason === "mention").map(item => item.seq);
   const seqs = [...new Set([...prior, ...delivered])].filter(seq => seq > through && !retired?.has(seq)).sort((a, b) => a - b);
   return { firstUnreadRequestSeq: seqs[0], unreadRequestSeqs: seqs.length ? seqs : undefined };
+}
+
+function readCurrentReview(root: SwarmDoorbellRoot, lastReadSeq: number, readSeqs: ReadonlySet<number>) {
+  const journal = readSwarmJournal(root);
+  const covered = (seq: number) => lastReadSeq >= seq || readSeqs.has(seq);
+  // A clock reconstructed from the board can lack a progress sequence. Pool edits and receipts
+  // at the journal head do not represent task or contract progress.
+  const progressSeq = root.stallState?.lastProgressEventSeq || journal.events.findLast(event =>
+    event.kind === "status_changed" || event.kind === "contract_updated" || event.taskVersion !== undefined)?.seq;
+  if (progressSeq && covered(progressSeq)) return true;
+  // A tail page can cover the latest reminder even when a gap pins the contiguous cursor.
+  const stall = journal.events.findLast(event => event.kind === "peer_wake" && event.wakeReason === "stall");
+  if (stall && stall.seq > (progressSeq ?? 0)) return covered(stall.seq);
+  return !progressSeq && journal.seq > 0 && lastReadSeq >= journal.seq;
 }
 
 // Task transitions and their notification receipts must be committed together,
@@ -2012,12 +2021,17 @@ export class SwarmDoorbell {
           frozenRecipientId: undefined, frozenSourceAgentId: undefined };
       }) : undefined;
       const settled = parentAlerts?.some((alert, index) => alert !== existing![index]);
-      if (!settled && lastReadSeq === cursor.lastReadSeq && unread.firstUnreadRequestSeq === cursor.firstUnreadRequestSeq &&
+      const pauseReview = agentId === rootId && !isSwarmStallPauseConfirmed(root.stallState) &&
+        isAllSwarmTasksTerminal(root.board) && ((action === "read" && !taskId) ||
+          (action === "events" && readCurrentReview(root, lastReadSeq, readSeqs)));
+      if (!pauseReview && !settled && lastReadSeq === cursor.lastReadSeq &&
+          unread.firstUnreadRequestSeq === cursor.firstUnreadRequestSeq &&
           unread.unreadRequestSeqs?.length === cursor.unreadRequestSeqs?.length &&
           (!remaining || (remaining.pendingNotifications.length === (root.pendingNotifications?.length ?? 0) &&
             remaining.criticalAlerts?.length === root.criticalAlerts?.length))) return;
       await this.commitParentChanges(root, {
         deliveryState: { ...root.deliveryState, [key]: { ...cursor, lastReadSeq, ...unread } },
+        ...(pauseReview && { stallState: pauseSwarmReview(root.board, root.stallState, this.now()) }),
         ...remaining, ...(settled && { parentAlerts }),
       });
     });

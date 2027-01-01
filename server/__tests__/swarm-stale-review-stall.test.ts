@@ -1,0 +1,78 @@
+import assert from "node:assert/strict";
+import { test, type TestContext } from "node:test";
+import { SWARM_DOORBELL_LIMITS as limits } from "../../shared/swarm-routing.ts";
+import { swarmDeliveryKey } from "../../shared/swarm-runtime-state.ts";
+import { evaluateSwarmStall } from "../swarm-stall.ts";
+import { roleId, success, swarmHost } from "./helpers/swarm-host.ts";
+
+async function terminalRun(t: TestContext) {
+  const host = await swarmHost(t, { timers: t.mock.timers });
+  const [old, latest] = await host.start(2);
+  success(await host.board({ action: "update", operationId: "fail", status: "failed", blocker: "blocked",
+    taskId: old.taskId, claimId: old.claimId, expectedVersion: old.version }, host.agent()));
+  await host.complete(host.agent());
+  await host.advance(100);
+  success(await host.board({ action: "update", operationId: "finish", status: "done", evidence: "checked",
+    taskId: latest.taskId, claimId: latest.claimId, expectedVersion: latest.version }, host.agent(1)));
+  await host.complete(host.agent(1));
+  const { board, stallState } = host.state();
+  assert.ok(stallState && !stallState.paused);
+  assert.ok(board.tasks.find(task => task.taskId === old.taskId)!.updatedAtMs < stallState.lastProgressAtMs);
+  return { host, prior: stallState };
+}
+
+for (const action of ["read", "events", "shrink"] as const) {
+  test("commander " + action + " persists a terminal pause through later watchdog checks", async t => {
+    const { host, prior } = await terminalRun(t);
+    if (action === "shrink") {
+      success(await host.submit({ operationId: "shrink", pool: [{ roleId, count: 0 }] }));
+      assert.equal(host.state().workerPool!.desiredByRole[roleId], 0);
+      assert.ok(host.state().journal!.events.some(event => event.kind === "pool_changed" && event.seq > prior.lastProgressEventSeq));
+    } else if (action === "events") {
+      const key = swarmDeliveryKey(host.state().board);
+      const page = success(await host.board({ action, afterSeq: prior.lastProgressEventSeq - 1, limit: 1 }));
+      assert.ok("events" in page && page.events[0]?.seq === prior.lastProgressEventSeq);
+      assert.ok(host.state().deliveryState![key].lastReadSeq < prior.lastProgressEventSeq);
+    } else {
+      success(await host.board({ action }));
+    }
+    const { saved } = await host.snapshot();
+    assert.deepEqual(saved.stallState, { ...prior, paused: true, lastReminderAtMs: Date.now() });
+    await host.advance(4 * limits.stallAfterMs);
+    assert.deepEqual(host.state().stallState, saved.stallState);
+    assert.ok(!host.state().journal!.events.some(event => event.wakeReason === "stall"));
+    const idle = { swarmActive: true, nowMs: Date.now(), members: [],
+      activeTurnAgentIds: new Set<string>(), pendingWakeupAgentIds: new Set<string>() };
+    const result = evaluateSwarmStall({ ...saved, ...idle, lastProgressEventSeq: saved.journal!.seq });
+    assert.equal(result.stallState.paused, true);
+    assert.equal(result.nextDeadlineMs, null);
+    if (action === "shrink") {
+      success(await host.enqueue(2, 1));
+      const resumed = evaluateSwarmStall({ ...host.state(), ...idle });
+      assert.equal(resumed.stallState.paused, false);
+      assert.equal(resumed.nextDeadlineMs, Date.now() + limits.stallAfterMs);
+    }
+  });
+}
+
+test("reading just the last review event across a gap pauses an older snapshot", async t => {
+  const { host, prior } = await terminalRun(t);
+  const { serverId, rootCommanderId, board } = host.state();
+  const reminder = { ...prior, reminderCount: 1, lastReminderAtMs: Date.now() };
+  success(await host.runtime["store"].mutateRoot(serverId, rootCommanderId, () => ({
+    stallState: reminder,
+    context: { explicitEvents: [{ kind: "peer_wake", targetAgentId: rootCommanderId, wakeReason: "stall",
+      deliveryStatus: "queued", summary: "review" }] },
+  })));
+  const page = success(await host.board({ action: "events", limit: 1 }));
+  assert.ok("events" in page && page.events[0]?.wakeReason === "stall");
+  const { saved } = await host.snapshot();
+  assert.ok(saved.deliveryState![swarmDeliveryKey(board)].lastReadSeq < prior.lastProgressEventSeq);
+  assert.deepEqual(saved.stallState, { ...reminder, paused: true });
+});
+
+test("adding pool capacity leaves a pending terminal review eligible", async t => {
+  const { host, prior } = await terminalRun(t);
+  success(await host.submit({ operationId: "grow", pool: [{ roleId, count: 3 }] }));
+  assert.deepEqual(host.state().stallState, prior);
+});

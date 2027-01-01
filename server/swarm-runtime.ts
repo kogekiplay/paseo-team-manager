@@ -116,7 +116,7 @@ import { captureSwarmTurnOrigin, inspectSwarmTurnOutput, type SwarmTurnErrorCode
 import {
   PERMISSION_RETRY_MS, SwarmPermissionAlerts, type SwarmPermissionRequest, type SwarmPermissionResolution,
 } from "./swarm-permission.ts";
-import { evaluateSwarmStall } from "./swarm-stall.ts";
+import { evaluateSwarmStall, isAllSwarmTasksTerminal, pauseSwarmReview } from "./swarm-stall.ts";
 import {
   committedWriteFailure, WorkspaceClaimCoordinator, type WorkspaceClaimLease, type WorkspaceClaimRoot,
   projectWorkspaceClaimRoot, workspaceClaimIds,
@@ -1565,9 +1565,13 @@ function stagePoolPlan(root: PreparedRoot, state: SwarmRootRuntimeState, actor: 
   // The plan identity covers resize targets, CAS and Brief as well as the expanded tasks.
   const receipt = { ...result.receipt, fingerprint: planFingerprint(input) };
   const key = JSON.stringify([actor.agentId, input.operationId]);
+  const pauseReview = !tasks.length && actor.agentId === board.rootCommanderId &&
+    targets.every(target => target.count <= (pool.desiredByRole[target.roleId.toLowerCase()] ?? 0)) &&
+    isAllSwarmTasksTerminal(result.board);
   const patch = {
     board: { ...result.board, poolOperationDigests: { ...result.board.poolOperationDigests, [key]: receipt } },
     reservations: state.reservations, ...resized,
+    ...(pauseReview && { stallState: pauseSwarmReview(result.board, state.stallState, nowMs) }),
     poolPolicyGeneration: computeSwarmPoolPolicyGeneration(context.swarm.configured),
   };
   const noted = stagePoolHandoffs(state, patch, tasks);

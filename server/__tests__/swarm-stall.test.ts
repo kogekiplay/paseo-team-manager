@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createSwarmBoard, registerSwarmTasks } from "../../shared/swarm-board.ts";
+import { createSwarmBoard, registerSwarmTasks, type SwarmTask } from "../../shared/swarm-board.ts";
 import { buildSwarmBrief } from "../../shared/swarm-brief.ts";
 import { SwarmReservationSchema } from "../../shared/swarm-capacity.ts";
 import { SWARM_DOORBELL_LIMITS as limits } from "../../shared/swarm-routing.ts";
 import { initialSwarmDeliveryState, type SwarmDispatchJob } from "../../shared/swarm-runtime-state.ts";
 import { swarmMemberDeliveryKey } from "../swarm-doorbell.ts";
-import { evaluateSwarmStall, nextStallDeadlineMs, type SwarmStallInput } from "../swarm-stall.ts";
+import { evaluateSwarmStall, isAllSwarmTasksTerminal, nextStallDeadlineMs, type SwarmStallInput } from "../swarm-stall.ts";
 
 const scope = { serverId: "local", rootCommanderId: "root", runId: "run", generation: 1 };
 const commander = { ...scope, agentId: "root", roleId: "commander", bound: true };
@@ -276,8 +276,76 @@ test("historical requests cannot wake the Commander for directed work after ever
       } };
       const result = evaluateSwarmStall(input);
       assert.partialDeepStrictEqual(result.actor, { agentId: "root", reason: "review" });
-      if (status === "done") assert.equal(result.stallState.paused, true);
+      assert.equal(result.stallState.paused, true);
     }
+  }
+});
+
+test("terminal review names only a current failure, contract or worktree and pauses after one reminder", () => {
+  const input = fixture();
+  const [old] = input.board.tasks;
+  old.status = "failed";
+  const latest: SwarmTask = { ...old, taskId: "latest", updatedAtMs: 5, status: "done" };
+  input.board.tasks.push({ ...old, taskId: "tree", status: "done", integrationStatus: "pending_review", updatedAtMs: 3 }, latest);
+  input.board.contracts.push({ contractKey: "old", version: 1, title: "API", body: "proposal", breaking: false,
+    proposedByAgentId: "worker", acceptedByAgentId: null, status: "proposed", revision: 1, createdAtMs: 1, updatedAtMs: 4 });
+  input.nowMs = 5 + limits.stallAfterMs;
+  assert.ok(isAllSwarmTasksTerminal(input.board));
+  function check(target: { taskId?: string; contractKey?: string }) {
+    const result = evaluateSwarmStall(input);
+    assert.deepEqual(result.actor, { agentId: "root", reason: "review", ...target });
+    assert.equal(result.stallState.reminderCount, 1);
+    assert.equal(result.stallState.paused, true);
+    assert.equal(result.nextDeadlineMs, null);
+    const later = evaluateSwarmStall({ ...input, stallState: result.stallState, nowMs: input.nowMs + limits.stallAfterMs });
+    assert.equal(later.actor, null);
+    assert.equal(later.nextDeadlineMs, null);
+  }
+  check({});
+  latest.status = "failed";
+  check({ taskId: "latest" });
+  latest.status = "done";
+  latest.integrationStatus = "pending_review";
+  check({ taskId: "latest" });
+  input.board.contracts.push({ ...input.board.contracts[0], contractKey: "latest-api", updatedAtMs: 5 });
+  check({ contractKey: "latest-api" });
+});
+
+test("a restored terminal board that already sent a review has spent its reminder", () => {
+  const input = fixture();
+  input.board.tasks[0].status = "failed";
+  input.stallState = { lastProgressAtMs: 2, lastProgressEventSeq: 4, reminderCount: 1,
+    lastReminderAtMs: due, paused: false };
+  input.nowMs += limits.stallAfterMs;
+  const result = evaluateSwarmStall(input);
+  assert.equal(result.actor, null);
+  assert.equal(result.nextDeadlineMs, null);
+  assert.deepEqual(result.stallState, { ...input.stallState, paused: true });
+});
+
+test("live work and outstanding decisions retain the original review priority and three reminders", () => {
+  for (const reason of ["live", "brief", "approval", "redispatch", "contract"] as const) {
+    const input = fixture();
+    const [task] = input.board.tasks;
+    input.board.tasks.unshift({ ...task, taskId: "old-failure", status: "failed" });
+    task.updatedAtMs = 3;
+    input.nowMs = 3 + limits.stallAfterMs;
+    if (reason !== "live") task.status = "done";
+    if (reason === "brief") input.board.brief = buildSwarmBrief({ brief: "Goal", briefApproval: "required" }, "root", 2);
+    if (reason === "approval") task.approvalState = "proposed";
+    if (reason === "redispatch") task.awaitingRedispatch = true;
+    if (reason === "contract") task.needsContractReview = true;
+    assert.equal(isAllSwarmTasksTerminal(input.board), false, reason);
+    for (let count = 1; count <= 3; count++) {
+      const result = evaluateSwarmStall(input);
+      assert.deepEqual(result.actor, { agentId: "root", reason: "review",
+        ...(reason !== "brief" && { taskId: "old-failure" }) }, reason);
+      assert.equal(result.stallState.reminderCount, count);
+      assert.equal(result.stallState.paused, count === 3);
+      input.stallState = result.stallState;
+      input.nowMs += limits.stallAfterMs;
+    }
+    assert.equal(evaluateSwarmStall(input).actor, null);
   }
 });
 

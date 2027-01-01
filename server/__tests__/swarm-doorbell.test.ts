@@ -189,6 +189,57 @@ test("a Root Stall can address itself while ordinary self-mentions stay suppress
   assert.equal(f.sent.length, 1);
 });
 
+test("only a full commander read acknowledges terminal review, even with an unchanged cursor", async t => {
+  const f = fixture();
+  t.after(() => f.bell.dispose());
+  const seq = f.append({ kind: "status_changed", taskId: "T0", toStatus: "failed" });
+  f.root.board.tasks[0].status = "failed";
+  const prior = { lastProgressAtMs: 2, lastProgressEventSeq: seq, reminderCount: 0, lastReminderAtMs: null, paused: true };
+  f.root.stallState = prior;
+  const read = (id: string, taskId?: string) =>
+    f.bell.markAgentRead("root", id, seq, f.key(id), () => true, taskId, "read");
+  await read("root");
+  assert.equal(f.cursor("root").lastReadSeq, seq);
+  assert.deepEqual(f.root.stallState, prior);
+  f.root.board.tasks[1].status = "done";
+  await read("w1");
+  await read("root", "T0");
+  assert.deepEqual(f.root.stallState, prior);
+  await read("root");
+  assert.deepEqual(f.root.stallState, { ...prior, lastReminderAtMs: 10 });
+  const acknowledged = f.root.stallState;
+  await f.advance(100);
+  await read("root");
+  assert.equal(f.root.stallState, acknowledged);
+});
+
+test("a tail page acknowledges current progress or the latest Stall across a gap, but skips older events", async t => {
+  for (const { page, savedSeq } of [
+    { page: "progress", savedSeq: true }, { page: "stall", savedSeq: true }, { page: "stall", savedSeq: false },
+  ]) {
+    const f = fixture(1);
+    t.after(() => f.bell.dispose());
+    f.root.board.tasks[0].status = "failed";
+    const stall: SwarmEventDraft = { kind: "peer_wake", wakeReason: "stall", targetAgentId: "root", summary: "review" };
+    f.append({ kind: "task_created", taskId: "T0" });
+    const old = f.append(stall);
+    const progress = f.append({ kind: "status_changed", taskId: "T0", toStatus: "failed" });
+    const latest = f.append(stall);
+    const other = f.append({ kind: "pool_changed" });
+    const prior = { lastProgressAtMs: 2, lastProgressEventSeq: savedSeq ? progress : 0,
+      reminderCount: 1, lastReminderAtMs: 8, paused: false };
+    f.root.stallState = prior;
+    const read = (seq: number) =>
+      f.bell.markAgentRead("root", "root", seq, f.key("root"), event => event.seq === seq, undefined, "events");
+    await read(old);
+    await read(other);
+    assert.deepEqual(f.root.stallState, prior);
+    await read(page === "progress" ? progress : latest);
+    assert.equal(f.cursor("root").lastReadSeq, 0);
+    assert.deepEqual(f.root.stallState, { ...prior, paused: true });
+  }
+});
+
 test("capacity deferral escalates once per continuous wait and clears on recovery", async t => {
   const f = fixture();
   t.after(() => f.bell.dispose());
