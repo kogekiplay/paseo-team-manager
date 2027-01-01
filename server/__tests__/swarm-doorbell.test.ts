@@ -11,8 +11,8 @@ import { SWARM_DOORBELL_LIMITS as limits } from "../../shared/swarm-routing.ts";
 import { initialSwarmDeliveryState, SwarmParentAlertKindSchema, SwarmRuntimePrivateStateSchema } from "../../shared/swarm-runtime-state.ts";
 import type { SwarmRunMember } from "../../shared/swarm-scope.ts";
 import {
-  stageSwarmParentAlert, SwarmDoorbell, swarmMemberDeliveryKey, type SwarmDoorbellAgentState, type SwarmDoorbellDependencies,
-  type SwarmDoorbellRoot,
+  retireSwarmTaskWakes, stageSwarmParentAlert, SwarmDoorbell, swarmMemberDeliveryKey,
+  type SwarmDoorbellAgentState, type SwarmDoorbellDependencies, type SwarmDoorbellRoot,
 } from "../swarm-doorbell.ts";
 
 const scope = { serverId: "local", rootCommanderId: "root", runId: "run", generation: 1 };
@@ -211,6 +211,27 @@ test("only a full commander read acknowledges terminal review, even with an unch
   await f.advance(100);
   await read("root");
   assert.equal(f.root.stallState, acknowledged);
+});
+
+test("a full read cannot acknowledge a failure committed before its receipt takes the root lock", async t => {
+  const f = fixture(1);
+  t.after(() => f.bell.dispose());
+  const [task] = f.root.board.tasks;
+  task.status = "claimed";
+  const snapshot = f.append({ kind: "task_created", taskId: task.taskId }, { kind: "pool_changed" },
+    { kind: "claimed", taskId: task.taskId, attempt: task.attempt, ownerAgentId: "w0" });
+  const read = (seq: number) =>
+    f.bell.markAgentRead("root", "root", seq, f.key("root"), event => event.seq === snapshot, undefined, "read");
+  const receipt = read(snapshot);
+  task.status = "failed";
+  const failed = f.append({ kind: "status_changed", taskId: task.taskId, toStatus: "in_progress" },
+    { kind: "task_updated", taskId: task.taskId }, { kind: "status_changed", taskId: task.taskId, toStatus: "failed" });
+  f.root.stallState = { lastProgressAtMs: 10, lastProgressEventSeq: failed, reminderCount: 0, lastReminderAtMs: null, paused: false };
+  await receipt;
+  assert.equal(f.root.stallState.paused, false);
+  await read(failed);
+  assert.equal(f.cursor("root").lastReadSeq, 0);
+  assert.equal(f.root.stallState.paused, true);
 });
 
 test("a tail page acknowledges current progress or the latest Stall across a gap, but skips older events", async t => {
@@ -784,6 +805,29 @@ function completeBranch(f: ReturnType<typeof fixture>, index: number) {
     fromSeq: seq, throughSeq: seq });
   return seq;
 }
+
+test("a previous cycle's unsent Stall is retired and cannot join the next completion", async t => {
+  const f = fixture();
+  t.after(() => f.bell.dispose());
+  f.root.board.tasks[0].status = "failed";
+  const source = { actorAgentId: "root", taskId: "T0", attempt: 1, wakeReason: "stall" as const };
+  const old = f.append({ ...source, kind: "peer_wake", targetAgentId: "root", deliveryStatus: "deferred", summary: "review" });
+  f.root.pendingNotifications!.push({ ...source, deliveryKey: f.key("root"), fromSeq: old, throughSeq: old });
+  const progress = f.append({ kind: "status_changed", taskId: "T1", toStatus: "in_progress" });
+  f.root.stallState = { lastProgressAtMs: 10, lastProgressEventSeq: progress, reminderCount: 0, lastReminderAtMs: null, paused: false };
+  const before = structuredClone(f.root);
+  const done = completeBranch(f, 1);
+  const patch = retireSwarmTaskWakes(before, f.root.board, []);
+  assert.deepEqual(patch.pendingNotifications, []);
+
+  // A restored outbox can still contain the old intent. Revalidate it at delivery too.
+  f.root.stallState.lastProgressEventSeq = done;
+  await f.bell.flush("root", "root");
+  assert.equal(f.sent.length, 1);
+  assert.match(f.sent[0].text, /T1 已完成/);
+  assert.doesNotMatch(f.sent[0].text, /T0|有待确认/);
+  assert.deepEqual(f.root.pendingNotifications, []);
+});
 
 test("completion alone waits five minutes after any Commander wake and coalesces across restart", async t => {
   const f = fixture(4);

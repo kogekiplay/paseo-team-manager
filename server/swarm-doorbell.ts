@@ -160,7 +160,7 @@ function staleCriticalAlert(board: SwarmBoard, alert: NonNullable<SwarmRuntimePr
   return staleTaskWake(board, { ...alert, escalation: alert.kind }, "blocker");
 }
 
-function staleIntent(root: { board: SwarmBoard; journal?: SwarmJournal }, intent: Intent) {
+function staleIntent(root: Pick<SwarmDoorbellRoot, "board" | "journal" | "stallState">, intent: Intent) {
   // Returning a collaborative seat can reopen and settle the same task attempt.
   if (intent.wakeReason === "completion") {
     const latest = root.journal?.events.findLast(event => event.taskId === intent.taskId &&
@@ -168,9 +168,11 @@ function staleIntent(root: { board: SwarmBoard; journal?: SwarmJournal }, intent
     if (latest && (latest.seq > intent.throughSeq || (latest.actorAgentId && intent.actorAgentId &&
         latest.actorAgentId !== intent.actorAgentId))) return true;
   }
-  if (intent.wakeReason === "stall" && root.journal?.events.some(event =>
-    event.seq === intent.throughSeq && event.summary === "directed_request")) {
-    return !root.board.tasks.some(isUnfinishedSwarmTask);
+  if (intent.wakeReason === "stall") {
+    if ((root.stallState?.lastProgressEventSeq ?? 0) > intent.throughSeq) return true;
+    if (root.journal?.events.some(event => event.seq === intent.throughSeq && event.summary === "directed_request")) {
+      return !root.board.tasks.some(isUnfinishedSwarmTask);
+    }
   }
   const revision = intent.revision ?? (intent.escalation === "TASK_BLOCKED"
     ? root.journal?.events.find(event => event.seq === intent.fromSeq)?.revision : undefined);
@@ -1047,10 +1049,11 @@ export function retireSwarmTaskWakes(
     });
   }
   if (state.pendingNotifications) {
+    const root = { board, journal: state.journal, stallState: state.stallState };
     patch.pendingNotifications = state.pendingNotifications.filter(item => {
       if (item.needsResync) return true;
       const resolved = item.taskId && retired.has(item.taskId) && item.wakeReason === "mention";
-      if (!resolved && !staleIntent({ board, journal: state.journal }, item)) return true;
+      if (!resolved && !staleIntent(root, item)) return true;
       retiredSeqs.add(item.throughSeq);
       return false;
     });
@@ -2021,8 +2024,10 @@ export class SwarmDoorbell {
           frozenRecipientId: undefined, frozenSourceAgentId: undefined };
       }) : undefined;
       const settled = parentAlerts?.some((alert, index) => alert !== existing![index]);
+      // Use the full read's snapshot sequence across cursor gaps. New work may have committed since that snapshot.
       const pauseReview = agentId === rootId && !isSwarmStallPauseConfirmed(root.stallState) &&
-        isAllSwarmTasksTerminal(root.board) && ((action === "read" && !taskId) ||
+        isAllSwarmTasksTerminal(root.board) &&
+        ((action === "read" && !taskId && readCurrentReview(root, upToSeq, readSeqs)) ||
           (action === "events" && readCurrentReview(root, lastReadSeq, readSeqs)));
       if (!pauseReview && !settled && lastReadSeq === cursor.lastReadSeq &&
           unread.firstUnreadRequestSeq === cursor.firstUnreadRequestSeq &&

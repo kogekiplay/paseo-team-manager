@@ -6669,6 +6669,7 @@ export class SwarmRuntimeService {
     }
     if (saved.ok && "poolVersion" in saved && !saved.replayed) {
       await this.scheduler(paseo, localServerId).schedule(key);
+      void this.watchdog.notifyRootActivity(key).catch(() => {});
       const current = this.store.getState(localServerId, rootCommanderId);
       if (current?.workerPool && current.board.runId === saved.runId) {
         const receipt = findSwarmOperation(current.board, member.agentId, input.operationId);

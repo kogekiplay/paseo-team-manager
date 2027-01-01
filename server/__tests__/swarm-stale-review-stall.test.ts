@@ -46,14 +46,32 @@ for (const action of ["read", "events", "shrink"] as const) {
     const result = evaluateSwarmStall({ ...saved, ...idle, lastProgressEventSeq: saved.journal!.seq });
     assert.equal(result.stallState.paused, true);
     assert.equal(result.nextDeadlineMs, null);
-    if (action === "shrink") {
-      success(await host.enqueue(2, 1));
-      const resumed = evaluateSwarmStall({ ...host.state(), ...idle });
-      assert.equal(resumed.stallState.paused, false);
-      assert.equal(resumed.nextDeadlineMs, Date.now() + limits.stallAfterMs);
-    }
   });
 }
+
+test("a new pool plan restarts the stopped watchdog at zero capacity without a board read", async t => {
+  const host = await swarmHost(t, { timers: t.mock.timers });
+  const [claim] = await host.start();
+  success(await host.board({ action: "update", operationId: "finish", status: "done", evidence: "checked",
+    taskId: claim.taskId, claimId: claim.claimId, expectedVersion: claim.version }, host.agent()));
+  await host.complete(host.agent());
+  for (let i = 0; i < 10 && !host.sent.length; i++) await host.advance(limits.mergeWindowMs);
+  await host.consumeWake();
+  success(await host.submit({ operationId: "shrink", pool: [{ roleId, count: 0 }] }));
+  await host.advance(limits.stallAfterMs);
+  const watchdog = host.runtime["watchdog"];
+  assert.equal(host.state().stallState?.paused, true);
+  assert.equal(watchdog.getNextDeadlineMs(), null);
+
+  success(await host.enqueue(1, 1));
+  await host.runtime.flush();
+  assert.equal(host.state().workerPool!.desiredByRole[roleId], 0);
+  assert.equal(watchdog.getNextDeadlineMs(), Date.now() + limits.stallAfterMs);
+  await host.advance(limits.stallAfterMs);
+  const reminder = host.state().journal!.events.find(event => event.wakeReason === "stall");
+  assert.partialDeepStrictEqual(reminder, { taskId: "job-1", targetAgentId: host.root.id,
+    deliveryStatus: "deferred", summary: "dispatch_ready" });
+});
 
 test("reading just the last review event across a gap pauses an older snapshot", async t => {
   const { host, prior } = await terminalRun(t);
