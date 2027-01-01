@@ -144,6 +144,7 @@ import {
   SwarmFixedExpiryPastError,
   subscribeSwarmVisibilityRefresh,
   SWARM_COUNTDOWN_TICK_MS,
+  SWARM_DASHBOARD_RIGHT_SPLIT_SHARE,
   SWARM_EXPIRY_RETRY_DELAYS_MS,
   SWARM_PANEL_SUBTABS,
   toggleSwarmProviderSelection,
@@ -8494,12 +8495,20 @@ describe("v0.19.0 Wave 1C: 4-tab settings layout, Swarm tab indicator, offline p
       panelId: "swarm-dashboard",
     });
     assert.deepEqual(moveCalls, [
-      { tabId: "tab-dash", placement: { type: "beside" } },
+      {
+        tabId: "tab-dash",
+        placement: {
+          type: "split",
+          paneId: "pane-main",
+          side: "right",
+          size: SWARM_DASHBOARD_RIGHT_SPLIT_SHARE,
+        },
+      },
     ]);
     assert.deepEqual(focusCalls, ["tab-dash"]);
     assert.equal(openCalls.length, 0);
 
-    // 2. No existing tab -> opens beside main pane with reveal intent
+    // 2. No existing tab -> opens in a 1/3 right split from the single main pane with reveal intent
     const openCalls2: Array<{
       target: unknown;
       options?: { placement?: unknown; intent?: unknown };
@@ -8537,7 +8546,12 @@ describe("v0.19.0 Wave 1C: 4-tab settings layout, Swarm tab indicator, offline p
     });
     assert.equal(openCalls2.length, 1);
     assert.deepEqual(openCalls2[0]!.options, {
-      placement: { type: "beside" },
+      placement: {
+        type: "split",
+        paneId: "pane-main-2",
+        side: "right",
+        size: SWARM_DASHBOARD_RIGHT_SPLIT_SHARE,
+      },
       intent: "reveal",
     });
     assert.deepEqual(openCalls2[0]!.target, {
@@ -9603,7 +9617,15 @@ describe("v0.19.0 Wave 1C: 4-tab settings layout, Swarm tab indicator, offline p
       panelId: "swarm-dashboard",
     });
     assert.deepEqual(buriedMoves, [
-      { tabId: "tab-dash", placement: { type: "beside" } },
+      {
+        tabId: "tab-dash",
+        placement: {
+          type: "split",
+          paneId: "pane-main-left",
+          side: "right",
+          size: SWARM_DASHBOARD_RIGHT_SPLIT_SHARE,
+        },
+      },
     ]);
     assert.deepEqual(buriedFocuses, ["tab-dash"]);
     assert.equal(buriedOpens.length, 0);
@@ -9701,7 +9723,7 @@ describe("v0.19.0 Wave 1C: 4-tab settings layout, Swarm tab indicator, offline p
     assert.equal(mobileMoves.length, 0);
     assert.deepEqual(mobileFocuses, ["tab-dash-mobile"]);
 
-    // 4. layout.open rejects "beside" -> falls back to resolveMainPanePlacementFromState(state)
+    // 4. layout.open rejects "split" and "beside" -> falls back through beside to resolveMainPanePlacementFromState(state)
     const fallbackOpens: Array<{ placement?: unknown; intent?: unknown }> = [];
     openSwarmDashboardForRootTarget({
       target: { rootCommanderId: "cmd-root-3", workspaceId: "ws-3" },
@@ -9729,20 +9751,30 @@ describe("v0.19.0 Wave 1C: 4-tab settings layout, Swarm tab indicator, offline p
           if (
             options?.placement &&
             "type" in options.placement &&
-            options.placement.type === "beside"
+            (options.placement.type === "split" ||
+              options.placement.type === "beside")
           ) {
-            throw new Error("beside placement unsupported");
+            throw new Error(`${options.placement.type} placement unsupported`);
           }
         },
       },
       panelId: "swarm-dashboard",
     });
     assert.deepEqual(fallbackOpens, [
+      {
+        placement: {
+          type: "split",
+          paneId: "pane-main-3",
+          side: "right",
+          size: SWARM_DASHBOARD_RIGHT_SPLIT_SHARE,
+        },
+        intent: "reveal",
+      },
       { placement: { type: "beside" }, intent: "reveal" },
       { placement: { type: "pane", paneId: "pane-main-3" }, intent: "reveal" },
     ]);
 
-    // 5. layout.move rejects "beside" -> falls back to main pane placement, and even if fallback throws, safely swallows & focuses
+    // 5. layout.move rejects "split" and "beside" -> falls back to main pane placement, and even if fallback throws, safely swallows & focuses
     const moveFallbackCalls: unknown[] = [];
     const moveFallbackFocuses: string[] = [];
     openSwarmDashboardForRootTarget({
@@ -9793,6 +9825,12 @@ describe("v0.19.0 Wave 1C: 4-tab settings layout, Swarm tab indicator, offline p
       panelId: "swarm-dashboard",
     });
     assert.deepEqual(moveFallbackCalls, [
+      {
+        type: "split",
+        paneId: "pane-main-4",
+        side: "right",
+        size: SWARM_DASHBOARD_RIGHT_SPLIT_SHARE,
+      },
       { type: "beside" },
       { type: "pane", paneId: "pane-main-4" },
     ]);
@@ -10594,7 +10632,7 @@ describe("v0.19.0 Wave 1C: 4-tab settings layout, Swarm tab indicator, offline p
         }),
         move: (tabId, placement) => {
           silentFallbackMoves.push({ tabId, placement });
-          if (placement.type === "beside") {
+          if (placement.type === "split" || placement.type === "beside") {
             // Simulate host depth-cap silent no-op: stays in Explorer
             return { tabId, paneId: "pane-exp-depth" };
           }
@@ -10615,6 +10653,15 @@ describe("v0.19.0 Wave 1C: 4-tab settings layout, Swarm tab indicator, offline p
     });
 
     assert.deepEqual(silentFallbackMoves, [
+      {
+        tabId: "tab-dash-depth",
+        placement: {
+          type: "split",
+          paneId: "pane-main-depth",
+          side: "right",
+          size: SWARM_DASHBOARD_RIGHT_SPLIT_SHARE,
+        },
+      },
       { tabId: "tab-dash-depth", placement: { type: "beside" } },
       {
         tabId: "tab-dash-depth",
@@ -10697,6 +10744,554 @@ describe("v0.19.0 Wave 1C: 4-tab settings layout, Swarm tab indicator, offline p
     assert.equal(rightBgMoves.length, 0);
     assert.equal(rightBgOpens.length, 0);
     assert.deepEqual(rightBgFocuses, ["tab-dash-right"]);
+  });
+
+  it("uses 0.33 right split for single main pane, reuses rightmost pane for multi-pane layouts, and falls back smoothly across split/beside/mainPlacement", () => {
+    assert.equal(SWARM_DASHBOARD_RIGHT_SPLIT_SHARE, 0.33);
+
+    // (a) Single main pane: hidden Explorer tab moves out with 0.33 right split
+    const hiddenExpMoves: Array<{ tabId: string; placement: unknown }> = [];
+    const hiddenExpFocuses: string[] = [];
+    openSwarmDashboardForRootTarget({
+      target: { rootCommanderId: "cmd-hidden", workspaceId: "ws-hidden" },
+      currentWorkspaceId: "ws-hidden",
+      currentWorkspaceLayout: {
+        get: () => ({
+          focusedPaneId: "pane-single",
+          focusedTabId: "tab-chat",
+          explorer: { visible: false },
+          panes: [
+            {
+              id: "pane-single",
+              kind: "main" as const,
+              tabIds: ["tab-chat"],
+              activeTabId: "tab-chat",
+            },
+          ],
+          tabs: [
+            {
+              id: "tab-chat",
+              paneId: "pane-single",
+              panelId: "paseo/agent",
+              locations: ["workspace"] as const,
+              title: "Commander",
+              modified: false,
+              params: { agentId: "cmd-hidden" },
+            },
+            {
+              id: "tab-dash-hidden",
+              paneId: "pane-explorer-hidden",
+              panelId: "paseo-team-manager/swarm-dashboard",
+              locations: ["workspace", "explorer"] as const,
+              title: "Swarm Dashboard",
+              modified: false,
+              params: { agentId: "cmd-hidden" },
+            },
+          ],
+        }),
+        move: (tabId, placement) => {
+          hiddenExpMoves.push({ tabId, placement });
+          return { tabId, paneId: "pane-right-new" };
+        },
+        focus: (tabId) => {
+          hiddenExpFocuses.push(tabId);
+        },
+        open: () => {
+          throw new Error("open should not be called for existing hidden Explorer tab");
+        },
+      },
+      panelId: "swarm-dashboard",
+    });
+    assert.deepEqual(hiddenExpMoves, [
+      {
+        tabId: "tab-dash-hidden",
+        placement: {
+          type: "split",
+          paneId: "pane-single",
+          side: "right",
+          size: 0.33,
+        },
+      },
+    ]);
+    assert.deepEqual(hiddenExpFocuses, ["tab-dash-hidden"]);
+
+    // (b1) Dual main panes: opening a new dashboard reuses rightmost main pane directly without splitting a 3rd pane
+    const dualOpens: Array<{ placement?: unknown; intent?: unknown }> = [];
+    openSwarmDashboardForRootTarget({
+      target: { rootCommanderId: "cmd-dual", workspaceId: "ws-dual" },
+      currentWorkspaceId: "ws-dual",
+      currentWorkspaceLayout: {
+        get: () => ({
+          focusedPaneId: "pane-left",
+          focusedTabId: "tab-chat",
+          explorer: { visible: false },
+          panes: [
+            {
+              id: "pane-left",
+              kind: "main" as const,
+              tabIds: ["tab-chat"],
+              activeTabId: "tab-chat",
+            },
+            {
+              id: "pane-right",
+              kind: "main" as const,
+              tabIds: ["tab-diff"],
+              activeTabId: "tab-diff",
+            },
+          ],
+          tabs: [
+            {
+              id: "tab-chat",
+              paneId: "pane-left",
+              panelId: "paseo/agent",
+              locations: ["workspace"] as const,
+              title: "Commander",
+              modified: false,
+              params: { agentId: "cmd-dual" },
+            },
+          ],
+        }),
+        open: (_target, options) => {
+          dualOpens.push({
+            placement: options?.placement,
+            intent: options?.intent,
+          });
+        },
+      },
+      panelId: "swarm-dashboard",
+    });
+    assert.deepEqual(dualOpens, [
+      { placement: { type: "pane", paneId: "pane-right" }, intent: "reveal" },
+    ]);
+
+    // (b2) Dual main panes: moving buried dashboard tab from focused left pane reuses rightmost pane directly
+    const dualBuriedMoves: Array<{ tabId: string; placement: unknown }> = [];
+    const dualBuriedFocuses: string[] = [];
+    openSwarmDashboardForRootTarget({
+      target: { rootCommanderId: "cmd-dual-buried", workspaceId: "ws-dual-buried" },
+      currentWorkspaceId: "ws-dual-buried",
+      currentWorkspaceLayout: {
+        get: () => ({
+          focusedPaneId: "pane-left",
+          focusedTabId: "tab-chat",
+          explorer: { visible: false },
+          panes: [
+            {
+              id: "pane-left",
+              kind: "main" as const,
+              tabIds: ["tab-chat", "tab-dash-buried"],
+              activeTabId: "tab-chat",
+            },
+            {
+              id: "pane-right",
+              kind: "main" as const,
+              tabIds: ["tab-diff"],
+              activeTabId: "tab-diff",
+            },
+          ],
+          tabs: [
+            {
+              id: "tab-chat",
+              paneId: "pane-left",
+              panelId: "paseo/agent",
+              locations: ["workspace"] as const,
+              title: "Commander",
+              modified: false,
+              params: { agentId: "cmd-dual-buried" },
+            },
+            {
+              id: "tab-dash-buried",
+              paneId: "pane-left",
+              panelId: "paseo-team-manager/swarm-dashboard",
+              locations: ["workspace", "explorer"] as const,
+              title: "Swarm Dashboard",
+              modified: false,
+              params: { agentId: "cmd-dual-buried" },
+            },
+          ],
+        }),
+        move: (tabId, placement) => {
+          dualBuriedMoves.push({ tabId, placement });
+        },
+        focus: (tabId) => {
+          dualBuriedFocuses.push(tabId);
+        },
+        open: () => {
+          throw new Error("open should not be called for buried tab");
+        },
+      },
+      panelId: "swarm-dashboard",
+    });
+    assert.deepEqual(dualBuriedMoves, [
+      { tabId: "tab-dash-buried", placement: { type: "pane", paneId: "pane-right" } },
+    ]);
+    assert.deepEqual(dualBuriedFocuses, ["tab-dash-buried"]);
+
+    // (b3) Dual main panes with rightmost pane focused: deduplicates rightmost pane from fallback chain
+    const dedupOpens: unknown[] = [];
+    assert.throws(() => {
+      openSwarmDashboardForRootTarget({
+        target: { rootCommanderId: "cmd-dedup", workspaceId: "ws-dedup" },
+        currentWorkspaceId: "ws-dedup",
+        currentWorkspaceLayout: {
+          get: () => ({
+            focusedPaneId: "pane-right",
+            focusedTabId: "tab-diff",
+            explorer: { visible: false },
+            panes: [
+              {
+                id: "pane-left",
+                kind: "main" as const,
+                tabIds: ["tab-chat"],
+                activeTabId: "tab-chat",
+              },
+              {
+                id: "pane-right",
+                kind: "main" as const,
+                tabIds: ["tab-diff"],
+                activeTabId: "tab-diff",
+              },
+            ],
+            tabs: [],
+          }),
+          open: (_target, options) => {
+            dedupOpens.push(options?.placement);
+            throw new Error("host rejected open");
+          },
+        },
+        panelId: "swarm-dashboard",
+      });
+    });
+    assert.deepEqual(dedupOpens, [
+      { type: "pane", paneId: "pane-right" },
+      { type: "beside" },
+    ]);
+
+    // (b4) Dual main panes with left pane focused: falls back rightmost -> beside -> focused left pane
+    const dualFallbackOpens: unknown[] = [];
+    openSwarmDashboardForRootTarget({
+      target: { rootCommanderId: "cmd-dual-fb", workspaceId: "ws-dual-fb" },
+      currentWorkspaceId: "ws-dual-fb",
+      currentWorkspaceLayout: {
+        get: () => ({
+          focusedPaneId: "pane-left",
+          focusedTabId: "tab-chat",
+          explorer: { visible: false },
+          panes: [
+            {
+              id: "pane-left",
+              kind: "main" as const,
+              tabIds: ["tab-chat"],
+              activeTabId: "tab-chat",
+            },
+            {
+              id: "pane-right",
+              kind: "main" as const,
+              tabIds: ["tab-diff"],
+              activeTabId: "tab-diff",
+            },
+          ],
+          tabs: [],
+        }),
+        open: (_target, options) => {
+          dualFallbackOpens.push(options?.placement);
+          if (
+            options?.placement?.type === "beside" ||
+            (options?.placement?.type === "pane" &&
+              options.placement.paneId === "pane-right")
+          ) {
+            throw new Error("right pane unavailable");
+          }
+        },
+      },
+      panelId: "swarm-dashboard",
+    });
+    assert.deepEqual(dualFallbackOpens, [
+      { type: "pane", paneId: "pane-right" },
+      { type: "beside" },
+      { type: "pane", paneId: "pane-left" },
+    ]);
+
+    // (c1) Host rejects split on open -> stops at beside when beside succeeds (does not fall through to mainPlacement)
+    const splitToBesideOpens: unknown[] = [];
+    openSwarmDashboardForRootTarget({
+      target: { rootCommanderId: "cmd-c1", workspaceId: "ws-c1" },
+      currentWorkspaceId: "ws-c1",
+      currentWorkspaceLayout: {
+        get: () => ({
+          focusedPaneId: "pane-main",
+          focusedTabId: "tab-chat",
+          explorer: { visible: false },
+          panes: [
+            {
+              id: "pane-main",
+              kind: "main" as const,
+              tabIds: ["tab-chat"],
+              activeTabId: "tab-chat",
+            },
+          ],
+          tabs: [],
+        }),
+        open: (_target, options) => {
+          splitToBesideOpens.push(options?.placement);
+          if (options?.placement?.type === "split") {
+            throw new Error("split unsupported");
+          }
+        },
+      },
+      panelId: "swarm-dashboard",
+    });
+    assert.deepEqual(splitToBesideOpens, [
+      {
+        type: "split",
+        paneId: "pane-main",
+        side: "right",
+        size: 0.33,
+      },
+      { type: "beside" },
+    ]);
+
+    // (c2) Explorer move: split silently stays in Explorer -> falls back to beside and succeeds
+    const silentSplitMoves: unknown[] = [];
+    let c2TabPaneId = "pane-exp";
+    openSwarmDashboardForRootTarget({
+      target: { rootCommanderId: "cmd-c2", workspaceId: "ws-c2" },
+      currentWorkspaceId: "ws-c2",
+      currentWorkspaceLayout: {
+        get: () => ({
+          focusedPaneId: "pane-main",
+          focusedTabId: "tab-chat",
+          explorer: { visible: true },
+          panes: [
+            {
+              id: "pane-exp",
+              kind: "explorer" as const,
+              tabIds: c2TabPaneId === "pane-exp" ? ["tab-dash"] : [],
+              activeTabId: c2TabPaneId === "pane-exp" ? "tab-dash" : null,
+            },
+            {
+              id: "pane-main",
+              kind: "main" as const,
+              tabIds: ["tab-chat"],
+              activeTabId: "tab-chat",
+            },
+            ...(c2TabPaneId === "pane-side"
+              ? [
+                  {
+                    id: "pane-side",
+                    kind: "main" as const,
+                    tabIds: ["tab-dash"],
+                    activeTabId: "tab-dash",
+                  },
+                ]
+              : []),
+          ],
+          tabs: [
+            {
+              id: "tab-dash",
+              paneId: c2TabPaneId,
+              panelId: "paseo-team-manager/swarm-dashboard",
+              locations: ["workspace", "explorer"] as const,
+              title: "Swarm Dashboard",
+              modified: false,
+              params: { agentId: "cmd-c2" },
+            },
+          ],
+        }),
+        move: (tabId, placement) => {
+          silentSplitMoves.push(placement);
+          if (placement.type === "split") {
+            return { tabId, paneId: "pane-exp" };
+          }
+          if (placement.type === "beside") {
+            c2TabPaneId = "pane-side";
+            return { tabId, paneId: "pane-side" };
+          }
+          return { tabId, paneId: "pane-main" };
+        },
+        focus: () => {},
+        open: () => {
+          throw new Error("open should not be called");
+        },
+      },
+      panelId: "swarm-dashboard",
+    });
+    assert.deepEqual(silentSplitMoves, [
+      { type: "split", paneId: "pane-main", side: "right", size: 0.33 },
+      { type: "beside" },
+    ]);
+    assert.equal(c2TabPaneId, "pane-side");
+
+    // (c3) Explorer move: split returns paneId: null, beside lands in another explorer pane -> falls back to mainPlacement
+    const nullAndNonMainMoves: unknown[] = [];
+    let c3TabPaneId: string | null = "pane-exp-1";
+    openSwarmDashboardForRootTarget({
+      target: { rootCommanderId: "cmd-c3", workspaceId: "ws-c3" },
+      currentWorkspaceId: "ws-c3",
+      currentWorkspaceLayout: {
+        get: () => ({
+          focusedPaneId: "pane-main",
+          focusedTabId: "tab-chat",
+          explorer: { visible: true },
+          panes: [
+            {
+              id: "pane-exp-1",
+              kind: "explorer" as const,
+              tabIds: c3TabPaneId === "pane-exp-1" ? ["tab-dash"] : [],
+              activeTabId: c3TabPaneId === "pane-exp-1" ? "tab-dash" : null,
+            },
+            {
+              id: "pane-exp-2",
+              kind: "explorer" as const,
+              tabIds: c3TabPaneId === "pane-exp-2" ? ["tab-dash"] : [],
+              activeTabId: c3TabPaneId === "pane-exp-2" ? "tab-dash" : null,
+            },
+            {
+              id: "pane-main",
+              kind: "main" as const,
+              tabIds:
+                c3TabPaneId === "pane-main"
+                  ? ["tab-chat", "tab-dash"]
+                  : ["tab-chat"],
+              activeTabId: "tab-chat",
+            },
+          ],
+          tabs: [
+            {
+              id: "tab-dash",
+              paneId: c3TabPaneId,
+              panelId: "paseo-team-manager/swarm-dashboard",
+              locations: ["workspace", "explorer"] as const,
+              title: "Swarm Dashboard",
+              modified: false,
+              params: { agentId: "cmd-c3" },
+            },
+          ],
+        }),
+        move: (tabId, placement) => {
+          nullAndNonMainMoves.push(placement);
+          if (placement.type === "split") {
+            c3TabPaneId = null;
+            return { tabId, paneId: null };
+          }
+          if (placement.type === "beside") {
+            c3TabPaneId = "pane-exp-2";
+            return { tabId, paneId: "pane-exp-2" };
+          }
+          c3TabPaneId = "pane-main";
+          return { tabId, paneId: "pane-main" };
+        },
+        focus: () => {},
+        open: () => {
+          throw new Error("open should not be called");
+        },
+      },
+      panelId: "swarm-dashboard",
+    });
+    assert.deepEqual(nullAndNonMainMoves, [
+      { type: "split", paneId: "pane-main", side: "right", size: 0.33 },
+      { type: "beside" },
+      { type: "pane", paneId: "pane-main" },
+    ]);
+    assert.equal(c3TabPaneId, "pane-main");
+
+    // (d1) Missing layout.get -> beside -> focused fallback chain
+    const noGetOpens: unknown[] = [];
+    openSwarmDashboardForRootTarget({
+      target: { rootCommanderId: "cmd-d1", workspaceId: "ws-d1" },
+      currentWorkspaceId: "ws-d1",
+      currentWorkspaceLayout: {
+        open: (_target, options) => {
+          noGetOpens.push(options?.placement);
+          if (options?.placement?.type === "beside") {
+            throw new Error("beside unsupported");
+          }
+        },
+      },
+      panelId: "swarm-dashboard",
+    });
+    assert.deepEqual(noGetOpens, [{ type: "beside" }, { type: "focused" }]);
+
+    // (d2) Zero main panes (panes: [] or explorer-only) -> beside -> focused fallback chain
+    const zeroMainOpens: unknown[] = [];
+    openSwarmDashboardForRootTarget({
+      target: { rootCommanderId: "cmd-d2", workspaceId: "ws-d2" },
+      currentWorkspaceId: "ws-d2",
+      currentWorkspaceLayout: {
+        get: () => ({
+          focusedPaneId: null,
+          focusedTabId: null,
+          explorer: { visible: true },
+          panes: [
+            {
+              id: "pane-exp-only",
+              kind: "explorer" as const,
+              tabIds: [],
+              activeTabId: null,
+            },
+          ],
+          tabs: [],
+        }),
+        open: (_target, options) => {
+          zeroMainOpens.push(options?.placement);
+          if (options?.placement?.type === "beside") {
+            throw new Error("beside unsupported");
+          }
+        },
+      },
+      panelId: "swarm-dashboard",
+    });
+    assert.deepEqual(zeroMainOpens, [{ type: "beside" }, { type: "focused" }]);
+
+    // (d3) Zero main panes with existing Explorer tab -> move tries beside -> focused
+    const zeroMainMoves: unknown[] = [];
+    const zeroMainFocuses: string[] = [];
+    openSwarmDashboardForRootTarget({
+      target: { rootCommanderId: "cmd-d3", workspaceId: "ws-d3" },
+      currentWorkspaceId: "ws-d3",
+      currentWorkspaceLayout: {
+        get: () => ({
+          focusedPaneId: null,
+          focusedTabId: null,
+          explorer: { visible: true },
+          panes: [
+            {
+              id: "pane-exp-only",
+              kind: "explorer" as const,
+              tabIds: ["tab-dash-exp"],
+              activeTabId: "tab-dash-exp",
+            },
+          ],
+          tabs: [
+            {
+              id: "tab-dash-exp",
+              paneId: "pane-exp-only",
+              panelId: "paseo-team-manager/swarm-dashboard",
+              locations: ["workspace", "explorer"] as const,
+              title: "Swarm Dashboard",
+              modified: false,
+              params: { agentId: "cmd-d3" },
+            },
+          ],
+        }),
+        move: (tabId, placement) => {
+          zeroMainMoves.push(placement);
+          if (placement.type === "beside") {
+            return { tabId, paneId: "pane-exp-only" };
+          }
+          return { tabId, paneId: "pane-focused-new" };
+        },
+        focus: (tabId) => {
+          zeroMainFocuses.push(tabId);
+        },
+        open: () => {
+          throw new Error("open should not be called");
+        },
+      },
+      panelId: "swarm-dashboard",
+    });
+    assert.deepEqual(zeroMainMoves, [{ type: "beside" }, { type: "focused" }]);
+    assert.deepEqual(zeroMainFocuses, ["tab-dash-exp"]);
   });
 
   it("[v0.19.2 R11 P2-1] fails open on RPC error or unknown target workspaceId without falling back to currentWorkspaceId", () => {

@@ -435,6 +435,12 @@ export interface SwarmWorkspaceLayoutLike {
         | { type: "focused" }
         | { type: "pane"; paneId: string }
         | { type: "beside" }
+        | {
+            type: "split";
+            paneId: string;
+            side: "left" | "right" | "top" | "bottom";
+            size?: number;
+          }
         | { type: "explorer" };
       intent?: "reveal" | "background" | "new";
     },
@@ -446,6 +452,12 @@ export interface SwarmWorkspaceLayoutLike {
       | { type: "focused" }
       | { type: "pane"; paneId: string }
       | { type: "beside" }
+      | {
+          type: "split";
+          paneId: string;
+          side: "left" | "right" | "top" | "bottom";
+          size?: number;
+        }
       | { type: "explorer" },
   ): { readonly tabId: string; readonly paneId: string | null };
   get?(): {

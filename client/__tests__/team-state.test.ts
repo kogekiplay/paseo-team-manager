@@ -66,6 +66,7 @@ import {
   openSwarmDashboardForRootTarget,
   resolveEffectivePanelSwarmSource,
   SwarmDashboardOpenError,
+  SWARM_DASHBOARD_RIGHT_SPLIT_SHARE,
   shouldCommitSwarmPillTargetResolution,
   shouldFetchDesktopQaStatus,
   shouldHideComposerSwarmPillForRightDashboard,
@@ -5091,12 +5092,17 @@ describe("v0.16.0 Wave 11 overview & UI synchronization", () => {
     });
 
     assert.deepEqual(events, [
-      'move:tab-dash-root:{"type":"beside"}',
+      `move:tab-dash-root:${JSON.stringify({
+        type: "split",
+        paneId: "pane-main-root",
+        side: "right",
+        size: SWARM_DASHBOARD_RIGHT_SPLIT_SHARE,
+      })}`,
       "focus:tab-dash-root",
       "nav:ws-root",
     ]);
 
-    // 2. Cross-worktree WITHOUT navigation or openPanelOnClient: moves Explorer tab beside main pane THEN calls openPanelFallback with resolved target
+    // 2. Cross-worktree WITHOUT navigation or openPanelOnClient: moves Explorer tab into 1/3 right split THEN calls openPanelFallback with resolved target
     events.length = 0;
     openSwarmDashboardForRootTarget({
       target: { rootCommanderId: "root-cmd-1", workspaceId: "ws-root" },
@@ -5113,9 +5119,59 @@ describe("v0.16.0 Wave 11 overview & UI synchronization", () => {
     });
 
     assert.deepEqual(events, [
-      'move:tab-dash-root:{"type":"beside"}',
+      `move:tab-dash-root:${JSON.stringify({
+        type: "split",
+        paneId: "pane-main-root",
+        side: "right",
+        size: SWARM_DASHBOARD_RIGHT_SPLIT_SHARE,
+      })}`,
       "focus:tab-dash-root",
       "fallback:swarm-dashboard:ws-root:root-cmd-1",
+    ]);
+
+    // 3. Cross-worktree when target workspace already has two main panes: reuses rightmost main pane directly
+    events.length = 0;
+    const dualPaneTargetLayout = {
+      get: () => ({
+        focusedPaneId: "pane-main-left",
+        focusedTabId: "tab-chat",
+        explorer: { visible: false },
+        panes: [
+          {
+            id: "pane-main-left",
+            kind: "main" as const,
+            tabIds: ["tab-chat"],
+            activeTabId: "tab-chat",
+          },
+          {
+            id: "pane-main-right",
+            kind: "main" as const,
+            tabIds: ["tab-diff"],
+            activeTabId: "tab-diff",
+          },
+        ],
+        tabs: [],
+      }),
+      open: (_target: unknown, options?: { placement?: unknown }) => {
+        events.push(`open:${JSON.stringify(options?.placement)}`);
+      },
+    };
+    openSwarmDashboardForRootTarget({
+      target: { rootCommanderId: "root-cmd-1", workspaceId: "ws-root" },
+      currentWorkspaceId: "ws-worker",
+      currentWorkspaceLayout: undefined,
+      getWorkspaceLayout: (wsId) =>
+        wsId === "ws-root" ? dualPaneTargetLayout : undefined,
+      navigation: {
+        openWorkspace: ({ workspaceId }) => {
+          events.push(`nav:${workspaceId}`);
+        },
+      },
+      panelId: "swarm-dashboard",
+    });
+    assert.deepEqual(events, [
+      'open:{"type":"pane","paneId":"pane-main-right"}',
+      "nav:ws-root",
     ]);
   });
 

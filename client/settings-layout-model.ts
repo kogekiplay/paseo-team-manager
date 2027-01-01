@@ -5546,10 +5546,18 @@ export function slashArgsRequireHostPresets(rawArgs: string): boolean {
   return false;
 }
 
+export const SWARM_DASHBOARD_RIGHT_SPLIT_SHARE = 0.33;
+
 export type WorkspaceLayoutMainPlacement =
   | { readonly type: "focused" }
   | { readonly type: "beside" }
-  | { readonly type: "pane"; readonly paneId: string };
+  | { readonly type: "pane"; readonly paneId: string }
+  | {
+      readonly type: "split";
+      readonly paneId: string;
+      readonly side: "left" | "right" | "top" | "bottom";
+      readonly size?: number;
+    };
 
 export interface WorkspaceLayoutDashboardController {
   open(
@@ -6351,6 +6359,65 @@ function resolveMainPanePlacementFromState(
   return { type: "pane", paneId: mainPanes[0]!.id };
 }
 
+function getWorkspaceLayoutPlacementKey(
+  placement: WorkspaceLayoutMainPlacement,
+): string {
+  switch (placement.type) {
+    case "focused":
+      return "focused";
+    case "beside":
+      return "beside";
+    case "pane":
+      return `pane:${placement.paneId}`;
+    case "split":
+      return `split:${placement.paneId}:${placement.side}:${placement.size ?? ""}`;
+  }
+}
+
+function resolveDashboardOpenPlacements(
+  state: PluginWorkspaceLayoutState | null | undefined,
+  mainPlacement: WorkspaceLayoutMainPlacement,
+): readonly WorkspaceLayoutMainPlacement[] {
+  const besidePlacement: WorkspaceLayoutMainPlacement = { type: "beside" };
+  const mainPanes =
+    state && Array.isArray(state.panes)
+      ? state.panes.filter((pane) => pane.kind === "main")
+      : [];
+
+  const candidates: WorkspaceLayoutMainPlacement[] =
+    mainPanes.length === 1
+      ? [
+          {
+            type: "split",
+            paneId: mainPanes[0]!.id,
+            side: "right",
+            size: SWARM_DASHBOARD_RIGHT_SPLIT_SHARE,
+          },
+          besidePlacement,
+          mainPlacement,
+        ]
+      : mainPanes.length >= 2
+        ? [
+            {
+              type: "pane",
+              paneId: mainPanes[mainPanes.length - 1]!.id,
+            },
+            besidePlacement,
+            mainPlacement,
+          ]
+        : [besidePlacement, mainPlacement];
+
+  const seen = new Set<string>();
+  const deduped: WorkspaceLayoutMainPlacement[] = [];
+  for (const candidate of candidates) {
+    const key = getWorkspaceLayoutPlacementKey(candidate);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(candidate);
+  }
+  return deduped;
+}
+
 function openDashboardInMainWorkspacePane(
   layout: WorkspaceLayoutDashboardController,
   panelId: string,
@@ -6359,7 +6426,7 @@ function openDashboardInMainWorkspacePane(
   const state =
     typeof layout.get === "function" ? layout.get() : undefined;
   const mainPlacement = resolveMainPanePlacementFromState(state);
-  const besidePlacement: WorkspaceLayoutMainPlacement = { type: "beside" };
+  const placements = resolveDashboardOpenPlacements(state, mainPlacement);
 
   if (state && Array.isArray(state.tabs)) {
     const existingTab = state.tabs.find((tab) =>
@@ -6391,29 +6458,32 @@ function openDashboardInMainWorkspacePane(
 
       if (inExplorerPane || buriedInFocusedMainPane) {
         if (typeof layout.move === "function") {
-          let needsMainFallback = false;
-          try {
-            const moved = layout.move(existingTab.id, besidePlacement);
-            if (inExplorerPane && moved && typeof moved === "object" && "paneId" in moved) {
-              const movedPaneId = moved.paneId;
-              const latestState =
-                typeof layout.get === "function" ? layout.get() : state;
-              const latestPane = movedPaneId
-                ? latestState?.panes.find((pane) => pane.id === movedPaneId)
-                : undefined;
-              needsMainFallback =
-                movedPaneId === existingTab.paneId ||
-                movedPaneId === null ||
-                (latestPane !== undefined && latestPane.kind !== "main");
-            }
-          } catch {
-            needsMainFallback = true;
-          }
-          if (needsMainFallback) {
+          for (const placement of placements) {
             try {
-              layout.move(existingTab.id, mainPlacement);
+              const moved = layout.move(existingTab.id, placement);
+              if (
+                inExplorerPane &&
+                moved &&
+                typeof moved === "object" &&
+                "paneId" in moved
+              ) {
+                const movedPaneId = moved.paneId;
+                const latestState =
+                  typeof layout.get === "function" ? layout.get() : state;
+                const latestPane = movedPaneId
+                  ? latestState?.panes.find((pane) => pane.id === movedPaneId)
+                  : undefined;
+                const stillNotInMainPane =
+                  movedPaneId === existingTab.paneId ||
+                  movedPaneId === null ||
+                  (latestPane !== undefined && latestPane.kind !== "main");
+                if (stillNotInMainPane) {
+                  continue;
+                }
+              }
+              break;
             } catch {
-              // Ignore fallback move errors and still focus the existing tab.
+              // Try next fallback placement; if all fail, focus the existing tab below.
             }
           }
           layout.focus?.(existingTab.id);
@@ -6439,27 +6509,39 @@ function openDashboardInMainWorkspacePane(
     panelId,
     params: { agentId: rootCommanderId },
   };
-  try {
-    layout.open(target, { placement: besidePlacement, intent: "reveal" });
-  } catch {
-    layout.open(target, { placement: mainPlacement, intent: "reveal" });
+  let lastOpenError: unknown = undefined;
+  for (const placement of placements) {
+    try {
+      layout.open(target, { placement, intent: "reveal" });
+      return;
+    } catch (error) {
+      lastOpenError = error;
+    }
   }
+  throw lastOpenError;
 }
 
 /**
- * Opens the Swarm Dashboard for a resolved Root target beside the focused
- * workspace pane (with automatic fallback to a main workspace pane, never
- * Explorer) (Wave 6B P2-2 / R2-P2-3 / v0.19.1 P1-5).
+ * Opens the Swarm Dashboard for a resolved Root target on the right side of the
+ * workspace (with automatic fallback to `{ type: "beside" }` and then a main
+ * workspace pane, never Explorer) (Wave 6B P2-2 / R2-P2-3 / v0.19.1 P1-5).
  *
- * - Defaults to `{ placement: { type: "beside" }, intent: "reveal" }` so desktop
- *   hosts split/reuse the right-hand side pane without covering the commander
- *   conversation, falling back to `resolveMainPanePlacementFromState(state)` if
- *   the host rejects `"beside"`.
+ * - Single main pane (`mainPanes.length === 1`): prefers splitting to the right
+ *   at `SWARM_DASHBOARD_RIGHT_SPLIT_SHARE` (`0.33`, roughly 1/3 width) via
+ *   `{ type: "split", paneId, side: "right", size: 0.33 }`, falling back to
+ *   `{ type: "beside" }` and then `resolveMainPanePlacementFromState(state)`.
+ * - Existing split (`mainPanes.length >= 2`): prefers reusing the rightmost
+ *   main pane via `{ type: "pane", paneId: rightmostMainPane.id }` so it avoids
+ *   nesting a third split and preserves user-resized widths, falling back to
+ *   `{ type: "beside" }` and then `resolveMainPanePlacementFromState(state)`.
+ * - No `layout.get` or zero main panes (mobile / minimal hosts): uses
+ *   `{ type: "beside" }` with fallback to `resolveMainPanePlacementFromState(state)`
+ *   (`{ type: "focused" }`).
  * - When a matching dashboard tab is already open in Explorer or buried as an
- *   inactive tab inside the currently focused main pane, moves it via
- *   `workspaceLayout.move(tabId, { type: "beside" })` (with main-pane fallback)
- *   and focuses it; if it is already in a separate main pane, mobile sheet, or
- *   already focused, only focuses it without moving.
+ *   inactive tab inside the currently focused main pane, moves it along the
+ *   same deduplicated placement fallback chain and focuses it; if it is already
+ *   in the rightmost independent main pane, mobile sheet, or already focused,
+ *   only focuses it without moving.
  * - Cross-workspace (`targetWorkspaceId !== currentWorkspaceId`): opens in
  *   Root's workspace and switches foreground via `navigation.openWorkspace` or
  *   `client.openPanel(..., { workspaceId, agentId: rootCommanderId, location: "workspace" })`.
