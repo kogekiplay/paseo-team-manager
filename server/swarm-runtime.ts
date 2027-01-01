@@ -17,7 +17,7 @@ import {
 import { readLabelValue, readTeamEnabled, resolveEffectiveTeamConfig, resolveSessionIdentity, type SessionIdentity } from "../shared/policy.ts";
 import { computeTeamSyncFingerprint, LABEL_KEYS, METADATA_KEYS, normalizeDirectoryPath, PARENT_AGENT_ID_LABEL, PLUGIN_ID, type TeamSettingsValues } from "../shared/settings.ts";
 import {
-  currentSwarmSubmissions, isActiveSwarmClaim, swarmPoolWriteFields, writeSwarmPool, type SwarmClaim,
+  currentSwarmSubmissions, isActiveSwarmClaim, swarmPoolWriteFields, writeSwarmPool, type SwarmClaim, type SwarmParticipation,
   swarmInputIssues, swarmTaskConflict, swarmVersionConflict, type SwarmFailure,
   MAX_SWARM_RECENT_POOL_RECEIPTS, MAX_SWARM_SNAPSHOT_BYTES, SWARM_SNAPSHOT_WARNING,
   claimSwarmFilesWithReplay, releaseSwarmFiles, type SwarmClaimReplayCache, sendBackSwarmTask, settleSwarmItem,
@@ -65,7 +65,7 @@ import {
   resolveCreationParentRoot, scanConsistentSwarmHostAgents, verifySwarmRootAncestors, type LiveSwarmContext,
   type SwarmHostAgentRecord, type SwarmHostScanResult,
 } from "./swarm-scope.ts";
-import { findSwarmFileConflicts } from "../shared/swarm-claims.ts";
+import { findSwarmFileConflicts, isSwarmLockActive, usesSwarmClaimLocks } from "../shared/swarm-claims.ts";
 import { buildSwarmBrief, checkSwarmBriefPlan, summarizeSwarmBrief, type SwarmBrief, type SwarmBriefFields } from "../shared/swarm-brief.ts";
 import { readSwarmEvents, readSwarmJournal, type SwarmEvent, type SwarmEventQuery, type JournalWarning } from "./swarm-journal.ts";
 import { computeSwarmEndedAlerts, computeSwarmWakeRoutes, projectSwarmDependencies, projectVisibleSwarmEvents, projectVisibleSwarmMessages,
@@ -75,7 +75,7 @@ import {
   initialSwarmDeliveryState, isUnsettledAssignment, swarmDeliveryKey, SWARM_RUNTIME_PRIVATE_SOFT_LIMIT_BYTES,
   type SwarmRuntimePrivateState, type SwarmDispatchJob, type SwarmCapacityDeferral, type SwarmDeliveryState,
 } from "../shared/swarm-runtime-state.ts";
-import { hasUnsettledParentAlerts, hasUnsettledSwarmDispatch, swarmPrivateFields } from "./swarm-snapshot-compat.ts";
+import { hasUnsettledParentAlerts, hasUnsettledPoolWorkers, hasUnsettledSwarmDispatch, swarmPrivateFields } from "./swarm-snapshot-compat.ts";
 import {
   buildSwarmDispatchJob, consumeSwarmCreate, matchesSwarmDispatchGeneration, swarmDispatchGenerations, swarmOpenReceipt,
   SwarmDispatchCoordinator, stageSwarmDispatch, stageSwarmDispatchAlert, swarmDispatchRecoveryDeadline,
@@ -914,7 +914,11 @@ async function readClaimRecord<T>(
 }
 
 // The coordinator passes the full cold snapshot to the retirement port.
-type RetirementRoot = WorkspaceClaimRoot & { manualBindings?: readonly SwarmManualBindingRecord[] };
+type RetirementRoot = WorkspaceClaimRoot & {
+  manualBindings?: readonly SwarmManualBindingRecord[];
+  workerPool?: SwarmWorkerPool;
+  workerDispatchJobs?: readonly SwarmWorkerDispatchJob[];
+};
 type RetirementProof = { serverId: string; workspaceId: string; ids: ReadonlySet<string>; invalidated: boolean };
 type AgentHandle = ReturnType<HostPaseoApi["agents"]["ref"]>;
 type DirectoryPage = Awaited<ReturnType<HostPaseoApi["agents"]["list"] | HostPaseoApi["workspaces"]["list"]>>;
@@ -1020,6 +1024,7 @@ function archiveProofDigest(root: RetirementRoot) {
   // The physical index intentionally omits ticket identities, dispatch state and pending assignments.
   return createHash("sha256").update(JSON.stringify([
     root.serverId, root.rootCommanderId, root.workspaceId, root.board, root.reservations, root.dispatchJobs, root.manualBindings,
+    root.workerPool, root.workerDispatchJobs,
   ])).digest("hex");
 }
 
@@ -1032,6 +1037,26 @@ function workspaceHolderIds(root: RetirementRoot, workspaceId: string, nowMs: nu
   const assigned = new Set(root.board.tasks.filter(task => task.workspaceId === workspaceId).map(task => task.taskId));
   for (const task of board.tasks) if (task.workspaceId === workspaceId) assigned.add(task.taskId);
   for (const claim of board.fileClaims ?? []) if (claim.workspaceId === workspaceId) assigned.add(claim.taskId);
+  const workerIds = new Set<string>();
+  for (const claim of root.board.claims ?? []) {
+    if (!isSwarmLockActive(claim.status) || (claim.workspaceId !== workspaceId && !assigned.has(claim.taskId))) continue;
+    assigned.add(claim.taskId);
+    ids.add(claim.agentId);
+    // The full snapshot also carries the worker identity omitted by the lock projection.
+    if ("workerId" in claim && typeof claim.workerId === "string") workerIds.add(claim.workerId);
+  }
+  for (const worker of root.workerPool?.workers ?? []) {
+    if (worker.workspaceId !== workspaceId && !workerIds.has(worker.workerId) &&
+        !(worker.assignment && assigned.has(worker.assignment.taskId))) continue;
+    workerIds.add(worker.workerId);
+    if (worker.agentId) ids.add(worker.agentId);
+  }
+  for (const job of root.workerDispatchJobs ?? []) {
+    if (job.targetWorkspaceId !== workspaceId && !workerIds.has(job.workerId)) continue;
+    if (job.phase !== "queued" && job.phase !== "failed") return null;
+    ids.add(job.parentAgentId);
+    ids.add(job.preallocatedAgentId);
+  }
   const taskIds = new Set(assigned);
   for (const task of board.tasks) {
     if (!assigned.has(task.taskId) || (!task.exclusiveWorkspace && (task.status === "done" || task.status === "failed"))) {
@@ -1094,18 +1119,95 @@ function workspaceHolderIds(root: RetirementRoot, workspaceId: string, nowMs: nu
   return { ids, assigned, expired };
 }
 
+function retireWorkspacePool(
+  current: SwarmRootRuntimeState, workspaceId: string, nowMs: number,
+  revokedClaimIds: ReadonlySet<string>, revokedWorkerIds: ReadonlySet<string>, droppedTaskIds: ReadonlySet<string>,
+) {
+  const patch: Pick<SwarmRootPatch, "workerPool" | "workerDispatchJobs" | "executionLeases" | "assignmentOutbox"> = {};
+  const pool = current.workerPool;
+  if (pool) {
+    const retired = new Map<string, PoolWorker>();
+    for (let worker of pool.workers) {
+      if (worker.state === "retired") continue;
+      if (worker.workspaceId !== workspaceId && !revokedWorkerIds.has(worker.workerId) &&
+          !(worker.assignment && droppedTaskIds.has(worker.assignment.taskId))) continue;
+      // Paused and unknown workers can also retain an assignment until they pass through idle.
+      const steps: PoolWorker["state"][] = [];
+      if (worker.assignment) steps.push("idle");
+      if (worker.state !== "retiring") steps.push("retiring");
+      steps.push("retired");
+      for (const state of steps) {
+        const moved = transitionPoolWorker(worker, { state, expectedWorkerVersion: worker.workerVersion, nowMs });
+        if (!moved.ok) return null;
+        worker = moved.worker;
+      }
+      retired.set(worker.workerId, worker);
+    }
+    if (retired.size) {
+      patch.workerPool = {
+        ...pool, poolVersion: pool.poolVersion + 1,
+        workers: pool.workers.map(worker => retired.get(worker.workerId) ?? worker),
+        leases: pool.leases.map(lease => lease.status === "active" && retired.has(lease.workerId)
+          ? { ...lease, status: "released" } : lease),
+      };
+    }
+    if (current.workerDispatchJobs) {
+      const versions = new Map((patch.workerPool ?? pool).workers.map(worker => [worker.workerId, worker.workerVersion]));
+      patch.workerDispatchJobs = current.workerDispatchJobs.map(job => job.phase === "queued" &&
+        (retired.has(job.workerId) || job.targetWorkspaceId === workspaceId)
+        ? { ...job, phase: "failed", errorCode: "CANCELLED", phaseUpdatedAtMs: nowMs, workerVersion: versions.get(job.workerId)! }
+        : job);
+    }
+  }
+  if (current.executionLeases) {
+    patch.executionLeases = current.executionLeases.map(lease => lease.status === "active" && revokedClaimIds.has(lease.claimId)
+      ? { ...lease, status: "revoked" } : lease);
+  }
+  if (current.assignmentOutbox) {
+    patch.assignmentOutbox = current.assignmentOutbox.map(item => isUnsettledAssignment(item) && revokedClaimIds.has(item.claimId)
+      ? { ...item, status: "suppressed", nextRetryAtMs: null } : item);
+  }
+  return patch;
+}
+
 function prepareWorkspaceRetirement(current: SwarmRootRuntimeState, workspaceId: string, nowMs: number) {
   if (nowMs < current.updatedAtMs) return null;
   const holders = workspaceHolderIds(current, workspaceId, nowMs);
   if (!holders) return null;
   const { board } = current;
+  const pool = usesSwarmClaimLocks(board);
+  const revokedClaims = pool ? board.claims?.filter(claim => claim.workspaceId === workspaceId) ?? [] : [];
+  const revokedClaimIds = new Set(revokedClaims.map(claim => claim.claimId));
+  const revokedWorkerIds = new Set(revokedClaims.map(claim => claim.workerId));
+  const nextClaims = board.claims?.filter(claim => !revokedClaimIds.has(claim.claimId));
+  const activeTaskIds = new Set(nextClaims?.filter(isActiveSwarmClaim).map(claim => claim.taskId));
+  const revokedByTask = new Map<string, SwarmParticipation[]>();
+  for (const claim of revokedClaims) {
+    const { taskId, claimId, taskAttempt, slotId, slotAttempt, workerId, workerEpoch, agentId, roleId, version } = claim;
+    const entries = revokedByTask.get(taskId) ?? [];
+    entries.push({
+      claimId, taskAttempt, slotId, slotAttempt, workerId, workerEpoch, agentId, roleId, workspaceId,
+      status: "revoked", summary: "WORKSPACE_RETIRED", version: version + 1, updatedAtMs: nowMs,
+    });
+    revokedByTask.set(taskId, entries);
+  }
+  const droppedTaskIds = new Set<string>();
   const tasks = board.tasks.map((task): SwarmTask => {
     if (!holders.assigned.has(task.taskId) || task.status === "done" || task.status === "failed") return task;
+    const updated = { ...task, updatedAtMs: nowMs, version: task.version + 1 };
+    const revoked = revokedByTask.get(task.taskId);
+    if (revoked) updated.participations = [...task.participations ?? [], ...revoked];
+    if (task.claimMode === "collaborative") {
+      updated.slots = task.slots?.map(slot => slot.claimId && revokedClaimIds.has(slot.claimId)
+        ? { ...slot, claimId: null } : slot);
+      if (activeTaskIds.has(task.taskId)) return updated;
+    }
     // Use the persisted drop_task representation, including for pending tasks with no owner.
-    const { awaitingRedispatch, ...previous } = task;
+    droppedTaskIds.add(task.taskId);
+    const { awaitingRedispatch, ...previous } = updated;
     return {
       ...previous, status: "failed", dropped: true, blocker: "WORKSPACE_RETIRED",
-      waitingOn: [], needsContractReview: false, updatedAtMs: nowMs, version: task.version + 1,
+      waitingOn: [], needsContractReview: false,
     };
   });
   const fileClaims = board.fileClaims?.filter(claim => claim.workspaceId !== workspaceId);
@@ -1113,17 +1215,22 @@ function prepareWorkspaceRetirement(current: SwarmRootRuntimeState, workspaceId:
   const reservations = current.reservations.map((ticket): SwarmReservation => holders.expired.has(ticket.dispatchId)
     ? { ...ticket, status: "expired", releaseReason: "timeout", updatedAtMs: nowMs }
     : ticket);
-  const complete = tasks.every(task => task.status === "done" || task.status === "failed") &&
-    !fileClaims?.length && !returnedWorktrees?.length && !hasUnsettledSwarmDispatch(current) &&
-    !reservations.some(ticket => ticket.status === "reserved" || ticket.status === "bound");
-  const settled = complete ? settleCompletingPool(current, nowMs) : {};
-  if (!settled) return null;
+  const privateState = pool
+    ? retireWorkspacePool(current, workspaceId, nowMs, revokedClaimIds, revokedWorkerIds, droppedTaskIds) : {};
+  if (!privateState) return null;
   const next: SwarmBoard = {
-    ...board, tasks, fileClaims, returnedWorktrees, status: complete ? "completed" : board.status,
+    ...board, tasks, fileClaims, returnedWorktrees, ...(nextClaims && { claims: nextClaims }),
     revision: board.revision + 1, updatedAtMs: nowMs,
   };
-  if (workspaceClaimIds({ ...current, board: next, reservations }).includes(workspaceId)) return null;
-  return { board: next, reservations, ...settled };
+  const state = { ...current, ...privateState, board: next, reservations };
+  const complete = tasks.every(task => task.status === "done" || task.status === "failed") &&
+    !nextClaims?.length && !fileClaims?.length && !returnedWorktrees?.length &&
+    !hasUnsettledSwarmDispatch(state) && !hasUnsettledPoolWorkers(state) &&
+    !reservations.some(ticket => ticket.status === "reserved" || ticket.status === "bound");
+  if (complete) next.status = "completed";
+  const settled = complete ? settleCompletingPool(state, nowMs) : {};
+  if (!settled || workspaceClaimIds(state).includes(workspaceId)) return null;
+  return { board: next, reservations, ...privateState, ...settled };
 }
 
 // The workspace lookup is a host call. Finish it before taking the Root lock,
