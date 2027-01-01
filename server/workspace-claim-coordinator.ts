@@ -565,7 +565,8 @@ export class WorkspaceClaimCoordinator {
             locations.set(id, location);
             continue;
           }
-          if (root.rootCommanderId === callerRootId || claims.localWriteEpoch !== epoch || retired.size >= maxRetirements ||
+          if (claims.localWriteEpoch !== epoch) continue rebuild;
+          if (root.rootCommanderId === callerRootId || retired.size >= maxRetirements ||
               await this.ports.retireArchivedMissingWorkspaceRoot?.(serverId, root, id).catch(() => false) !== true) {
             throw new Error("UNVERIFIED_WORKSPACE");
           }

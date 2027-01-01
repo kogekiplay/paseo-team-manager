@@ -8,6 +8,7 @@ import { DEFAULT_TEAM_SETTINGS } from "../../shared/settings.ts";
 import { claimSwarmPoolTask } from "../../shared/swarm-assignment.ts";
 import { claimSwarmFiles, createSwarmBoard } from "../../shared/swarm-board.ts";
 import { buildSwarmModeTogglePatch } from "../../shared/swarm-mode.ts";
+import { initialSwarmDeliveryState, swarmDeliveryKey } from "../../shared/swarm-runtime-state.ts";
 import { enqueueSwarmTasks } from "../../shared/swarm-task-pool.ts";
 import type { HostPaseoApi } from "../paseo-types.ts";
 import { SwarmRuntimeService } from "../swarm-runtime.ts";
@@ -67,6 +68,7 @@ function poolSnapshot(count: number, collaborative = false) {
     updatedAtMs: created, board, reservations: [],
     workerPool: {
       ...state.workerPool,
+      leases: state.workerPool.leases.map(lease => ({ ...lease, status: "released" })),
       workers: state.workerPool.workers.map((worker, i) => ({
         ...worker, state: "assigned", workerVersion: 4,
         assignment: { taskId: claims[i].taskId, attempt: claims[i].taskAttempt },
@@ -136,16 +138,21 @@ async function fixture(t: TestContext, snapshot: SwarmPersistedRootState, existi
   const plan = () => runtime.planDispatch(paseo, current, {
     operationId: "plan", autoDispatch: false, tasks: [{ ...task, taskId: "new" }],
   });
+  const planPool = () => runtime.planSwarm(paseo, current, {
+    operationId: "pool-plan", pool: [], tasks: [{ ...task, taskId: "new" }],
+  });
   const read = async () => {
     const raw = JSON.parse(await readFile(path, "utf8"));
     assert.ok(SwarmRootSnapshotSchema.safeParse(raw).success);
     return SwarmPersistedRootStateSchema.parse(raw);
   };
-  return { plan, read, live, path, store: runtime["store"] };
+  return { plan, planPool, read, live, path, store: runtime["store"] };
 }
 
 test("a new Commander can claim after all seven archived pool worktrees disappear", async t => {
   const before = poolSnapshot(7);
+  // Also recover a stale capacity lease that survived the queued transition.
+  before.workerPool!.leases[0].status = "active";
   const { plan, read } = await fixture(t, before);
   const result = await plan();
   assert.ok(result.ok, JSON.stringify(result));
@@ -177,11 +184,12 @@ test("a new Commander can claim after all seven archived pool worktrees disappea
   }
 });
 
-test("one missing collaborative seat leaves the other checkout, worker and claim active", async t => {
+test("an online collaborator in a surviving checkout does not fence the missing seat", async t => {
   const before = poolSnapshot(2, true);
-  const { plan, read } = await fixture(t, before, ["tree-1"]);
-  const result = await plan();
-  assert.ok(result.ok, JSON.stringify(result));
+  const { planPool, read, live } = await fixture(t, before, ["tree-1"]);
+  live.add(before.board.claims![1].agentId);
+  const result = await planPool();
+  assert.ok(result.ok && "poolVersion" in result, JSON.stringify(result));
   const after = await read();
   assert.deepEqual(workspaceClaimIds(after), ["tree-1"]);
   assert.equal(after.board.status, "active");
@@ -198,6 +206,46 @@ test("one missing collaborative seat leaves the other checkout, worker and claim
   assert.deepEqual(after.workerDispatchJobs![1], before.workerDispatchJobs![1]);
   assert.deepEqual(after.executionLeases![1], before.executionLeases![1]);
   assert.deepEqual(after.assignmentOutbox![1], before.assignmentOutbox![1]);
+});
+
+test("the last missing claim retires without closing an online idle worker in another checkout", async t => {
+  const before = poolSnapshot(1);
+  const pool = before.workerPool!;
+  pool.desiredByRole.backend = 2;
+  pool.workers.push({
+    ...pool.workers[0], workerId: "idle-worker", agentId: "idle-agent", workspaceId: "tree-1",
+    state: "idle", assignment: null, idleSinceMs: created,
+  });
+  const { planPool, read, live } = await fixture(t, before, ["tree-1"]);
+  live.add("idle-agent");
+  const result = await planPool();
+  assert.ok(result.ok && "poolVersion" in result, JSON.stringify(result));
+  const after = await read();
+  assert.deepEqual(workspaceClaimIds(after), []);
+  assert.deepEqual(after.board.claims, []);
+  assert.equal(after.board.status, "active");
+  assert.equal(after.workerPool!.workers[0].state, "retired");
+  assert.deepEqual(after.workerPool!.workers[1], pool.workers[1]);
+  assert.deepEqual(after.workerPool!.desiredByRole, pool.desiredByRole);
+});
+
+test("a closed delivery with a send in flight delays completion but releases the last missing claim", async t => {
+  const before = poolSnapshot(1);
+  before.deliveryState = {
+    [swarmDeliveryKey(scope)]: {
+      ...initialSwarmDeliveryState(0), pausedReason: "closed", inFlightMessageId: "pending-wake",
+      inFlightThroughSeq: 1, inFlightPayloadHash: "a".repeat(64),
+    },
+  };
+  const { planPool, read } = await fixture(t, before);
+  const result = await planPool();
+  assert.ok(result.ok && "poolVersion" in result, JSON.stringify(result));
+  const after = await read();
+  assert.deepEqual(workspaceClaimIds(after), []);
+  assert.deepEqual(after.board.claims, []);
+  assert.equal(after.board.status, "active");
+  assert.equal(after.workerPool!.workers[0].state, "retired");
+  assert.deepEqual(after.deliveryState, before.deliveryState);
 });
 
 test("losing the last collaborative seat drops the task and preserves both revocations", async t => {
@@ -255,6 +303,7 @@ for (const field of ["workerPool", "workerDispatchJobs"] as const) {
 for (const phase of ["provisioning", "creating"] as const) {
   test("a " + phase + " pool job fences retirement before any publication", async t => {
     const before = poolSnapshot(1);
+    before.workerPool!.leases[0].status = "active";
     const job = before.workerDispatchJobs![0];
     job.phase = phase;
     job.openedWithSwarmTools = false;

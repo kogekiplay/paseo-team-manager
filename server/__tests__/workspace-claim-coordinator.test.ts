@@ -230,6 +230,27 @@ test("cold recovery reloads persistent retirement once per Root and keeps its ot
   assert.deepEqual(checks, ["server/second/missing"]);
 });
 
+test("cold recovery rescans when a local write releases the claim during a workspace miss", async t => {
+  const { coordinator, ports, disk, publish, scans } = await setup(t);
+  const previous = root("old", ["held"], "missing");
+  const released = root("old", [], "missing");
+  disk.set("serverold", previous);
+  const resolve = ports.resolveWorkspace;
+  ports.resolveWorkspace = async (server, id) => {
+    if (id === "missing") {
+      const finish = coordinator.trackLocalWrite(previous, released);
+      disk.set("serverold", released);
+      finish!(true);
+    }
+    return resolve(server, id);
+  };
+  const retire = t.mock.fn(async () => false);
+  ports.retireArchivedMissingWorkspaceRoot = retire;
+  assert.deepEqual(await publish(root("new")), { ok: true });
+  assert.equal(scans(), 2);
+  assert.equal(retire.mock.callCount(), 0);
+});
+
 test("cold recovery retires more missing worktrees than the acquisition retry budget in one request", async t => {
   const { ports, disk, publish } = await setup(t);
   const missing = Array.from({ length: MAX_WORKSPACE_CLAIM_ACQUIRE_ATTEMPTS + 2 }, (_, i) => "gone-" + i);
