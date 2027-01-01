@@ -2696,6 +2696,96 @@ test("approval after a host refusal keeps the provisioned worktree and rechecks 
   assert.equal(f.create.mock.callCount(), 1);
 });
 
+const oneAdvisor = [{ roleId: "advisor", count: 1 }];
+
+async function failedAdvisor(t: TestContext) {
+  const f = await fixture(t);
+  f.afterCreate.mock.mockImplementationOnce(() => { f.agent().currentModeId = "unexpected"; });
+  const first = success(await f.runtime.planSwarm(f.paseo, f.root, { operationId: "drift", pool: oneAdvisor }));
+  assert.partialDeepStrictEqual(first, { workers: { desired: 1, deferred: 1 } });
+  assert.partialDeepStrictEqual(f.state().workerDispatchJobs![0], { phase: "failed", errorCode: "LAUNCH_POLICY_DRIFT" });
+  assert.equal(f.worker().state, "unknown");
+  assert.equal(f.state().workerPool!.leases[0].status, "active");
+  assert.deepEqual(f.workerMessages, []);
+  return f;
+}
+
+function assertAdvisorRetired(f: Awaited<ReturnType<typeof fixture>>) {
+  assert.equal(f.worker().state, "retired");
+  assert.equal(f.state().workerPool!.leases[0].status, "released");
+  assert.partialDeepStrictEqual(f.state().workerDispatchJobs![0], {
+    phase: "failed", errorCode: "LAUNCH_POLICY_DRIFT", workerVersion: f.worker().workerVersion,
+  });
+}
+
+for (const end of ["closed", "archived", "deleted"]) {
+  test("planSwarm replaces a failed advisor in the same resize after " + end, async t => {
+    const f = await failedAdvisor(t);
+    const old = f.agent();
+    const expectedVersion = f.state().workerPool!.poolVersion;
+    if (end === "archived") old.archivedAt = new Date().toISOString();
+    if (end === "closed") old.status = "closed";
+    if (end === "deleted") f.rows.delete(old.id);
+    await f.restart();
+    const input = { operationId: "replace", expectedVersion, pool: oneAdvisor };
+    const result = success(await f.runtime.planSwarm(f.paseo, f.root, input));
+    assert.partialDeepStrictEqual(result, { workers: { ready: 1, deferred: 0 } });
+    assertAdvisorRetired(f);
+    assert.notEqual(f.agent(1).id, old.id);
+    assert.equal(f.worker(1).roleId, "advisor");
+    assert.equal(f.state().workerDispatchJobs![1].phase, "queued");
+    assert.equal(success(await f.runtime.planSwarm(f.paseo, f.root, input)).replayed, true);
+    assert.equal(f.afterCreate.mock.callCount(), 2);
+    assert.equal(f.workerMessages.length, 1);
+    success(await f.board({ action: "complete_run", operationId: "finish", expectedVersion: f.state().board.revision }));
+    assert.equal(f.state().board.status, "completed");
+  });
+}
+
+for (const draining of [false, true]) {
+  test("complete_run probes a failed advisor on a cold Root, draining=" + draining, async t => {
+    const f = await failedAdvisor(t);
+    const old = f.agent();
+    if (draining) await toggleSwarm(f, false);
+    const input = { action: "complete_run", operationId: "finish", expectedVersion: f.state().board.revision };
+    const live = await f.board(input);
+    assert.partialDeepStrictEqual(live, { ok: false, code: "INVALID_TRANSITION" });
+    assert.equal(f.worker().state, "unknown");
+    assert.equal(f.state().workerPool!.leases[0].status, "active");
+    await f.restart();
+    old.status = "closed";
+    success(await f.board(input));
+    assertAdvisorRetired(f);
+    assert.equal(f.state().board.status, "completed");
+  });
+
+  test("startup recovers a failed advisor without other pending work, draining=" + draining, async t => {
+    const f = await failedAdvisor(t);
+    const old = f.agent();
+    if (draining) await toggleSwarm(f, false);
+    await f.restart();
+    old.archivedAt = new Date().toISOString();
+    f.runtime.observePaseo(f.paseo);
+    await f.runtime.flush();
+    await until(() => f.state()?.workerPool?.workers[0].state === "retired");
+    assertAdvisorRetired(f);
+    assert.equal(f.afterCreate.mock.callCount(), 1);
+  });
+}
+
+for (const archived of [false, true]) {
+  test("a worker lifecycle event rechecks the failed advisor before retirement, archived=" + archived, async t => {
+    const f = await failedAdvisor(t);
+    const old = f.agent();
+    await f.runtime.onAgentEnded(f.paseo, old, archived);
+    assert.equal(f.worker().state, "unknown");
+    if (archived) old.archivedAt = new Date().toISOString();
+    else old.status = "closed";
+    await f.runtime.onAgentEnded(f.paseo, old, archived);
+    assertAdvisorRetired(f);
+  });
+}
+
 for (const action of ["approve_authorization", "reject_authorization", "shrink", "complete", "timeout"] as const) {
   test("authorization after opening but before welcome: " + action, async t => {
     const f = await fixture(t);

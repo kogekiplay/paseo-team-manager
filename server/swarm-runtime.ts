@@ -95,8 +95,8 @@ import {
   reconcileSwarmWorkerPool, transitionPoolWorker, type PoolWorker, type SwarmWorkerPool,
 } from "../shared/swarm-worker-pool.ts";
 import {
-  formatSwarmWorkerTitle, needsSwarmWorkerRecovery, pendingAuthorizationWorkerIds, stageSwarmWorkerDispatch,
-  swarmWorkerDispatchIdentity,
+  formatSwarmWorkerTitle, isSwarmResourceNotFound, needsSwarmWorkerRecovery, pendingAuthorizationWorkerIds,
+  retireFailedSwarmWorkers, stageSwarmWorkerDispatch, swarmWorkerDispatchIdentity,
   type SwarmWorkerDispatchState, type SwarmWorkerDispatchJob, type SwarmWorkerOpenRequest,
 } from "./swarm-worker-dispatch.ts";
 import {
@@ -883,32 +883,7 @@ async function readClaimRecord<T>(
     if (result === undefined) throw new Error("UNVERIFIED_RESOURCE");
     return result;
   } catch (error) {
-    if (signal.aborted || !error || typeof error !== "object") throw error;
-    const failure = error as {
-      code?: unknown; name?: unknown; message?: unknown; resourceType?: unknown; resourceId?: unknown;
-      transient?: boolean; retryable?: boolean; aborted?: boolean; canceled?: boolean; cancelled?: boolean;
-    };
-    if (failure.transient || failure.retryable || failure.aborted || failure.canceled || failure.cancelled) throw error;
-    if ((failure.code != null && typeof failure.code !== "string") ||
-        (failure.message != null && typeof failure.message !== "string")) throw error;
-    const code = failure.code ?? "";
-    const message = (failure.message ?? "")
-      .replace(/^(workspace|agent)\b/i, type => type.toLowerCase());
-    if (/abort|cancel|timed?[\s_-]*out|network|connection|transport|socket|transient|retryable/i.test(String(failure.name))) {
-      throw error;
-    }
-    // Preserve case in IDs. A missing transport or a different resource is inconclusive.
-    const missingCode = kind.toUpperCase() + "_NOT_FOUND";
-    if (code && code !== missingCode && code !== "NOT_FOUND") throw error;
-    if ((failure.resourceType !== undefined && failure.resourceType !== kind) ||
-        (failure.resourceId !== undefined && failure.resourceId !== id)) throw error;
-    if ([kind + " " + id + " not found", kind + " " + id + " was not found", kind + " not found: " + id]
-      .includes(message)) return null;
-    const scoped = failure.resourceType === kind && failure.resourceId === id;
-    const missing = code === missingCode || code === "NOT_FOUND" || /^not found$/i.test(message);
-    if (scoped && missing && (!message || message === code || /^not found$/i.test(message) || message === kind + " not found")) {
-      return null;
-    }
+    if (!signal.aborted && isSwarmResourceNotFound(kind, id, error)) return null;
     throw error;
   }
 }
@@ -1614,7 +1589,7 @@ function stagePoolHandoffs(state: SwarmRootRuntimeState, patch: SwarmRootPatch, 
 }
 
 function stagePoolPlan(root: PreparedRoot, state: SwarmRootRuntimeState, actor: SwarmActor,
-  input: SwarmPlanToolInput, nowMs: number, workspaces: ReadonlyMap<string, SwarmWorkspaceResult>) {
+  input: SwarmPlanToolInput, nowMs: number, launch: LaunchPlan) {
   const { context } = root;
   const policy = resolveSwarmPoolPolicy(context.swarm.configured);
   const pool = state.workerPool;
@@ -1646,7 +1621,7 @@ function stagePoolPlan(root: PreparedRoot, state: SwarmRootRuntimeState, actor: 
     if (task.allowLeadSpawn && (context.swarm.maxDepth < 2 || actor.leadTaskId)) {
       return fail("FORBIDDEN_ROLE", "仅允许两层派发时，根指挥可设置 allowLeadSpawn，请省略此字段。");
     }
-    const failure = applyPlanWorkspace(task, index, workspaces);
+    const failure = applyPlanWorkspace(task, index, launch.workspaces);
     if (failure) return failure;
   }
   for (const roleId of roles) {
@@ -1662,7 +1637,8 @@ function stagePoolPlan(root: PreparedRoot, state: SwarmRootRuntimeState, actor: 
       : task.roleId === roleId ? task.maxParticipants ?? 1 : 0), 0);
     return { roleId, count: Math.min(demand, root.view.roleCaps[roleId] ?? 0) };
   });
-  const resized = resizePool(state, targets, nowMs, policy.idleRetireMs);
+  const retired = retireFailedSwarmWorkers(state, launch.endedWorkers ?? [], nowMs);
+  const resized = resizePool(retired ? { ...state, ...retired } : state, targets, nowMs, policy.idleRetireMs);
   if (!resized) return invalidField("pool", "请核对角色及 count，减少目标工人数后再调容。");
   if (!tasks.length) {
     // Once an earlier scale-only plan may have expired, only an explicit CAS
@@ -1697,7 +1673,7 @@ function stagePoolPlan(root: PreparedRoot, state: SwarmRootRuntimeState, actor: 
   }
   const patch = {
     board: { ...result.board, poolOperationDigests: { ...result.board.poolOperationDigests, [key]: receipt } },
-    reservations: state.reservations, ...resized,
+    reservations: state.reservations, ...retired, ...resized,
     ...(stallState && { stallState }),
     poolPolicyGeneration: computeSwarmPoolPolicyGeneration(context.swarm.configured),
   };
@@ -1740,6 +1716,7 @@ function replayPlan(
 }
 
 interface LaunchPlan {
+  endedWorkers?: SwarmWorkerDispatchJob[];
   preflightIds: Map<string, string>;
   decisions: Map<string, SwarmLaunchDecision>;
   policies: Map<string, SwarmLaunchPolicyInput | undefined>;
@@ -3265,6 +3242,9 @@ export class SwarmRuntimeService {
     const recovered = await Promise.allSettled(roots.map(async id => {
       let state = this.store.getState(serverId, id);
       if (!state || state.corrupted) return true;
+      const retired = await this.recoverFailedWorkers(paseo, state);
+      if (retired && !retired.ok) return false;
+      if (retired) state = retired.state;
       // An excluded Root cannot pass discovery. Settle existing receipts directly.
       if (state.board.status === "draining" || !this.enabled() || this.needsColdRootCheck()) {
         const { transitioned } = await this.syncRunStatus(state, paseo);
@@ -3733,14 +3713,29 @@ export class SwarmRuntimeService {
     this.scheduler(paseo, serverId).markDirty(key);
   }
 
-  private async recoverWork(observed: RootView, state: SwarmRootRuntimeState, signal = this.signal) {
+  // Startup and complete_run can arrive before a Root has a live directory.
+  // Settle only the failed receipts, without admitting any pending launches.
+  private async recoverFailedWorkers(paseo: HostPaseoApi, state: SwarmRootRuntimeState, signal = this.signal) {
+    if (!state.workerDispatchJobs?.some(job => job.phase === "failed")) return;
+    const { serverId, rootCommanderId } = state;
+    const ended = await this.dispatcher(paseo, serverId).probeFailedWorkers(state, signal);
+    if (!ended.length || signal.aborted) return;
+    return this.store.mutateRoot(serverId, rootCommanderId, current => {
+      if (signal.aborted || current.board.status === "completed" || !matchesRun(current, state.board)) return null;
+      return retireFailedSwarmWorkers(current, ended, Math.max(this.now(), current.updatedAtMs));
+    });
+  }
+
+  private async recoverWork(
+    observed: RootView, state: SwarmRootRuntimeState, signal = this.signal, mode: "background" | "explicit" = "background",
+  ) {
     if (!this.isReady() || signal.aborted || !state.reconciled || state.corrupted) return;
     const { serverId, rootCommanderId } = state;
     const view = this.latestDirectory(observed);
     if (!view) return;
     const { paseo } = view;
-    if (state.workerDispatchJobs?.some(needsSwarmWorkerRecovery)) {
-      await this.dispatcher(paseo, serverId).recoverWorkers(state, signal);
+    if (state.workerDispatchJobs?.some(job => needsSwarmWorkerRecovery(job, state))) {
+      await this.dispatcher(paseo, serverId).recoverWorkers(state, signal, mode);
       state = this.store.getState(serverId, rootCommanderId) ?? state;
     }
     this.schedulePermissionRecovery(view, state);
@@ -6387,6 +6382,10 @@ export class SwarmRuntimeService {
     if (root.missingModels?.length) return plan;
     const start = !previous || input.newRun || input.resetCorrupted || previous.board.status === "completed";
     const pool = (start ? root.startPool : previous?.board.poolProtocol) || usesPoolFields(input);
+    if (!start && previous?.workerDispatchJobs?.some(job => job.phase === "failed") && matchesRun(previous, input) &&
+        (input.expectedVersion === undefined || input.expectedVersion === previous.workerPool?.poolVersion)) {
+      plan.endedWorkers = await this.dispatcher(view.paseo, localServerId).probeFailedWorkers(previous, signal ?? this.signal);
+    }
     if (pool && !input.tasks?.some(task => task.existingWorkspaceId)) return plan;
     // Six-label hosts can also provide a session capability registry.
     if (this.options.getAgentCapabilities || (compact && view.paseo.workspaces)) {
@@ -6715,7 +6714,7 @@ export class SwarmRuntimeService {
       const actor = resolveActor(context, base, this.options.getAgentCapabilities?.(member.agentId));
       if (!actor.bound || (!commander && !actor.leadTaskId)) return fail("FORBIDDEN_ROLE");
       if (base.board.poolProtocol) {
-        const staged = stagePoolPlan(observed, base, actor, input, Math.max(this.now(), base.updatedAtMs), launch.workspaces);
+        const staged = stagePoolPlan(observed, base, actor, input, Math.max(this.now(), base.updatedAtMs), launch);
         if (!staged.ok) return staged;
         const shouldCommit = () => currentRoot() && canResume() &&
           computeSwarmPoolPolicyGeneration(this.options.getSettings().swarmMode) === staged.patch.poolPolicyGeneration;
@@ -7232,8 +7231,9 @@ export class SwarmRuntimeService {
       if (signal?.aborted) return fail("ABORTED");
       const prior = previous && findSwarmOperation(previous.board, rootCommanderId, input.operationId!);
       const fingerprint = "0:2:" + input.expectedVersion;
-      if (previous?.board.status === "active" && matchesRun(previous, input) && !prior &&
-          previous.board.revision === input.expectedVersion && hasUnsettledParentAlerts(previous)) {
+      const closingActive = previous?.board.status === "active" && matchesRun(previous, input) && !prior &&
+        previous.board.revision === input.expectedVersion;
+      if (closingActive && hasUnsettledParentAlerts(previous)) {
         if (previous.board.returnedWorktrees?.length || previous.board.tasks.some(task =>
           task.status === "claimed" || task.status === "in_progress" || task.status === "blocked")) {
           return fail("INVALID_TRANSITION", "请先结清活跃任务和退回的工作树，再执行 complete_run。");
@@ -7249,12 +7249,16 @@ export class SwarmRuntimeService {
         await this.doorbell(paseo, localServerId).withdrawStaleQueuedMessages(rootCommanderId);
         return STALE_SCAN;
       }
+      if (closingActive) {
+        const recovered = await this.recoverFailedWorkers(paseo, previous, signal);
+        if (recovered && !recovered.ok) return recovered;
+      }
       if (previous?.board.status === "draining" && matchesRun(previous, input) &&
           (prior ? prior.fingerprint === fingerprint : previous.board.revision === input.expectedVersion) &&
           (hasPendingSwarmRuntimeWork(previous) || previous.capacityDeferrals?.length)) {
         const snapshot = await this.transact(root, signal, state => ({ ok: true as const, state }), { action: "read" });
         if (!snapshot.ok) return snapshot;
-        if (snapshot.state?.board.status === "draining") await this.recoverWork(root.view, snapshot.state, signal);
+        if (snapshot.state?.board.status === "draining") await this.recoverWork(root.view, snapshot.state, signal, "explicit");
       }
     }
     const result = !files && !ownership && !settle ? await run()
@@ -8676,6 +8680,8 @@ export class SwarmRuntimeService {
         || loaded.parentAlerts?.some(alert => alert.sourceAgentId === agent.id || alert.recipientId === agent.id)
         || loaded.board.tasks.some(task => task.ownerAgentId === agent.id) || view?.agents.some(item => item.agentId === agent.id);
       if (!tracked && agent.id !== rootCommanderId) continue;
+      const endedWorkers = loaded.workerDispatchJobs?.some(job => job.phase === "failed" && job.preallocatedAgentId === agent.id)
+        ? await this.dispatcher(paseo, serverId).probeFailedWorkers(loaded, this.signal, agent.id) : [];
       if (agent.id === rootCommanderId && !archived && !agent.archivedAt) {
         // The close hook has no reason. Idle cleanup leaves a resumable host
         // record. A failed lookup also cannot prove that the run was deleted.
@@ -8752,10 +8758,11 @@ export class SwarmRuntimeService {
           } };
         }
         let publishedSeq: number | undefined;
-        if (delivery !== state.deliveryState || ledger !== state.reservations || uncertain.size || hasUnsettledParentAlerts(alerts) ||
+        const retired = retireFailedSwarmWorkers(state, endedWorkers, nowMs);
+        if (retired || delivery !== state.deliveryState || ledger !== state.reservations || uncertain.size || hasUnsettledParentAlerts(alerts) ||
             (rootClosed && hasPendingSwarmRuntimeWork(state))) {
           const saved = await this.store.saveState(state, {
-            ...alerts,
+            ...alerts, ...retired,
             ...(state.capacityDeferrals && { capacityDeferrals: state.capacityDeferrals.filter(item =>
               !rootClosed && !closed.has(item.deliveryKey)) }),
             ...(state.criticalAlerts && { criticalAlerts: state.criticalAlerts.filter(alert =>
