@@ -239,6 +239,7 @@ interface QueuedMessage extends SwarmQueuedWithdrawal {
   rootId: string;
   recipientId: string;
   deliveryKey: string;
+  authorizations?: Authorizations;
   withdrawing?: Promise<void>;
   retry?: TimerHandle;
   retries: number;
@@ -310,6 +311,37 @@ export function residentExit({ claimId, kind }: Pick<SwarmParentAlertRecord, "cl
   return !!claimId && exitKinds.some(item => item === kind);
 }
 
+function staleBlockerBatch(root: SwarmDoorbellRoot, message: QueuedMessage) {
+  const { recipientId, deliveryKey, throughSeq } = message;
+  const cursor = root.deliveryState?.[deliveryKey];
+  if (cursor && message.authorizations?.length) {
+    const target = { root, cursor, key: deliveryKey };
+    return message.authorizations.every(item => item.seq <= cursor.lastReadSeq || staleGrant(target, item));
+  }
+  // Restored receipts lack the frozen grants. Only withdraw if the journal accounts for
+  // the entire accepted batch. A missing prefix or a mixed wake can still need attention.
+  const journal = readSwarmJournal(root);
+  const receipt = journal.events.findLast(event => event.kind === "peer_wake" && event.deliveryStatus === "queued" &&
+    event.targetAgentId === recipientId && event.throughSeq === throughSeq);
+  if (!receipt?.fromSeq || !receipt.count || receipt.fromSeq <= journal.evictedThroughSeq) return false;
+  const { fromSeq, count } = receipt;
+  let blockers = 0;
+  for (const event of journal.events) {
+    if (event.seq < fromSeq || event.seq > throughSeq) continue;
+    if (event.kind === "message_posted") {
+      const post = root.board.messages.find(row => row.messageId === event.messageId);
+      if (!post || (post.kind === "mention" && post.toAgentIds.includes(recipientId))) return false;
+    }
+    if (event.kind === "status_changed" && event.toStatus === "done") return false;
+    if (event.kind !== "peer_wake" || event.deliveryStatus !== "deferred" || event.targetAgentId !== recipientId) continue;
+    if (event.summary !== "TASK_BLOCKED" || !staleTaskWake(root.board, { ...event, escalation: "TASK_BLOCKED" }, "blocker")) {
+      return false;
+    }
+    blockers++;
+  }
+  return blockers === count;
+}
+
 function staleQueuedMessage(root: SwarmDoorbellRoot, message: QueuedMessage, alert?: SwarmParentAlertRecord) {
   const { board } = root;
   const parts = JSON.parse(message.deliveryKey);
@@ -318,9 +350,6 @@ function staleQueuedMessage(root: SwarmDoorbellRoot, message: QueuedMessage, ale
   if (alert && residentExit(alert)) return !currentParentAlert(root, alert);
   if (!message.carriesOverflow && (root.deliveryState?.[message.deliveryKey]?.lastReadSeq ?? 0) >=
       (alert?.throughSeq ?? message.throughSeq)) return true;
-  const event = root.journal?.events.find(event => event.seq === message.throughSeq);
-  if (event?.kind === "peer_wake" && event.summary === "TASK_BLOCKED" && event.targetAgentId === message.recipientId &&
-      staleTaskWake(board, { ...event, escalation: "TASK_BLOCKED" }, "blocker")) return true;
   // A cold close may have the local snapshot before the first verified directory.
   if (message.recipientId !== message.rootId && root.members.length) {
     const recipient = memberFor(root, message.recipientId);
@@ -332,6 +361,11 @@ function staleQueuedMessage(root: SwarmDoorbellRoot, message: QueuedMessage, ale
     return !currentParentAlert(root, alert);
   }
   if (alert && pendingParentAlert(alert) && staleParentReceipt(root, alert)) return true;
+  const event = root.journal?.events.find(event => event.seq === message.throughSeq);
+  if (event?.kind === "peer_wake" && event.summary === "TASK_BLOCKED" && event.targetAgentId === message.recipientId &&
+      staleTaskWake(board, { ...event, escalation: "TASK_BLOCKED" }, "blocker")) {
+    return alert ? !message.carriesOverflow : staleBlockerBatch(root, message);
+  }
   return message.tasks.some(scope => {
     const task = board.tasks.find(item => item.taskId === scope.taskId);
     if (!task || task.attempt !== scope.attempt || task.dropped || task.cancelRequested || task.awaitingRedispatch) return true;
@@ -1385,7 +1419,7 @@ function frozenReceipt(cursor: SwarmDeliveryState): WakeDetails | undefined {
   return { fromSeq, throughSeq, count, reason, taskId, attempt, authorizations };
 }
 
-function staleGrant(target: Target, item: Authorizations[number]) {
+function staleGrant(target: Pick<Target, "root" | "cursor" | "key">, item: Authorizations[number]) {
   const { root, cursor, key } = target;
   if (item.reason === "completion") {
     return staleIntent(root, { ...item, deliveryKey: key, fromSeq: item.seq, throughSeq: item.seq,
@@ -1491,7 +1525,7 @@ export class SwarmDoorbell {
     this.now = deps.now ?? Date.now;
   }
 
-  private trackQueued(lane: Lane, messageId: string, throughSeq: number, tasks: QueuedTask[], alert?: SwarmParentAlertRecord) {
+  private trackQueued(lane: Lane, messageId: string, throughSeq: number, tasks: QueuedTask[], source: SwarmParentAlertRecord | WakeDetails) {
     if (!this.deps.withdrawAgentMessage || !lane.key || this.queued.has(messageId)) return;
     if (this.queued.size >= MAX_QUEUED_MESSAGES) {
       const oldest = this.queued.values().next().value;
@@ -1499,7 +1533,7 @@ export class SwarmDoorbell {
     }
     this.queued.set(messageId, {
       rootId: lane.rootId, recipientId: lane.agentId, deliveryKey: lane.key, messageId,
-      carriesOverflow: alert && carriesOverflow(alert),
+      ...("kind" in source ? { carriesOverflow: carriesOverflow(source) } : { authorizations: source.authorizations }),
       tasks, throughSeq, enqueuedAtMs: this.now(), retries: 0, stale: this.disposed || lane.canceled,
     });
   }
@@ -2468,7 +2502,7 @@ export class SwarmDoorbell {
       this.active.has(agentId) || this.isStopped(agentId) || latest?.canWakeAgent?.(agentId) === false);
     const scopes = current && this.deps.withdrawAgentMessage && this.batchTasks(current, flight.batch);
     // A close hook can run inside send. It can mark the ID stale, but withdrawal waits for settlement.
-    if (!intercepted) this.trackQueued(lane, flight.messageId, flight.batch.throughSeq, scopes ?? []);
+    if (!intercepted) this.trackQueued(lane, flight.messageId, flight.batch.throughSeq, scopes ?? [], flight.batch);
     if (!intercepted && !accepted) {
       this.sending.add(flight.messageId);
       try {
@@ -2928,7 +2962,7 @@ export class SwarmDoorbell {
       const throughSeq = cursor.inFlightThroughSeq!;
       const details = batch ?? frozenReceipt(cursor) ?? { fromSeq: intents[0]?.fromSeq ?? throughSeq, count: intents.length,
         reason: intents[0]?.wakeReason ?? "mention", throughSeq };
-      this.trackQueued(lane, cursor.inFlightMessageId, throughSeq, this.batchTasks(target, details));
+      this.trackQueued(lane, cursor.inFlightMessageId, throughSeq, this.batchTasks(target, details), details);
       await this.settle(lane, target, { ...details, throughSeq });
       return;
     }

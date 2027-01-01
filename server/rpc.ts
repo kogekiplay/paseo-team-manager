@@ -24,7 +24,7 @@ import {
   type WorkspaceTeamStateInput, type WorkspaceTeamStateOutput, getMemberQueuesRpc, type MemberQueuesInput, type MemberQueuesOutput,
   WorkspaceSwarmAgentTitleSchema, type WorkspaceSwarmAgentTitle, type WorkspaceSwarmBoardSummary, getSwarmRuntimeStatusRpc,
   swarmRuntimeStatusSubscription,
-  SWARM_DASHBOARD_PROJECTION_VERSION, SWARM_POOL_PROJECTION_VERSION, SwarmPoolProjectionVersionSchema, swarmDirectoryUpdatesSubscription,
+  SWARM_DASHBOARD_PROJECTION_VERSION, SWARM_POOL_PROJECTION_VERSION, swarmDirectoryUpdatesSubscription,
   type SwarmDirectoryUpdatesInput, type SwarmDirectoryUpdatesEvent, type SwarmDashboardProjectionV1,
   type PreviewCommanderPromptInput, type PreviewCommanderPromptOutput,
   type RosterCallDetailInput, type RosterCallDetailOutput,
@@ -301,7 +301,7 @@ type TitleHandle = ReturnType<PaseoApi["agents"]["ref"]> & {
 const MAX_SWARM_AGENT_TITLES = 256;
 const CACHED_TITLE_BUDGET_MS = 30;
 
-// Before projection negotiation the client strictly decodes the original message shape.
+// Even clients with pool projection v1 strictly decode the original messages until they opt into review rulings.
 function legacySwarmMessages(messages: WorkspaceSwarmBoardSummary["recentMessages"]) {
   return messages.map(({ revision, ruling, ...message }) => message);
 }
@@ -1361,7 +1361,9 @@ export function registerTeamRpcs(
     await cache.waitReady();
     return handleMemberQueues(input, paseo, homeDir, liveQueueSettings(cache), swarmRuntime);
   });
-  server.handle(getSwarmBoardDetailRpc, async ({ workspaceId, rootCommanderId, dashboardVersion, poolProjectionVersion }, { paseo }) => {
+  server.handle(getSwarmBoardDetailRpc, async (input, { paseo }) => {
+    let { rootCommanderId } = input;
+    const { workspaceId, dashboardVersion, poolProjectionVersion, includeReviewRulings } = input;
     observePaseo(paseo);
     const missing = { found: false, ok: false, board: null, error: "swarm-board-unavailable" } as const;
     try {
@@ -1391,7 +1393,7 @@ export function registerTeamRpcs(
       if (!snapshot || (snapshot.state ? snapshot.state.serverId : snapshot.serverId) !== serverId) return missing;
       const { summary: projected, dashboard } = snapshot.state
         ? projectSwarmBoardSnapshot(snapshot, poolProjectionVersion) : snapshot;
-      const summary = projected && poolProjectionVersion !== SWARM_POOL_PROJECTION_VERSION
+      const summary = projected && includeReviewRulings !== true
         ? { ...projected, recentMessages: legacySwarmMessages(projected.recentMessages) } : projected;
       if (dashboardVersion === 1 && !dashboard) return missing;
       const commitTitles = await swarmAgentTitles(paseo, swarmRuntime, serverId, rootCommanderId,
@@ -1564,11 +1566,7 @@ export function registerTeamRpcs(
     ok: false, runId: null, generation: 0, revision: 0, eventSeq: 0, evictedThroughSeq: 0, events: [],
     nextAfterSeq: 0, hasMore: false, needsResync: true, error: "swarm-board-unavailable",
   };
-  const eventsRpc = {
-    ...getSwarmEventsRpc,
-    input: getSwarmEventsRpc.input.safeExtend({ poolProjectionVersion: SwarmPoolProjectionVersionSchema.optional() }),
-  };
-  server.handle(eventsRpc, async (input, { paseo }): Promise<SwarmEventsOutput> => {
+  server.handle(getSwarmEventsRpc, async (input, { paseo }): Promise<SwarmEventsOutput> => {
     observePaseo(paseo);
     await cache.waitReady();
     const page = await swarmRuntime?.eventPage(paseo, input, swarmRuntime.signal).catch(() => null);
@@ -1631,7 +1629,7 @@ export function registerTeamRpcs(
         swarmServerId(paseo, rootCommanderId) !== board.serverId) return missing;
     const { dashboard, ...delta } = changes;
     return { ...delta, ...commitTitles(), agentTitlesAuthoritative: false,
-      ...(delta.recentMessages && input.poolProjectionVersion !== SWARM_POOL_PROJECTION_VERSION &&
+      ...(delta.recentMessages && input.includeReviewRulings !== true &&
         { recentMessages: legacySwarmMessages(delta.recentMessages) }),
       ...(input.dashboardVersion && dashboard && { dashboard }) };
   });

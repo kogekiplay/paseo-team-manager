@@ -874,10 +874,14 @@ export const swarmUpdatesEventSchema = z.strictObject({
     ctx.addIssue({ code: "custom", path: ["rootCommanderId"], message: "Only an empty workspace sync can omit the Root." });
   }
 });
+const swarmReadProjectionFields = {
+  poolProjectionVersion: SwarmPoolProjectionVersionSchema.optional(),
+  includeReviewRulings: z.boolean().optional(),
+};
 export const swarmBoardDetailInputSchema = z.strictObject({
   ...swarmUpdatesInputSchema.shape,
   dashboardVersion: SwarmDashboardProjectionVersionSchema.optional(),
-  poolProjectionVersion: SwarmPoolProjectionVersionSchema.optional(),
+  ...swarmReadProjectionFields,
 });
 function matchesDashboardSnapshot(
   dashboard: SwarmDashboardProjectionV1,
@@ -908,14 +912,14 @@ const pageFields = {
   eventSeq: swarmCount, events: z.array(SwarmEventSchema).max(MAX_SWARM_EVENT_PAGE),
   nextAfterSeq: swarmCount, hasMore: z.boolean(), needsResync: z.boolean(), error: rpcError,
 };
-export const swarmEventsInputSchema = SwarmEventQuerySchema.safeExtend(runScope);
+export const swarmEventsInputSchema = SwarmEventQuerySchema.safeExtend({ ...runScope, ...swarmReadProjectionFields });
 export const swarmEventsOutputSchema = z.strictObject({
   ...pageFields, evictedThroughSeq: swarmCount, nextBeforeSeq: z.int().positive().nullable(),
 });
 export const swarmChangesInputSchema = z.strictObject({
   ...runScope, afterSeq: swarmCount, limit: z.int().min(1).max(MAX_SWARM_EVENT_PAGE).default(DEFAULT_SWARM_EVENT_PAGE),
   dashboardVersion: SwarmDashboardProjectionVersionSchema.optional(),
-  poolProjectionVersion: SwarmPoolProjectionVersionSchema.optional(),
+  ...swarmReadProjectionFields,
 });
 export const swarmChangesOutputSchema = z.strictObject({
   ...collaborationFields,

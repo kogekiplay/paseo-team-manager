@@ -506,17 +506,17 @@ function publicBriefSummary(brief: SwarmBrief) {
   };
 }
 
-function isLegacySwarmEvent({ kind }: SwarmEvent) {
-  return kind !== "worker_changed" && kind !== "participant_changed" && kind !== "pool_changed" && kind !== "finding_ruled";
-}
-
-function projectedEventPage(state: SwarmRootRuntimeState, query: SwarmEventQuery, poolRequested: boolean) {
+function projectedEventPage(
+  state: SwarmRootRuntimeState, query: SwarmEventQuery, poolRequested: boolean, includeReviewRulings?: boolean,
+) {
   // Keep journal positions in the original sequence space. Hidden rows never consume a page slot.
-  const page = readSwarmEvents(state, query, poolRequested ? undefined : isLegacySwarmEvent);
-  if (poolRequested) return page;
+  const page = readSwarmEvents(state, query, ({ kind }) => {
+    if (kind === "finding_ruled") return includeReviewRulings === true;
+    return poolRequested || (kind !== "worker_changed" && kind !== "participant_changed" && kind !== "pool_changed");
+  });
   return {
     ...page,
-    events: page.events.map(({ claimId, workerId, slotId, ...event }) => event),
+    events: poolRequested ? page.events : page.events.map(({ claimId, workerId, slotId, ...event }) => event),
     nextAfterSeq: page.hasMore ? page.nextAfterSeq : page.eventSeq,
   };
 }
@@ -7824,9 +7824,9 @@ export class SwarmRuntimeService {
   }
 
   async eventPage(
-    paseo: HostPaseoApi, input: SwarmEventsInput & Pick<SwarmChangesInput, "poolProjectionVersion">, signal?: AbortSignal,
+    paseo: HostPaseoApi, input: SwarmEventsInput, signal?: AbortSignal,
   ) {
-    const { rootCommanderId, workspaceId, runId, generation, poolProjectionVersion, ...query } = input;
+    const { rootCommanderId, workspaceId, runId, generation, poolProjectionVersion, includeReviewRulings, ...query } = input;
     const options = { signal, workspaceId, allowClosedRootRead: true };
     const context = await this.discover(paseo, { id: rootCommanderId }, options);
     if (!context.ok || context.rootCommanderId !== rootCommanderId || context.member.depth !== 0) return null;
@@ -7834,7 +7834,7 @@ export class SwarmRuntimeService {
     if (!state || state.corrupted || !matchesRun(state, input)) return null;
     if (!await this.isCurrentCommander(paseo, context, options) || !this.isReady() || signal?.aborted) return null;
     if (context.root.status === "closed" && !this.enabled() && state.board.status !== "draining") return null;
-    return projectedEventPage(state, query, poolProjectionVersion === SWARM_POOL_PROJECTION_VERSION);
+    return projectedEventPage(state, query, poolProjectionVersion === SWARM_POOL_PROJECTION_VERSION, includeReviewRulings);
   }
 
   async changes(
@@ -7850,7 +7850,7 @@ export class SwarmRuntimeService {
     if (!snapshot?.state || snapshot.state.corrupted || !matchesRun(snapshot.state, input)) return null;
     const { summary, dashboard, pool } = projectSwarmBoardSnapshot(snapshot, poolProjectionVersion);
     onAgents?.(snapshot.titleDirectory, snapshot.state.serverId, summary);
-    const { nextBeforeSeq, ...page } = projectedEventPage(snapshot.state, { afterSeq, limit }, poolRequested);
+    const { nextBeforeSeq, ...page } = projectedEventPage(snapshot.state, { afterSeq, limit }, poolRequested, input.includeReviewRulings);
     const { sections, ids } = changedFields(page.events);
     const includeMessages = page.events.some(event =>
       event.kind === "message_posted" || event.kind === "contract_updated" || event.kind === "finding_ruled");
