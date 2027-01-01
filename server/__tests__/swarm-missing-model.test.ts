@@ -191,8 +191,8 @@ test("a mixed plan lists each missing role once, including collaborative slots a
   assert.equal(env.refreshes, 1);
 });
 
-async function queued(t: TestContext, roles: string[]) {
-  const f = await fixture(t);
+async function queued(t: TestContext, roles: string[], existing?: Awaited<ReturnType<typeof fixture>>) {
+  const f = existing ?? await fixture(t);
   const { env, runtime, root, paseo } = f;
   env.models.push(model);
   const scheduler = runtime["scheduler"](paseo, "local");
@@ -481,8 +481,13 @@ test("a cold worker deficit without any alert schedules the queue and keeps it p
 });
 
 test("a persistent worker deficit wakes once across repeated reads and unrelated progress revisions", async t => {
-  const { f, scheduler } = await queued(t, ["backend"]);
+  const f = await fixture(t);
+  const scheduler = f.runtime["scheduler"](f.paseo, "local");
+  // Enqueue restarts the watchdog, which can observe the deficit before the first read.
   const dirty = t.mock.method(scheduler, "markDirty", () => {});
+  await queued(t, ["backend"], f);
+  await f.runtime["watchdog"].flush();
+  assert.equal(dirty.mock.callCount(), 1);
   const state = f.state()!;
   for (const change of [0, 0, 1, 2]) {
     f.runtime["wakeIdleWorkers"](f.paseo, {
