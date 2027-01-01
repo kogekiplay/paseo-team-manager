@@ -37,6 +37,7 @@ import type * as SwarmEventDrawerModule from "../swarm-event-drawer.tsx";
 import type * as SwarmPanelSectionModule from "../swarm-panel-section.tsx";
 import type * as TeamPanelModule from "../team-panel.tsx";
 import { createUseTranslation, readTexts } from "./helpers/app.ts";
+import { createClock } from "./helpers/clock.ts";
 import {
   act,
   collectNodesByPredicate,
@@ -499,7 +500,8 @@ describe("v0.24.0 Review Ruling UI: Dashboard Overview rulings panel & Board inl
       input: SwarmPoolDecideInput,
     ) => Promise<SwarmPoolDecideOutput>;
   }) {
-    const renderer = createRenderer();
+    const clock = createClock();
+    const renderer = createRenderer(clock.globals);
     Object.assign(renderer.sdk, {
       useTranslation: createUseTranslation(options.locale ?? "zh-CN"),
     });
@@ -537,6 +539,22 @@ describe("v0.24.0 Review Ruling UI: Dashboard Overview rulings panel & Board inl
       board: options.board,
       events: [...(options.events ?? [])],
     };
+    const updateListeners = new Set<
+      (event: {
+        readonly rootCommanderId: string | null;
+        readonly runId: string | null;
+        readonly generation: number;
+        readonly revision: number;
+        readonly eventSeq?: number;
+        readonly status: WorkspaceSwarmBoardSummary["status"] | null;
+        readonly reason: "board" | "capacity" | "watchdog" | "sync";
+        readonly warningCount: number;
+        readonly errorCount: number;
+        readonly totalAvailableSlots: number;
+        readonly totalReserved: number;
+        readonly updatedAtMs: number;
+      }) => void
+    >();
     const page = () => ({
       ok: true,
       runId: server.board.runId,
@@ -588,8 +606,15 @@ describe("v0.24.0 Review Ruling UI: Dashboard Overview rulings panel & Board inl
           ? options.decideHandler(input)
           : { ok: true, mode: "applied" };
       },
-      subscribeUpdates: () =>
-        Object.assign(() => {}, { ready: Promise.resolve() }),
+      subscribeUpdates: (_input, onEvent) => {
+        updateListeners.add(onEvent);
+        return Object.assign(
+          () => {
+            updateListeners.delete(onEvent);
+          },
+          { ready: Promise.resolve() },
+        );
+      },
       subscribeDirectoryUpdates: () =>
         Object.assign(() => {}, { ready: Promise.resolve() }),
     };
@@ -638,6 +663,39 @@ describe("v0.24.0 Review Ruling UI: Dashboard Overview rulings panel & Board inl
         const node = findNodeByTestId(view.tree, testID);
         assert.ok(node, `Expected TextInput "${testID}"`);
         await settle(() => typeInput(node, value));
+        await flush();
+      },
+      async pushConcurrentBoardUpdate(
+        nextBoard: WorkspaceSwarmBoardSummary,
+        newEvents: readonly SwarmEvent[] = [],
+      ) {
+        server.board = nextBoard;
+        if (newEvents.length > 0) {
+          server.events = [...server.events, ...newEvents];
+        }
+        act(() => {
+          for (const listener of updateListeners) {
+            listener({
+              rootCommanderId: "cmd-1",
+              runId: nextBoard.runId,
+              generation: nextBoard.generation,
+              revision: nextBoard.revision,
+              eventSeq: nextBoard.eventSeq ?? nextBoard.revision,
+              status: nextBoard.status,
+              reason: "board",
+              warningCount: 0,
+              errorCount: 0,
+              totalAvailableSlots: 6,
+              totalReserved: 0,
+              updatedAtMs: 1_700_000_090_000,
+            });
+          }
+        });
+        // Advance past the 350ms update coalescer inside act() so getChanges runs cleanly.
+        for (let round = 0; round < 6; round += 1) {
+          await settle();
+          act(() => clock.advance(100));
+        }
         await flush();
       },
     };
@@ -960,6 +1018,121 @@ describe("v0.24.0 Review Ruling UI: Dashboard Overview rulings panel & Board inl
     assert.equal(drainingUi.has("board-ruling-accept-message-4"), false);
     assert.equal(drainingUi.has("board-ruling-change-message-5"), false);
   });
+
+  it("regression (b): freezes expectedVersion when opening PoolReviewRulings and SwarmMessageCard forms so concurrent updates trigger CAS instead of silent overwrite", async () => {
+    const initialMsg = makeMessage({
+      messageId: "message-4",
+      revision: 4,
+      kind: "blocker",
+      fromAgentId: "agent-reviewer",
+      fromRoleId: "reviewer",
+      taskId: "task-api",
+      body: "Retry lock leak on rollback",
+    });
+    const concurrentlyRuledMsg = makeMessage({
+      ...initialMsg,
+      ruling: {
+        decision: "rejected",
+        reason: "Other commander already ruled",
+        decidedByAgentId: "cmd-1",
+        decidedByRoleId: "commander",
+        decidedAtMs: 1_700_000_050_000,
+        revision: 12,
+      },
+    });
+
+    // 1. Overview PoolReviewRulings: form opened on rev 4, concurrent ruling advances to rev 12
+    const overviewUi = await mountDashboard({
+      board: makeBoard({
+        ...makePool(),
+        revision: 10,
+        eventSeq: 10,
+        recentMessages: [initialMsg],
+      }),
+      tab: "overview",
+      decideHandler: async (input) =>
+        input.expectedVersion === 4
+          ? { ok: false, mode: "rejected", code: "VERSION_CONFLICT" }
+          : { ok: true, mode: "applied" },
+    });
+
+    await overviewUi.press("swarm-overview-pool-rulings");
+    await overviewUi.press("swarm-pool-ruling-accept-message-4");
+    await overviewUi.type(
+      "swarm-pool-ruling-reason-message-4",
+      "Accept based on rev 4 snapshot",
+    );
+
+    // Concurrent ruling arrives (4 -> 12) while form is still open
+    await overviewUi.pushConcurrentBoardUpdate(
+      makeBoard({
+        ...makePool(),
+        revision: 12,
+        eventSeq: 12,
+        recentMessages: [concurrentlyRuledMsg],
+      }),
+      [makeFindingRuledEvent(12, "REJECTED", { messageId: "message-4" })],
+    );
+    assert.equal(overviewUi.has("swarm-pool-ruling-form-message-4"), true);
+
+    // Submitting original draft MUST send frozen expectedVersion=4 (not 12)
+    await overviewUi.press("swarm-pool-ruling-confirm-message-4");
+    assert.equal(overviewUi.sent.decide.length, 1);
+    assert.equal(overviewUi.sent.decide[0]!.expectedVersion, 4);
+    assert.equal(overviewUi.sent.decide[0]!.decision, "accept_finding");
+    assert.equal(overviewUi.has("swarm-overview-pool-notice"), true);
+
+    // Cancelling and re-opening now snapshots the latest ruling.revision=12
+    await overviewUi.press("swarm-pool-ruling-cancel-message-4");
+    await overviewUi.press("swarm-pool-ruling-change-message-4");
+    await overviewUi.type(
+      "swarm-pool-ruling-reason-message-4",
+      "Override after reviewing rev 12",
+    );
+    await overviewUi.press("swarm-pool-ruling-confirm-message-4");
+    assert.equal(overviewUi.sent.decide.length, 2);
+    assert.equal(overviewUi.sent.decide[1]!.expectedVersion, 12);
+
+    // 2. Board SwarmMessageCard: form opened on rev 4, concurrent ruling advances to rev 12
+    const boardUi = await mountDashboard({
+      workspaceState: {
+        poolProjectionVersion: undefined,
+        reviewRulingsSupported: true,
+      },
+      board: makeBoard({
+        revision: 10,
+        eventSeq: 10,
+        recentMessages: [initialMsg],
+      }),
+      tab: "board",
+      decideHandler: async (input) =>
+        input.expectedVersion === 4
+          ? { ok: false, mode: "rejected", code: "VERSION_CONFLICT" }
+          : { ok: true, mode: "applied" },
+    });
+
+    await boardUi.press("board-ruling-reject-message-4");
+    await boardUi.type(
+      "board-ruling-input-message-4",
+      "Reject based on rev 4 snapshot",
+    );
+
+    await boardUi.pushConcurrentBoardUpdate(
+      makeBoard({
+        revision: 12,
+        eventSeq: 12,
+        recentMessages: [concurrentlyRuledMsg],
+      }),
+      [makeFindingRuledEvent(12, "REJECTED", { messageId: "message-4" })],
+    );
+    assert.equal(boardUi.has("board-ruling-form-message-4"), true);
+
+    await boardUi.press("board-ruling-submit-message-4");
+    assert.equal(boardUi.sent.decide.length, 1);
+    assert.equal(boardUi.sent.decide[0]!.expectedVersion, 4);
+    assert.equal(boardUi.sent.decide[0]!.decision, "reject_finding");
+    assert.equal(boardUi.has("swarm-message-board-ruling-notice"), true);
+  });
 });
 
 describe("v0.24.0 Review Ruling UI: finding_ruled activity stream & sidebar panel", () => {
@@ -985,7 +1158,8 @@ describe("v0.24.0 Review Ruling UI: finding_ruled activity stream & sidebar pane
     ];
 
     for (const locale of ["zh-CN", "en"] as const) {
-      const renderer = createRenderer();
+      const clock = createClock();
+    const renderer = createRenderer(clock.globals);
       Object.assign(renderer.sdk, {
         useTranslation: createUseTranslation(locale),
       });
@@ -1049,6 +1223,341 @@ describe("v0.24.0 Review Ruling UI: finding_ruled activity stream & sidebar pane
       });
       assert.ok(rejectedBadges.length >= 1, "REJECTED event should use orange statusWarning tone");
 
+      view.unmount();
+    }
+  });
+
+  it("regression (a): does not leak latest override ruling.reason onto historical finding_ruled events of the same finding", () => {
+    const theme = createTestTheme();
+    // message-4 was accepted at rev 6, then overridden to rejected at rev 12.
+    const latestReason = "Reverted after load test regression";
+    const messages: WorkspaceSwarmMessageSummary[] = [
+      makeMessage({
+        messageId: "message-4",
+        revision: 4,
+        ruling: {
+          decision: "rejected",
+          reason: latestReason,
+          decidedByAgentId: "cmd-1",
+          decidedByRoleId: "commander",
+          decidedAtMs: 1_700_000_050_000,
+          revision: 12,
+        },
+      }),
+    ];
+    const events: SwarmEvent[] = [
+      makeFindingRuledEvent(6, "ACCEPTED", {
+        revision: 6,
+        messageId: "message-4",
+      }),
+      makeFindingRuledEvent(12, "REJECTED", {
+        revision: 12,
+        messageId: "message-4",
+      }),
+    ];
+
+    for (const locale of ["zh-CN", "en"] as const) {
+      const clock = createClock();
+    const renderer = createRenderer(clock.globals);
+      Object.assign(renderer.sdk, {
+        useTranslation: createUseTranslation(locale),
+      });
+      const { SwarmEventFeed } =
+        renderer.load<typeof SwarmEventDrawerModule>("swarm-event-drawer.tsx");
+      const view = renderer.mount(SwarmEventFeed, {
+        events,
+        recentMessages: messages,
+        totalEventCount: events.length,
+        filter: { taskId: null, kind: null },
+        evictedThroughSeq: 0,
+        needsResync: false,
+        hasMoreOlder: false,
+        loadingOlder: false,
+        theme: theme as never,
+        embedded: true,
+        onChangeFilter() {},
+        onLoadOlder() {},
+        onResync() {},
+      });
+
+      const historicalAccepted = findNodeByTestId(view.tree, "swarm-event-item-6");
+      const latestRejected = findNodeByTestId(view.tree, "swarm-event-item-12");
+      assert.ok(historicalAccepted);
+      assert.ok(latestRejected);
+
+      const historicalText = readTexts(historicalAccepted).join(" ");
+      const latestText = readTexts(latestRejected).join(" ");
+
+      // Historical ACCEPTED event must NOT show the newer override rejection reason.
+      assert.equal(historicalText.includes(latestReason), false);
+      // Latest REJECTED event matches ruling.revision === 12 and MUST show its reason.
+      assert.equal(latestText.includes(latestReason), true);
+      if (locale === "zh-CN") {
+        assert.match(historicalText, /已采纳审查意见 #4/);
+        assert.match(latestText, /已驳回审查意见 #4：Reverted after load test regression/);
+      } else {
+        assert.match(historicalText, /Accepted review finding #4/);
+        assert.match(latestText, /Rejected review finding #4: Reverted after load test regression/);
+      }
+
+      view.unmount();
+    }
+  });
+
+  it("regression (c): hydrates sidebar ruling capsules on first Feed open without manual refresh, and avoids extra detail RPCs on unsupported or finding-free boards", async () => {
+    const strippedBoard = makeBoard({
+      revision: 6,
+      eventSeq: 6,
+      snapshotUpdatedAtMs: 1_700_000_060_000,
+      recentMessages: [
+        // workspace_state strips revision and ruling per contract v3
+        makeMessage({
+          messageId: "message-4",
+          kind: "blocker",
+        }),
+      ],
+    });
+    const hydratedBoard = makeBoard({
+      revision: 6,
+      eventSeq: 6,
+      snapshotUpdatedAtMs: 1_700_000_060_000,
+      recentMessages: [
+        makeMessage({
+          messageId: "message-4",
+          revision: 4,
+          kind: "blocker",
+          ruling: {
+            decision: "accepted",
+            reason: "Confirmed fix",
+            decidedByAgentId: "cmd-1",
+            decidedByRoleId: "commander",
+            decidedAtMs: 1_700_000_055_000,
+            revision: 6,
+          },
+        }),
+      ],
+    });
+    const mentionOnlyBoard = makeBoard({
+      revision: 6,
+      eventSeq: 6,
+      recentMessages: [
+        makeMessage({
+          messageId: "message-5",
+          kind: "mention",
+          body: "Ping teammate",
+        }),
+      ],
+    });
+
+    // 1. Standalone SwarmPanelSection: supported + unhydrated blocker -> auto-hydrates on first Feed open (no manual refresh)
+    {
+      const detailInputs: SwarmBoardDetailInput[] = [];
+      const { renderer, samples } = sampleWorkspace();
+      Object.assign(renderer.sdk, {
+        useTranslation: createUseTranslation("zh-CN"),
+      });
+      renderer.state.rpcHandler = async (def, input) => {
+        if (def === getSwarmBoardDetailRpc) {
+          detailInputs.push(input as SwarmBoardDetailInput);
+          swarmBoardDetailInputSchema.parse(input);
+          return { ok: true, found: true, board: hydratedBoard };
+        }
+        if (def === getSwarmEventsRpc) {
+          return {
+            ok: true,
+            runId: strippedBoard.runId,
+            generation: strippedBoard.generation,
+            revision: strippedBoard.revision,
+            eventSeq: strippedBoard.eventSeq ?? 0,
+            evictedThroughSeq: 0,
+            events: [],
+            hasMore: false,
+            nextAfterSeq: strippedBoard.eventSeq ?? 0,
+            nextBeforeSeq: null,
+            needsResync: false,
+          };
+        }
+        return {};
+      };
+
+      const { SwarmPanelSection } =
+        renderer.load<typeof SwarmPanelSectionModule>("swarm-panel-section.tsx");
+      const [, sampleProps] = samples.SwarmPanelSection;
+      const view = renderer.mount(SwarmPanelSection, {
+        ...sampleProps,
+        board: strippedBoard,
+        rootCommanderId: "cmd-1",
+        reviewRulingsSupported: true,
+      } as unknown as SwarmPanelSectionModule.SwarmPanelSectionProps);
+      for (let i = 0; i < 4; i += 1) await settle();
+
+      // Still on Tree subtab -> 0 detail calls yet
+      assert.equal(detailInputs.length, 0);
+
+      // Open Feed subtab for the first time (no manual Refresh click!)
+      const feedTab = collectNodesByPredicate(
+        view.tree,
+        (node) =>
+          node.type === "Pressable" && /动态|Feed/i.test(textContent(node)),
+      )[0];
+      assert.ok(feedTab);
+      await settle(() => press(feedTab));
+      for (let i = 0; i < 6; i += 1) await settle();
+
+      assert.equal(detailInputs.length, 1);
+      assert.equal(detailInputs[0]!.includeReviewRulings, true);
+      const capsule = findNodeByTestId(view.tree, "swarm-feed-ruling-message-4");
+      assert.ok(capsule, "Ruling capsule must appear on first Feed open without manual refresh");
+      assert.equal(textContent(capsule), "已采纳");
+      view.unmount();
+    }
+
+    // 2. Unsupported legacy server OR board without blocker/finding -> 0 extra detail requests on Feed open
+    for (const [reviewRulingsSupported, board] of [
+      [false, strippedBoard],
+      [true, mentionOnlyBoard],
+    ] as const) {
+      const detailInputs: SwarmBoardDetailInput[] = [];
+      const { renderer, samples } = sampleWorkspace();
+      Object.assign(renderer.sdk, {
+        useTranslation: createUseTranslation("zh-CN"),
+      });
+      renderer.state.rpcHandler = async (def, input) => {
+        if (def === getSwarmBoardDetailRpc) {
+          detailInputs.push(input as SwarmBoardDetailInput);
+          return { ok: true, found: true, board: hydratedBoard };
+        }
+        if (def === getSwarmEventsRpc) {
+          return {
+            ok: true,
+            runId: board.runId,
+            generation: board.generation,
+            revision: board.revision,
+            eventSeq: board.eventSeq ?? 0,
+            evictedThroughSeq: 0,
+            events: [],
+            hasMore: false,
+            nextAfterSeq: board.eventSeq ?? 0,
+            nextBeforeSeq: null,
+            needsResync: false,
+          };
+        }
+        return {};
+      };
+
+      const { SwarmPanelSection } =
+        renderer.load<typeof SwarmPanelSectionModule>("swarm-panel-section.tsx");
+      const [, sampleProps] = samples.SwarmPanelSection;
+      const view = renderer.mount(SwarmPanelSection, {
+        ...sampleProps,
+        board,
+        rootCommanderId: "cmd-1",
+        reviewRulingsSupported,
+      } as unknown as SwarmPanelSectionModule.SwarmPanelSectionProps);
+      for (let i = 0; i < 4; i += 1) await settle();
+
+      const feedTab = collectNodesByPredicate(
+        view.tree,
+        (node) =>
+          node.type === "Pressable" && /动态|Feed/i.test(textContent(node)),
+      )[0];
+      assert.ok(feedTab);
+      await settle(() => press(feedTab));
+      for (let i = 0; i < 4; i += 1) await settle();
+
+      assert.equal(detailInputs.length, 0);
+      view.unmount();
+    }
+
+    // 3. TeamWorkspacePanel: auto-fetched hydrated detailBoard is preserved and forwarded so first Feed open renders capsule with 0 duplicate detail calls
+    {
+      const detailInputs: SwarmBoardDetailInput[] = [];
+      const { renderer, samples } = sampleWorkspace();
+      Object.assign(renderer.sdk, {
+        useTranslation: createUseTranslation("zh-CN"),
+      });
+      const baseHandler = renderer.state.rpcHandler;
+      renderer.state.rpcHandler = async (def, input) => {
+        if (def === getSwarmBoardDetailRpc) {
+          detailInputs.push(input as SwarmBoardDetailInput);
+          swarmBoardDetailInputSchema.parse(input);
+          return {
+            ok: true,
+            found: true,
+            board: {
+              ...hydratedBoard,
+              ...makePool(),
+              recentMessages: [
+                makeMessage({
+                  messageId: "message-4",
+                  revision: 4,
+                  kind: "blocker",
+                  ruling: {
+                    decision: "rejected",
+                    reason: "Covered by gateway",
+                    decidedByAgentId: "cmd-1",
+                    decidedByRoleId: "commander",
+                    decidedAtMs: 1_700_000_055_000,
+                    revision: 6,
+                  },
+                }),
+              ],
+            },
+          };
+        }
+        if (def === getSwarmEventsRpc) {
+          return {
+            ok: true,
+            runId: strippedBoard.runId,
+            generation: strippedBoard.generation,
+            revision: strippedBoard.revision,
+            eventSeq: strippedBoard.eventSeq ?? 0,
+            evictedThroughSeq: 0,
+            events: [],
+            hasMore: false,
+            nextAfterSeq: strippedBoard.eventSeq ?? 0,
+            nextBeforeSeq: null,
+            needsResync: false,
+          };
+        }
+        const res = await baseHandler(def, input);
+        if (res && typeof res === "object" && "workspaceId" in res) {
+          return {
+            ...(res as Record<string, unknown>),
+            poolProjectionVersion: 1,
+            reviewRulingsSupported: true,
+            swarmBoard: strippedBoard,
+          };
+        }
+        return res;
+      };
+
+      const { TeamWorkspacePanel } =
+        renderer.load<typeof TeamPanelModule>("team-panel.tsx");
+      const [, sampleProps] = samples.TeamWorkspacePanel;
+      const view = renderer.mount(
+        TeamWorkspacePanel,
+        sampleProps as unknown as Parameters<
+          typeof TeamPanelModule.TeamWorkspacePanel
+        >[0],
+      );
+      for (let i = 0; i < 6; i += 1) await settle();
+      assert.equal(detailInputs.length, 1);
+      assert.equal(detailInputs[0]!.includeReviewRulings, true);
+
+      const feedTab = collectNodesByPredicate(
+        view.tree,
+        (node) =>
+          node.type === "Pressable" && /动态|Feed/i.test(textContent(node)),
+      )[0];
+      assert.ok(feedTab);
+      await settle(() => press(feedTab));
+      for (let i = 0; i < 4; i += 1) await settle();
+
+      const capsule = findNodeByTestId(view.tree, "swarm-feed-ruling-message-4");
+      assert.ok(capsule, "TeamWorkspacePanel should immediately show hydrated ruling capsule on first Feed open");
+      assert.equal(textContent(capsule), "已驳回");
+      assert.equal(detailInputs.length, 1, "Should reuse hydrated detailBoard without duplicate detail RPC");
       view.unmount();
     }
   });

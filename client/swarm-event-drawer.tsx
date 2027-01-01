@@ -891,8 +891,9 @@ export const SwarmEventFeed = memo(function SwarmEventFeed({
       const body = matchedMessage?.body;
       const isRedacted = isRedactedSwarmText(body);
       const rulingReason =
-        item.kind === "finding_ruled"
-          ? (matchedMessage?.ruling?.reason ?? null)
+        item.kind === "finding_ruled" &&
+        matchedMessage?.ruling?.revision === item.revision
+          ? matchedMessage.ruling.reason
           : null;
       const messageRevision =
         item.kind === "finding_ruled"

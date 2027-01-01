@@ -1586,6 +1586,16 @@ function TeamPanelView({
     }).then(({ board: detailBoard }) => {
       if (detailBoard && canAcceptSwarmDetail(scopeKey, detailBoard)) {
         keepSwarmPoolSource(scopeKey, detailBoard);
+        if (swarmReviewRulingsSupported) {
+          setAcceptedSwarmDetail((prev) => ({
+            scopeKey,
+            board:
+              prev.scopeKey === scopeKey &&
+              prev.board?.runId === detailBoard.runId
+                ? selectFresherSwarmBoard(prev.board, detailBoard)
+                : detailBoard,
+          }));
+        }
       } else {
         allowRetry();
       }
@@ -1611,6 +1621,23 @@ function TeamPanelView({
       board?.generation === effectiveSwarmBoard?.generation;
     return isCurrentRun ? readSwarmPoolProjection(board) : null;
   }, [effectiveSwarmBoard, swarmDetailScopeKey, swarmPoolSource]);
+
+  // Preserve parent clearing semantics (null stays null) while forwarding
+  // hydrated recentMessages from detail fetches when review rulings are enabled.
+  const swarmBoardForSection = useMemo(() => {
+    const base = scopedState?.swarmBoard ?? null;
+    if (!base) return null;
+    if (
+      !swarmReviewRulingsSupported ||
+      !effectiveSwarmBoard ||
+      effectiveSwarmBoard === base ||
+      effectiveSwarmBoard.runId !== base.runId ||
+      effectiveSwarmBoard.generation !== base.generation
+    ) {
+      return base;
+    }
+    return effectiveSwarmBoard;
+  }, [effectiveSwarmBoard, scopedState?.swarmBoard, swarmReviewRulingsSupported]);
 
   useEffect(() => {
     const plan = planSwarmCountdownSchedule({
@@ -5287,7 +5314,7 @@ function TeamPanelView({
             rootCommanderId={swarmRootCommanderId}
             maxDepth={swarmBanner.maxDepth}
             agents={scopedState.agents}
-            board={scopedState.swarmBoard ?? null}
+            board={swarmBoardForSection}
             pool={swarmPool}
             poolProjectionVersion={swarmPoolVersion}
             reviewRulingsSupported={swarmReviewRulingsSupported}

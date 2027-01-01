@@ -571,6 +571,17 @@ export function createSwarmBoardDetailLoader(
   };
 }
 
+export function boardNeedsReviewRulingsHydration(
+  board: WorkspaceSwarmBoardSummary | null | undefined,
+): Bool {
+  if (!board) return false;
+  return board.recentMessages.some(
+    (msg) =>
+      (msg.kind === "blocker" || msg.kind === "finding") &&
+      msg.revision === undefined,
+  );
+}
+
 export function selectFresherSwarmBoard(
   parentBoard: WorkspaceSwarmBoardSummary | null | undefined,
   detailBoard: WorkspaceSwarmBoardSummary | null | undefined,
@@ -595,18 +606,24 @@ export function selectFresherSwarmBoard(
   if (detailSeq !== parentSeq) {
     return detailSeq > parentSeq ? detailBoard : parentBoard;
   }
-  const parentTs = parentBoard.snapshotUpdatedAtMs ?? 0;
-  const detailTs = detailBoard.snapshotUpdatedAtMs ?? 0;
-  if (detailTs !== parentTs) {
-    return detailTs > parentTs ? detailBoard : parentBoard;
-  }
   const hasReviewFields = (candidate: WorkspaceSwarmBoardSummary) =>
     candidate.recentMessages.some(
       (msg) => msg.ruling !== undefined || msg.revision !== undefined,
     );
-  return hasReviewFields(detailBoard) && !hasReviewFields(parentBoard)
-    ? detailBoard
-    : parentBoard;
+  const parentTs = parentBoard.snapshotUpdatedAtMs ?? 0;
+  const detailTs = detailBoard.snapshotUpdatedAtMs ?? 0;
+  if (detailTs > parentTs) {
+    return detailBoard;
+  }
+  if (
+    hasReviewFields(detailBoard) &&
+    !hasReviewFields(parentBoard)
+  ) {
+    return detailTs === parentTs
+      ? detailBoard
+      : { ...parentBoard, recentMessages: detailBoard.recentMessages };
+  }
+  return parentBoard;
 }
 
 export function shouldClearSwarmDetailCache(params: {
@@ -1853,6 +1870,7 @@ export function SwarmPanelSection({
   const taskRowNodeRef = useRef<Map<Str, unknown>>(new Map());
   const pendingScrollTaskIdRef = useRef<NullableStr>(null);
   const scrollMeasureRequestSeqRef = useRef<number>(0);
+  const hydratedRulingsKeyRef = useRef<NullableStr>(null);
   const [detailState, setDetailState] = useState<SwarmBoardDetailState>(() => ({
     scopeKey: detailScopeKey,
     loading: false,
@@ -1938,6 +1956,7 @@ export function SwarmPanelSection({
   useEffect(() => {
     clearedRunMarkerRef.current = null;
     pendingScrollTaskIdRef.current = null;
+    hydratedRulingsKeyRef.current = null;
     scrollMeasureRequestSeqRef.current += 1;
     detailLoaderRef.current?.syncScope(detailScopeKey);
   }, [detailScopeKey]);
@@ -2391,6 +2410,9 @@ export function SwarmPanelSection({
   const effectiveGeneration = effectiveBoard?.generation ?? null;
   const effectiveRevision = effectiveBoard?.revision ?? 0;
   const effectiveEventSeq = effectiveBoard?.eventSeq ?? 0;
+  const effectiveSnapshotTs = effectiveBoard?.snapshotUpdatedAtMs ?? 0;
+  const needsReviewRulingsHydration =
+    reviewRulingsSupported && boardNeedsReviewRulingsHydration(effectiveBoard);
   const wakeFeedRunScopeKey =
     effectiveRunId && effectiveGeneration !== null && rootCommanderId?.trim()
       ? `${detailScopeKey}:${effectiveRunId}:${effectiveGeneration}`
@@ -2404,6 +2426,35 @@ export function SwarmPanelSection({
     Boolean(effectiveRunId) &&
     effectiveGeneration !== null &&
     Boolean(rootCommanderId?.trim());
+
+  // workspace_state embeds recentMessages without revision/ruling per contract v3.
+  // When rulings are negotiated and the feed opens with unhydrated blocker/finding
+  // rows, issue a single detail fetch with includeReviewRulings: true so ruling
+  // capsules render immediately without requiring a manual refresh.
+  useEffect(() => {
+    if (!wakeFeedActive || !needsReviewRulingsHydration) {
+      return;
+    }
+    const hydrationKey = [
+      wakeFeedRunScopeKey,
+      effectiveRevision,
+      effectiveEventSeq,
+      effectiveSnapshotTs,
+    ].join(":");
+    if (hydratedRulingsKeyRef.current === hydrationKey) {
+      return;
+    }
+    hydratedRulingsKeyRef.current = hydrationKey;
+    void loadBoardDetail();
+  }, [
+    effectiveEventSeq,
+    effectiveRevision,
+    effectiveSnapshotTs,
+    loadBoardDetail,
+    needsReviewRulingsHydration,
+    wakeFeedActive,
+    wakeFeedRunScopeKey,
+  ]);
 
   // Gate & lifecycle cleanup: abort in-flight wake-feed fetches ONLY on hide,
   // collapse, subtab switch, Run switch, or unmount (never on same-Run version ticks).

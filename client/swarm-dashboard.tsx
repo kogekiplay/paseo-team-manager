@@ -1809,12 +1809,18 @@ export function SwarmDashboardPanel({
       message: WorkspaceSwarmMessageSummary,
       decision: PoolFindingDecision,
       reason: string,
+      expectedVersionOverride?: number,
     ): Promise<boolean> => {
       if (!controller || !board || !effectiveReviewRulingsSupported) {
         return false;
       }
       const trimmedReason = reason.trim();
-      const expectedVersion = getReviewRulingExpectedVersion(message);
+      const expectedVersion =
+        typeof expectedVersionOverride === "number" &&
+        Number.isSafeInteger(expectedVersionOverride) &&
+        expectedVersionOverride >= 1
+          ? expectedVersionOverride
+          : getReviewRulingExpectedVersion(message);
       if (!trimmedReason || expectedVersion === null) {
         return false;
       }

@@ -195,6 +195,7 @@ export interface SwarmMessageBoardProps {
     message: WorkspaceSwarmMessageSummary,
     decision: SwarmFindingRulingDecision,
     reason: string,
+    expectedVersion?: number,
   ) => Promise<boolean>;
   /** True when the commander has an authoritative empty run (no active Swarm run). */
   readonly emptyRun?: boolean;
@@ -1579,11 +1580,12 @@ export const SwarmMessageBoard = memo(function SwarmMessageBoard({
       messageId: string,
       decision: SwarmFindingRulingDecision,
       reason: string,
+      expectedVersion?: number,
     ): Promise<boolean> => {
       if (!onDecideFinding) return false;
       const entry = index.byMessageId.get(messageId);
       if (!entry) return false;
-      return onDecideFinding(entry.message, decision, reason);
+      return onDecideFinding(entry.message, decision, reason, expectedVersion);
     },
   );
 

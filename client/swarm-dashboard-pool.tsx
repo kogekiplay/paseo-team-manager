@@ -34,6 +34,7 @@ import type { SwarmPoolWriteResult } from "./swarm-activity-store.ts";
 import {
   canRuleBoardMessage,
   formatLocalTimeHHMM,
+  getReviewRulingExpectedVersion,
   groupReviewRulingMessages,
   isRedactedSwarmText,
   resolveBoardParticipantDisplay,
@@ -1282,6 +1283,7 @@ interface PoolReviewRulingsProps {
     message: WorkspaceSwarmMessageSummary,
     decision: PoolFindingDecision,
     reason: string,
+    expectedVersion?: number,
   ) => Promise<boolean>;
   readonly onJumpToTask: (taskId: string) => void;
 }
@@ -1306,7 +1308,24 @@ const PoolReviewRulings = memo(function PoolReviewRulings({
     readonly decision: PoolFindingDecision;
     readonly reason: string;
     readonly isOverride: boolean;
+    readonly expectedVersion: number;
   } | null>(null);
+
+  const openDraft = (
+    msg: WorkspaceSwarmMessageSummary,
+    decision: PoolFindingDecision,
+    isOverride: boolean,
+  ) => {
+    const expectedVersion = getReviewRulingExpectedVersion(msg);
+    if (expectedVersion === null) return;
+    setDraft({
+      messageId: msg.messageId,
+      decision,
+      reason: "",
+      isOverride,
+      expectedVersion,
+    });
+  };
 
   if (!reviewRulingsSupported) {
     return (
@@ -1585,7 +1604,12 @@ const PoolReviewRulings = memo(function PoolReviewRulings({
                   styles={styles}
                   onPress={() => {
                     if (!trimmedReason) return;
-                    void onDecide(msg, draft.decision, trimmedReason).then(
+                    void onDecide(
+                      msg,
+                      draft.decision,
+                      trimmedReason,
+                      draft.expectedVersion,
+                    ).then(
                       (accepted) => {
                         if (accepted) setDraft(null);
                       },
@@ -1615,14 +1639,7 @@ const PoolReviewRulings = memo(function PoolReviewRulings({
                     disabled={locked}
                     theme={theme}
                     styles={styles}
-                    onPress={() =>
-                      setDraft({
-                        messageId,
-                        decision: "accept_finding",
-                        reason: "",
-                        isOverride: false,
-                      })
-                    }
+                    onPress={() => openDraft(msg, "accept_finding", false)}
                   />
                   <PoolButton
                     testID={`swarm-pool-ruling-reject-${messageId}`}
@@ -1631,14 +1648,7 @@ const PoolReviewRulings = memo(function PoolReviewRulings({
                     disabled={locked}
                     theme={theme}
                     styles={styles}
-                    onPress={() =>
-                      setDraft({
-                        messageId,
-                        decision: "reject_finding",
-                        reason: "",
-                        isOverride: false,
-                      })
-                    }
+                    onPress={() => openDraft(msg, "reject_finding", false)}
                   />
                 </>
               ) : (
@@ -1650,15 +1660,13 @@ const PoolReviewRulings = memo(function PoolReviewRulings({
                   theme={theme}
                   styles={styles}
                   onPress={() =>
-                    setDraft({
-                      messageId,
-                      decision:
-                        ruling.decision === "accepted"
-                          ? "reject_finding"
-                          : "accept_finding",
-                      reason: "",
-                      isOverride: true,
-                    })
+                    openDraft(
+                      msg,
+                      ruling.decision === "accepted"
+                        ? "reject_finding"
+                        : "accept_finding",
+                      true,
+                    )
                   }
                 />
               )}

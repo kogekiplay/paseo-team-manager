@@ -422,6 +422,7 @@ export interface SwarmMessageCardProps {
     messageId: string,
     decision: SwarmFindingRulingDecision,
     reason: string,
+    expectedVersion?: number,
   ) => Promise<boolean>;
   readonly onRulingFormToggle?: (messageId: string) => void;
 }
@@ -453,6 +454,7 @@ export const SwarmMessageCard = memo(function SwarmMessageCard({
     readonly decision: SwarmFindingRulingDecision;
     readonly reason: string;
     readonly isOverride: boolean;
+    readonly expectedVersion: number;
   } | null>(null);
   // One function for as long as the card is mounted, so that React calls it only when the
   // card comes and goes.
@@ -520,7 +522,16 @@ export const SwarmMessageCard = memo(function SwarmMessageCard({
     decision: SwarmFindingRulingDecision,
     isOverride: boolean,
   ) => {
-    setRulingDraft({ decision, reason: "", isOverride });
+    const expectedVersion =
+      presentation.ruling?.revision ?? presentation.revision;
+    if (
+      typeof expectedVersion !== "number" ||
+      !Number.isSafeInteger(expectedVersion) ||
+      expectedVersion < 1
+    ) {
+      return;
+    }
+    setRulingDraft({ decision, reason: "", isOverride, expectedVersion });
     onRulingFormToggle?.(messageId);
   };
 
@@ -1030,6 +1041,7 @@ export const SwarmMessageCard = memo(function SwarmMessageCard({
                     messageId,
                     rulingDraft.decision,
                     trimmedRulingReason,
+                    rulingDraft.expectedVersion,
                   ).then((accepted) => {
                     if (accepted) closeRulingForm();
                   });
