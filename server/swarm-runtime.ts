@@ -1565,13 +1565,23 @@ function stagePoolPlan(root: PreparedRoot, state: SwarmRootRuntimeState, actor: 
   // The plan identity covers resize targets, CAS and Brief as well as the expanded tasks.
   const receipt = { ...result.receipt, fingerprint: planFingerprint(input) };
   const key = JSON.stringify([actor.agentId, input.operationId]);
-  const pauseReview = !tasks.length && actor.agentId === board.rootCommanderId &&
-    targets.every(target => target.count <= (pool.desiredByRole[target.roleId.toLowerCase()] ?? 0)) &&
-    isAllSwarmTasksTerminal(result.board);
+  let stallState: SwarmRootPatch["stallState"];
+  if (tasks.length) {
+    // The first event of this plan supersedes every Stall already queued for delivery.
+    stallState = {
+      lastProgressAtMs: Math.max(nowMs, state.stallState?.lastProgressAtMs ?? 0),
+      lastProgressEventSeq: readSwarmJournal(state).seq + 1,
+      reminderCount: 0, lastReminderAtMs: null, paused: false,
+    };
+  } else if (actor.agentId === board.rootCommanderId &&
+      targets.every(target => target.count <= (pool.desiredByRole[target.roleId.toLowerCase()] ?? 0)) &&
+      isAllSwarmTasksTerminal(result.board)) {
+    stallState = pauseSwarmReview(result.board, state.stallState, nowMs);
+  }
   const patch = {
     board: { ...result.board, poolOperationDigests: { ...result.board.poolOperationDigests, [key]: receipt } },
     reservations: state.reservations, ...resized,
-    ...(pauseReview && { stallState: pauseSwarmReview(result.board, state.stallState, nowMs) }),
+    ...(stallState && { stallState }),
     poolPolicyGeneration: computeSwarmPoolPolicyGeneration(context.swarm.configured),
   };
   const noted = stagePoolHandoffs(state, patch, tasks);

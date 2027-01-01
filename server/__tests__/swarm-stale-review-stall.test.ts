@@ -73,6 +73,35 @@ test("a new pool plan restarts the stopped watchdog at zero capacity without a b
     deliveryStatus: "deferred", summary: "dispatch_ready" });
 });
 
+test("a pool enqueue retires an unsent failure review while the new task is still claimed", async t => {
+  const host = await swarmHost(t, { timers: t.mock.timers });
+  const [claim] = await host.start();
+  success(await host.board({ action: "update", operationId: "fail", status: "failed", blocker: "blocked",
+    taskId: claim.taskId, claimId: claim.claimId, expectedVersion: claim.version }, host.agent()));
+  await host.complete(host.agent());
+  const bell = host.runtime["bells"].get(host.state().serverId)!;
+  await bell.flush(host.root.id, host.root.id);
+  await host.consumeWake();
+  const delivered = [...host.sent];
+  await host.advance(limits.stallAfterMs);
+  const before = host.state();
+  const review = before.pendingNotifications?.find(item => !item.needsResync && item.wakeReason === "stall");
+  assert.ok(review && !review.needsResync && review.taskId === claim.taskId);
+  assert.equal(before.stallState?.paused, true);
+
+  success(await host.enqueue(1, 1));
+  await host.flushScheduler();
+  const { saved } = await host.snapshot();
+  assert.equal(saved.board.tasks.find(task => task.taskId === "job-1")?.status, "claimed");
+  await bell.flush(host.root.id, host.root.id);
+  assert.deepEqual(host.sent, delivered);
+  assert.ok(!host.state().pendingNotifications?.some(item => item.throughSeq === review.throughSeq));
+  assert.deepEqual(saved.stallState, {
+    lastProgressAtMs: Date.now(), lastProgressEventSeq: before.journal!.seq + 1,
+    reminderCount: 0, lastReminderAtMs: null, paused: false,
+  });
+});
+
 test("reading just the last review event across a gap pauses an older snapshot", async t => {
   const { host, prior } = await terminalRun(t);
   const { serverId, rootCommanderId, board } = host.state();

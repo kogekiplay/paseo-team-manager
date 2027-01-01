@@ -170,7 +170,13 @@ function staleIntent(root: Pick<SwarmDoorbellRoot, "board" | "journal" | "stallS
   }
   if (intent.wakeReason === "stall") {
     if ((root.stallState?.lastProgressEventSeq ?? 0) > intent.throughSeq) return true;
-    if (root.journal?.events.some(event => event.seq === intent.throughSeq && event.summary === "directed_request")) {
+    // Older pool snapshots did not advance the clock on enqueue. The journal orders same-ms
+    // writes, and task creation times survive eviction of the original events.
+    if (root.journal?.events.some(event => event.seq > intent.throughSeq && event.kind === "task_created")) return true;
+    const stall = root.journal?.events.find(event => event.seq === intent.throughSeq);
+    const atMs = stall?.atMs ?? root.stallState?.lastReminderAtMs;
+    if (atMs != null && root.board.tasks.some(task => task.createdAtMs > atMs)) return true;
+    if (stall?.summary === "directed_request") {
       return !root.board.tasks.some(isUnfinishedSwarmTask);
     }
   }
@@ -1029,9 +1035,21 @@ export function retireSwarmTaskWakes(
         (task.status !== prior.status && (prior.status === "done" || task.status === "done" || task.status === "failed")) ||
         (stillBlocked(state.board, prior) && !stillBlocked(board, task)))) retired.add(task.taskId);
   }
+  const retiredSeqs = new Set<number>();
+  // A new plan can supersede a Stall before any of its tasks have finished.
+  if (state.pendingNotifications?.length) {
+    const root = { board, journal: state.journal, stallState: state.stallState };
+    const remaining = state.pendingNotifications.filter(item => {
+      if (item.needsResync || (!retired.size && item.wakeReason !== "stall")) return true;
+      const resolved = item.taskId && retired.has(item.taskId) && item.wakeReason === "mention";
+      if (!resolved && !staleIntent(root, item)) return true;
+      retiredSeqs.add(item.throughSeq);
+      return false;
+    });
+    if (retiredSeqs.size) patch.pendingNotifications = remaining;
+  }
   if (!retired.size) return patch;
   const allEnded = !board.tasks.some(isUnfinishedSwarmTask);
-  const retiredSeqs = new Set<number>();
   for (const event of readSwarmJournal(state).events) {
     if ((event.taskId && retired.has(event.taskId)) || (event.toTaskId && retired.has(event.toTaskId))) retiredSeqs.add(event.seq);
   }
@@ -1045,16 +1063,6 @@ export function retireSwarmTaskWakes(
         fromSeq: alert.eventSeq, throughSeq: alert.eventSeq, count: 1, reason: "blocker",
         taskId: alert.taskId, attempt: alert.attempt,
       }, "suppressed", "STALE_INTENT"));
-      return false;
-    });
-  }
-  if (state.pendingNotifications) {
-    const root = { board, journal: state.journal, stallState: state.stallState };
-    patch.pendingNotifications = state.pendingNotifications.filter(item => {
-      if (item.needsResync) return true;
-      const resolved = item.taskId && retired.has(item.taskId) && item.wakeReason === "mention";
-      if (!resolved && !staleIntent(root, item)) return true;
-      retiredSeqs.add(item.throughSeq);
       return false;
     });
   }

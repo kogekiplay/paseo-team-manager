@@ -806,13 +806,17 @@ function completeBranch(f: ReturnType<typeof fixture>, index: number) {
   return seq;
 }
 
+function queueFailureReview(f: ReturnType<typeof fixture>) {
+  f.root.board.tasks[0].status = "failed";
+  const source = { actorAgentId: "root", taskId: "T0", attempt: 1, wakeReason: "stall" as const };
+  const seq = f.append({ ...source, kind: "peer_wake", targetAgentId: "root", deliveryStatus: "deferred", summary: "review" });
+  f.root.pendingNotifications!.push({ ...source, deliveryKey: f.key("root"), fromSeq: seq, throughSeq: seq });
+}
+
 test("a previous cycle's unsent Stall is retired and cannot join the next completion", async t => {
   const f = fixture();
   t.after(() => f.bell.dispose());
-  f.root.board.tasks[0].status = "failed";
-  const source = { actorAgentId: "root", taskId: "T0", attempt: 1, wakeReason: "stall" as const };
-  const old = f.append({ ...source, kind: "peer_wake", targetAgentId: "root", deliveryStatus: "deferred", summary: "review" });
-  f.root.pendingNotifications!.push({ ...source, deliveryKey: f.key("root"), fromSeq: old, throughSeq: old });
+  queueFailureReview(f);
   const progress = f.append({ kind: "status_changed", taskId: "T1", toStatus: "in_progress" });
   f.root.stallState = { lastProgressAtMs: 10, lastProgressEventSeq: progress, reminderCount: 0, lastReminderAtMs: null, paused: false };
   const before = structuredClone(f.root);
@@ -827,6 +831,26 @@ test("a previous cycle's unsent Stall is retired and cannot join the next comple
   assert.match(f.sent[0].text, /T1 已完成/);
   assert.doesNotMatch(f.sent[0].text, /T0|有待确认/);
   assert.deepEqual(f.root.pendingNotifications, []);
+});
+
+test("older snapshots can supersede a pending Stall before any task retires", async t => {
+  for (const compacted of [false, true]) {
+    const f = fixture();
+    t.after(() => f.bell.dispose());
+    queueFailureReview(f);
+    f.root.stallState = { lastProgressAtMs: 2, lastProgressEventSeq: 0, reminderCount: 1, lastReminderAtMs: 10, paused: true };
+    if (compacted) await f.advance(1);
+    const task = f.root.board.tasks[1];
+    task.status = "claimed";
+    task.createdAtMs = compacted ? 11 : 10;
+    task.updatedAtMs = task.createdAtMs;
+    const head = f.append({ kind: "task_created", taskId: task.taskId });
+    if (compacted) f.root.journal = { seq: head, evictedThroughSeq: head, events: [] };
+    assert.deepEqual(retireSwarmTaskWakes(f.root, f.root.board, []).pendingNotifications, []);
+    await f.bell.flush("root", "root");
+    assert.deepEqual(f.root.pendingNotifications, []);
+    assert.deepEqual(f.sent, []);
+  }
 });
 
 test("completion alone waits five minutes after any Commander wake and coalesces across restart", async t => {
