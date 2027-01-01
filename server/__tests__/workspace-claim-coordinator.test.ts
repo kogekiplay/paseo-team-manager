@@ -540,6 +540,83 @@ test("physical identity is rechecked with no SDK invocation under the workspace 
   assert.deepEqual(calls, [false]);
 });
 
+test("a missing external checkout in a hot index requires proof before running even a disjoint operation", async t => {
+  const { coordinator, ports, directory, publish, scans } = await setup(t);
+  await mkdir(join(directory, "other"));
+  const current = root("current", ["a"], "other");
+  assert.ok((await publish(poolRoot("old", ["worktree"], "worktree"))).ok);
+  assert.ok((await publish(current)).ok);
+  await rm(join(directory, "worktree"), { recursive: true });
+  const resolve = ports.resolveWorkspace;
+  ports.resolveWorkspace = (server, id) => id === "worktree" ? Promise.resolve(null) : resolve(server, id);
+  const retire = t.mock.fn(async () => false);
+  ports.retireArchivedMissingWorkspaceRoot = retire;
+  const result = await coordinator.withWorkspaceLocks({
+    serverId: "server", rootCommanderId: "current", workspaceIds: ["other"],
+  }, async () => assert.fail("ran without verifying the missing checkout"));
+  assert.deepEqual(result, { ok: false, code: "CLAIM_INDEX_UNAVAILABLE" });
+  assert.equal(retire.mock.callCount(), 1);
+  assert.equal(scans(), 2);
+});
+
+test("losing an external checkout during an operation aborts commit and starts the next call with recovery", async t => {
+  const { coordinator, ports, directory, disk, publish, scans } = await setup(t);
+  const old = poolRoot("old", ["worktree"], "worktree");
+  const current = root("current", ["other"]);
+  assert.ok((await publish(old)).ok);
+  assert.ok((await publish(current)).ok);
+  const lookups: string[] = [];
+  const resolve = ports.resolveWorkspace;
+  ports.resolveWorkspace = (server, id) => {
+    assert.equal(coordinator.isWorkspaceLockHeld(), false);
+    lookups.push(id);
+    return id === "worktree" ? Promise.resolve(null) : resolve(server, id);
+  };
+  const retire = t.mock.fn(async () => {
+    assert.equal(coordinator.isWorkspaceLockHeld(), false);
+    const finish = coordinator.trackLocalWrite(old, { ...old, board: { status: "completed", tasks: [] } });
+    disk.delete("serverold");
+    finish!(true);
+    return true;
+  });
+  ports.retireArchivedMissingWorkspaceRoot = retire;
+  const result = await coordinator.withWorkspaceLocks({
+    serverId: "server", rootCommanderId: "current", workspaceIds: ["main"],
+  }, async lease => {
+    await rm(join(directory, "worktree"), { recursive: true });
+    return lease.commit(current, async () => assert.fail("persisted despite checkout loss"));
+  });
+  assert.deepEqual(result, { ok: false, code: "CLAIM_INDEX_UNAVAILABLE" });
+  assert.deepEqual(lookups, ["main"]);
+  assert.equal(retire.mock.callCount(), 0);
+  lookups.length = 0;
+  assert.deepEqual(await publish(current), { ok: true });
+  assert.equal(lookups[0], "worktree");
+  assert.equal(retire.mock.callCount(), 1);
+  assert.equal(scans(), 3);
+});
+
+test("a retargeted related external directory is reindexed before checking a hot claim", async t => {
+  const { directory, publish, scans } = await setup(t);
+  assert.ok((await publish(root("old", ["held"], "alias"))).ok);
+  await rm(join(directory, "alias"));
+  await symlink(join(directory, "worktree"), join(directory, "alias"));
+  assert.partialDeepStrictEqual(await publish(root("current", ["held"], "worktree")),
+    { ok: false, code: "FILE_CLAIM_CONFLICT" });
+  assert.equal(scans(), 2);
+});
+
+test("a caller checkout identity mismatch fails the acquisition and discards the hot index", async t => {
+  const { directory, publish, scans } = await setup(t);
+  const current = root("current", ["held"], "alias");
+  assert.ok((await publish(current)).ok);
+  await rm(join(directory, "alias"));
+  await symlink(join(directory, "worktree"), join(directory, "alias"));
+  assert.deepEqual(await publish(current), { ok: false, code: "CLAIM_INDEX_UNAVAILABLE" });
+  assert.deepEqual(await publish(current), { ok: true });
+  assert.equal(scans(), 2);
+});
+
 test("a versioned hot index fences missing roots and a late change before publication", async t => {
   const { ports, publish } = await setup(t);
   let version = "v1";
