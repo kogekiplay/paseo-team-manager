@@ -19,6 +19,7 @@ import {
   SwarmTaskStatusSchema,
 } from "../../shared/swarm-board.ts";
 import * as sharedTimeline from "../../shared/team-tool-timeline.ts";
+import * as platformModule from "../platform.ts";
 import { transformRosterToolCall } from "../roster-timeline-model.ts";
 import * as timelineModel from "../team-tool-timeline-model.ts";
 import type * as TeamToolTimelineModule from "../team-tool-timeline.tsx";
@@ -455,6 +456,7 @@ function timelineRenderer(locale: Locale) {
     "react/jsx-runtime": { jsx: createNode, jsxs: createNode },
     "@getpaseo/plugin/client": { useTranslation: () => ({ t: translator(locale), locale }) },
     "./messages.ts": { messages },
+    "./platform.ts": platformModule,
     "./team-tool-timeline-model.ts": timelineModel,
   };
   const rowModule = evaluateTsx<typeof TeamToolTimelineModule>("team-tool-timeline.tsx", specifier => {

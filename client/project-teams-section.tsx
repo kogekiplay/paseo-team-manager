@@ -15,7 +15,7 @@ import {
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import {
   exportProjectTeamRpc,
   listProjectTeamsRpc,
@@ -28,6 +28,7 @@ import {
 } from "../shared/contracts.ts";
 import type { TeamPreset, TeamSettingsValues } from "../shared/settings.ts";
 import { messages } from "./messages.ts";
+import { resolveMonospaceFontFamily } from "./platform.ts";
 import {
   analyzeProjectTeamPreview,
   beginProjectImportApplyScope,
@@ -86,6 +87,7 @@ export interface ProjectTeamsSectionProps {
     models: readonly ProjectAvailableModel[] | undefined,
   ) => void;
   theme: PluginSurfaceProps["theme"];
+  layout?: PluginSurfaceProps["layout"];
   onSavePreset: (preset: TeamPreset) => Promise<AppendTeamPresetResult>;
   onApplyScope: (options: {
     presetId: string;
@@ -153,12 +155,17 @@ export function ProjectTeamsSection({
   cachedAvailableModelsByWorkspace,
   onUpdateWorkspaceAvailableModels,
   theme,
+  layout,
   onSavePreset,
   onApplyScope,
   onEditSavedPreset,
 }: ProjectTeamsSectionProps) {
   const { t } = useTranslation(messages);
   const toast = useToast();
+  const monospaceFontFamily = resolveMonospaceFontFamily(
+    layout?.platform,
+    Platform?.OS,
+  );
   const eligibleWorkspaceQuery = useMemo(
     () => ({
       where: isEligibleProjectWorkspace,
@@ -375,7 +382,7 @@ export function ProjectTeamsSection({
         jsonPreviewCode: {
           fontSize: 11,
           color: theme.colors.foreground,
-          fontFamily: "monospace",
+          fontFamily: monospaceFontFamily,
         },
         overwriteBox: {
           gap: 8,
@@ -403,12 +410,12 @@ export function ProjectTeamsSection({
         diffLine: {
           fontSize: 11,
           color: theme.colors.foreground,
-          fontFamily: "monospace",
+          fontFamily: monospaceFontFamily,
         },
         diffDetailLine: {
           fontSize: 11,
           color: theme.colors.foregroundMuted,
-          fontFamily: "monospace",
+          fontFamily: monospaceFontFamily,
           paddingLeft: 12,
         },
         confirmCheckboxRow: {
@@ -505,7 +512,7 @@ export function ProjectTeamsSection({
           opacity: 0.78,
         },
       }),
-    [theme],
+    [theme, monospaceFontFamily],
   );
 
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string>(

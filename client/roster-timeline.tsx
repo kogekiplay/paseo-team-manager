@@ -5,7 +5,7 @@ import {
 } from "@getpaseo/plugin/client";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import {
   getRosterCallDetailRpc,
   type AgentSyncStatus,
@@ -23,6 +23,7 @@ import {
 } from "../shared/settings.ts";
 import { getToneTextColor } from "./accent-text.ts";
 import { messages } from "./messages.ts";
+import { resolveMonospaceFontFamily } from "./platform.ts";
 import {
   getParallelBadgePalette,
   getPoolBadgePalette,
@@ -511,6 +512,11 @@ export function TeamRosterTimelineCard({
   const isWaiting =
     loading || (data.status === "running" && !activeSnapshot && !data.embeddedText);
 
+  const monospaceFontFamily = resolveMonospaceFontFamily(
+    layout.platform,
+    Platform?.OS,
+  );
+
   const styles = useMemo(
     () =>
       StyleSheet.create({
@@ -744,10 +750,10 @@ export function TeamRosterTimelineCard({
           color: theme.colors.foreground,
           fontSize: 11.5,
           lineHeight: 17,
-          fontFamily: layout.platform === "ios" ? "Menlo" : "monospace",
+          fontFamily: monospaceFontFamily,
         },
       }),
-    [theme, layout.compact, layout.platform],
+    [theme, layout.compact, monospaceFontFamily],
   );
 
   const poolBadgePalette = useMemo(

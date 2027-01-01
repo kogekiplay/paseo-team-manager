@@ -18,6 +18,7 @@ import {
   getMarkedTextStyle,
   getToneTextColor,
 } from "./accent-text.ts";
+import { clampSafeFontScale } from "./platform.ts";
 import {
   SWARM_BOARD_COLLAPSED_BODY_LINES,
   type BoardMessageKindFilter,
@@ -468,7 +469,11 @@ export const SwarmMessageCard = memo(function SwarmMessageCard({
   // On a wide screen, a text that counts as long can still fit. Then there is nothing to open.
   const [bodyFits, setBodyFits] = useState(false);
   const handleBodyLayout = (event: LayoutChangeEvent) => {
-    const fontScale = Math.min(1, PixelRatio.getFontScale());
+    const fontScale = clampSafeFontScale(
+      typeof PixelRatio?.getFontScale === "function"
+        ? PixelRatio.getFontScale()
+        : 1,
+    );
     setBodyFits(
       event.nativeEvent.layout.height <
         (SWARM_BOARD_COLLAPSED_BODY_LINES - 0.5) * BODY_LINE_HEIGHT * fontScale,

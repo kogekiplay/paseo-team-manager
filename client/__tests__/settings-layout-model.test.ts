@@ -154,6 +154,7 @@ import * as iconModule from "../../shared/icon.ts";
 import * as rosterTimelineModule from "../../shared/roster-timeline.ts";
 import * as settingsModule from "../../shared/settings.ts";
 import * as sessionActionLockModule from "../session-action-lock.ts";
+import * as platformModule from "../platform.ts";
 import * as settingsLayoutModelModule from "../settings-layout-model.ts";
 import * as swarmTaskModelModule from "../swarm-task-model.ts";
 import * as teamStateModule from "../team-state.ts";
@@ -12222,6 +12223,9 @@ describe("v0.19.0 Wave 1C: 4-tab settings layout, Swarm tab indicator, offline p
           View: ViewSymbol,
         };
       }
+      if (specifier === "./platform.ts") {
+        return platformModule;
+      }
       if (specifier === "./settings-layout-model.ts") {
         return settingsLayoutModelModule;
       }
@@ -12859,6 +12863,9 @@ describe("v0.19.0 Wave 1C: 4-tab settings layout, Swarm tab indicator, offline p
           View: ViewSymbol,
         };
       }
+      if (specifier === "./platform.ts") {
+        return platformModule;
+      }
       if (specifier === "./settings-layout-model.ts") {
         return settingsLayoutModelModule;
       }
@@ -13452,6 +13459,7 @@ describe("v0.19.0 Wave 1C: 4-tab settings layout, Swarm tab indicator, offline p
           View: ViewSymbol,
         };
       }
+      if (specifier === "./platform.ts") return platformModule;
       if (specifier === "./settings-layout-model.ts") return settingsLayoutModelModule;
       if (specifier === "./settings-store.ts") {
         return {

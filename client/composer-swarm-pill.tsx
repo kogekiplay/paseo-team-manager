@@ -30,6 +30,7 @@ import {
   View,
 } from "react-native";
 import type { WorkspaceTeamBadge } from "../shared/contracts.ts";
+import { isDesktopSplitPlatform } from "./platform.ts";
 import {
   buildComposerSwarmPillPolicySignature,
   buildComposerSwarmPillTargetCacheKey,
@@ -479,7 +480,8 @@ export function ComposerSwarmPill({
 
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   const supportsDesktopSplitPanes =
-    Platform.OS === "web" && windowWidth >= PASEO_DESKTOP_SPLIT_MIN_WIDTH;
+    isDesktopSplitPlatform(Platform?.OS) &&
+    windowWidth >= PASEO_DESKTOP_SPLIT_MIN_WIDTH;
 
   const subscribePresence = swarmDashboardPresenceRegistry
     ? swarmDashboardPresenceRegistry.subscribe

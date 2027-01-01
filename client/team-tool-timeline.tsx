@@ -5,9 +5,10 @@ import {
 } from "@getpaseo/plugin/client";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import type { TeamToolTimelineItemData } from "../shared/team-tool-timeline.ts";
 import { messages } from "./messages.ts";
+import { resolveMonospaceFontFamily } from "./platform.ts";
 import {
   describeTeamToolTimelineRow,
   type TeamToolStatusTone,
@@ -142,7 +143,10 @@ export function TeamToolTimelineRow({
                   selectable
                   style={{
                     color: colors.foreground,
-                    fontFamily: layout.platform === "ios" ? "Menlo" : "monospace",
+                    fontFamily: resolveMonospaceFontFamily(
+                      layout.platform,
+                      Platform?.OS,
+                    ),
                     fontSize: codeSize,
                     lineHeight: Math.round(codeSize * 1.5),
                   }}

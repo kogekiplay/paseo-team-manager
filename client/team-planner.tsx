@@ -20,7 +20,7 @@ import {
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import {
   getProviderCatalogRpc,
   prepareTeamPlanningRpc,
@@ -37,6 +37,7 @@ import {
 } from "../shared/settings.ts";
 import { getAccentTextColor } from "./accent-text.ts";
 import { messages } from "./messages.ts";
+import { resolveMonospaceFontFamily } from "./platform.ts";
 import type { AppendTeamPresetResult } from "./settings-store.ts";
 import {
   analyzeValidatedProposal,
@@ -94,6 +95,7 @@ export interface TeamPlannerProps {
   catalog: ProviderCatalogOutput | null;
   catalogLoading: boolean;
   theme: PluginSurfaceProps["theme"];
+  layout?: PluginSurfaceProps["layout"];
   onRefreshCatalog: () => Promise<void>;
   onSavePreset: (preset: TeamPreset) => Promise<AppendTeamPresetResult>;
   onApplyScope: (options: {
@@ -213,6 +215,7 @@ export function TeamPlanner({
   catalog,
   catalogLoading,
   theme,
+  layout,
   onRefreshCatalog,
   onSavePreset,
   onApplyScope,
@@ -222,6 +225,10 @@ export function TeamPlanner({
   const { t } = useTranslation(messages);
   const toast = useToast();
   const paseo = usePaseo();
+  const monospaceFontFamily = resolveMonospaceFontFamily(
+    layout?.platform,
+    Platform?.OS,
+  );
   const workspaceQuery = useMemo(
     () => ({
       where: isEligiblePlanningWorkspace,
@@ -362,7 +369,7 @@ export function TeamPlanner({
         requestIdBadge: {
           fontSize: 10,
           color: getAccentTextColor(theme.colors, [theme.colors.surface1]),
-          fontFamily: "monospace",
+          fontFamily: monospaceFontFamily,
         },
         stageHint: {
           fontSize: 12,
@@ -395,7 +402,7 @@ export function TeamPlanner({
         promptCode: {
           fontSize: 11,
           color: theme.colors.foreground,
-          fontFamily: "monospace",
+          fontFamily: monospaceFontFamily,
         },
         divider: {
           height: 1,
@@ -637,7 +644,7 @@ export function TeamPlanner({
           opacity: 0.78,
         },
       }),
-    [theme],
+    [theme, monospaceFontFamily],
   );
 
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string>(
