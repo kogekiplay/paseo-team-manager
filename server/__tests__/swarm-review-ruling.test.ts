@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
-  decideSwarmPoolRpc, getSwarmBoardDetailRpc, getSwarmChangesRpc, getSwarmEventsRpc, swarmChangesOutputSchema,
+  decideSwarmPoolRpc, getSwarmBoardDetailRpc, getSwarmChangesRpc, getSwarmEventsRpc, getWorkspaceTeamStateRpc, swarmChangesOutputSchema,
   swarmPoolDecideOutputSchema, type SwarmUpdatesEvent,
 } from "../../shared/contracts.ts";
 import { DEFAULT_TEAM_SETTINGS } from "../../shared/settings.ts";
@@ -42,7 +42,8 @@ function post(board: SwarmBoard, operationId: string) {
 
 async function fixture(t: TestContext, poolEnabled: boolean) {
   const directory = await mkdtemp(join(tmpdir(), "swarm-ruling-"));
-  const root = { ...commanderSnapshot("root", directory, scope.workspaceId), model: "main", currentModeId: null };
+  const root = { ...commanderSnapshot("root", directory, scope.workspaceId), model: "main", currentModeId: null,
+    updatedAt: new Date().toISOString() };
   const [preset] = DEFAULT_TEAM_SETTINGS.presets;
   const settings = {
     ...DEFAULT_TEAM_SETTINGS,
@@ -176,6 +177,13 @@ test("detail, changes and events negotiate review rulings independently of the v
   });
   const result = decideSwarmPoolRpc.output.parse(await handlers.get(decideSwarmPoolRpc.name)!(input, context));
   assert.ok(result.ok, JSON.stringify(result));
+  const workspace = getWorkspaceTeamStateRpc.output.parse(await handlers.get(getWorkspaceTeamStateRpc.name)!({
+    workspaceId: scope.workspaceId, agentId: root.id,
+  }, context));
+  assert.equal(workspace.reviewRulingsSupported, true);
+  assert.ok(workspace.swarmBoard);
+  assert.equal(workspace.swarmBoard.recentMessages.length, 3);
+  assert.ok(workspace.swarmBoard.recentMessages.every(row => !Object.hasOwn(row, "revision") && !Object.hasOwn(row, "ruling")));
   const base = { workspaceId: scope.workspaceId, rootCommanderId: scope.rootCommanderId };
   for (const options of [
     { poolProjectionVersion: 1 }, { poolProjectionVersion: 1, includeReviewRulings: false },
@@ -260,14 +268,19 @@ test("ruling a blocker retires only its parent alert, including after journal ev
   }
 });
 
-async function queuedBatch(t: TestContext, firstKind: "blocker" | "mention" = "blocker") {
+async function queuedBatch(
+  t: TestContext, kinds: ("blocker" | "mention" | "finding")[] = ["blocker", "blocker"], ruleBeforeFlush?: number,
+) {
   const created = createSwarmBoard({ ...run, nowMs: 1 });
   assert.ok(created.ok);
-  const workers = ["a", "b"].map(agentId => ({
-    ...run, agentId, bound: true, roleId: task.roleId, taskId: "review-" + agentId, attempt: 1,
-    dispatchId: "dispatch-" + agentId, provider: "codex", workspaceId: "main", status: "idle",
-    roleKind: "worker" as const, parentAgentId: commander.agentId,
-  }));
+  const workers = kinds.map((_, index) => {
+    const agentId = "worker-" + index;
+    return {
+      ...run, agentId, bound: true, roleId: task.roleId, taskId: "review-" + agentId, attempt: 1,
+      dispatchId: "dispatch-" + agentId, provider: "codex", workspaceId: "main", status: "idle",
+      roleKind: "worker" as const, parentAgentId: commander.agentId,
+    };
+  });
   const planned = registerSwarmTasks(created.board, {
     actor: commander, operationId: "plan", nowMs: 2, tasks: workers.map(({ taskId }) => ({ ...task, taskId })),
   });
@@ -285,7 +298,7 @@ async function queuedBatch(t: TestContext, firstKind: "blocker" | "mention" = "b
     const actor = { ...run, agentId, roleId, bound: true };
     const claim = claimSwarmTask(root.board, { actor, taskId, operationId: "claim", expectedVersion: 1, nowMs: 4 });
     assert.ok(claim.ok);
-    const kind = index === 0 ? firstKind : "blocker";
+    const kind = kinds[index];
     const report = postSwarmMessage(claim.board, {
       actor, kind, taskId, operationId: "report", summary: taskId, body: "Review " + taskId,
       toAgentIds: [commander.agentId], nowMs: 5,
@@ -301,7 +314,7 @@ async function queuedBatch(t: TestContext, firstKind: "blocker" | "mention" = "b
     });
     root.journal = appendSwarmEvents(readSwarmJournal(root), events, { revision: root.board.revision, atMs: 5 });
     root.pendingNotifications!.push({
-      deliveryKey, taskId, attempt, actorAgentId: agentId, wakeReason: kind,
+      deliveryKey, taskId, attempt, actorAgentId: agentId, wakeReason: kind === "blocker" ? "blocker" : "mention",
       fromSeq: root.journal.seq, throughSeq: root.journal.seq, ...(kind === "blocker" && { escalation: "TASK_BLOCKED" }),
     });
   }
@@ -329,18 +342,27 @@ async function queuedBatch(t: TestContext, firstKind: "blocker" | "mention" = "b
   };
   const bell = new SwarmDoorbell(deps);
   t.after(() => bell.dispose());
-  await bell.flush("root", "root");
-  assert.equal(queue.size, 1);
-  assert.partialDeepStrictEqual(root.journal!.events.at(-1), { kind: "peer_wake", deliveryStatus: "queued", count: 2 });
   function decide(index: number) {
     const { messageId, revision } = root.board.messages[index];
     const result = ruleSwarmFinding(root.board, {
       actor: commander, messageId, operationId: "decide-" + index, decision: "accepted",
-      expectedVersion: revision, reason: "Verified", nowMs: 12,
+      expectedVersion: revision, reason: "Verified", nowMs: 10,
     });
     assert.ok(result.ok);
+    const events: SwarmEventDraft[] = [];
+    Object.assign(root, retireSwarmTaskWakes(root, result.board, events));
     root.board = result.board;
+    root.journal = appendSwarmEvents(readSwarmJournal(root), [
+      { kind: "finding_ruled", messageId, summary: "ACCEPTED" }, ...events,
+    ], { revision: root.board.revision, atMs: 10 });
   }
+  if (ruleBeforeFlush !== undefined) decide(ruleBeforeFlush);
+  await bell.flush("root", "root");
+  assert.equal(queue.size, 1);
+  const expected = workers.filter((_, index) => index !== ruleBeforeFlush);
+  assert.partialDeepStrictEqual(root.journal!.events.at(-1), { kind: "peer_wake", deliveryStatus: "queued", count: expected.length });
+  const receipt = root.deliveryState![deliveryKey].queuedWithdrawals![0];
+  assert.deepEqual(receipt.tasks.map(row => row.taskId), expected.map(row => row.taskId));
   return { queue, withdrawals, bell, deps, decide };
 }
 
@@ -361,7 +383,7 @@ for (const first of [0, 1]) {
 
 for (const firstKind of ["mention", "blocker"] as const) {
   test("a restored batch retains its open " + firstKind + " when the last blocker is ruled", async t => {
-    const { queue, withdrawals, deps, decide } = await queuedBatch(t, firstKind);
+    const { queue, withdrawals, deps, decide } = await queuedBatch(t, [firstKind, "blocker"]);
     const restored = new SwarmDoorbell(deps);
     t.after(() => restored.dispose());
     const [id] = queue;
@@ -372,11 +394,33 @@ for (const firstKind of ["mention", "blocker"] as const) {
     if (firstKind === "blocker") {
       decide(0);
       await restored.withdrawStaleQueuedMessages("root");
-      assert.deepEqual(withdrawals, [id]);
-      assert.equal(queue.size, 0);
+      assert.deepEqual(withdrawals, []);
+      assert.deepEqual([...queue], [id]);
     }
   });
 }
+
+test("a restored single blocker is withdrawn once its ruling is recorded", async t => {
+  const { queue, withdrawals, deps, decide } = await queuedBatch(t, ["blocker"]);
+  const restored = new SwarmDoorbell(deps);
+  t.after(() => restored.dispose());
+  const [id] = queue;
+  decide(0);
+  await restored.withdrawStaleQueuedMessages("root");
+  assert.deepEqual(withdrawals, [id]);
+  assert.equal(queue.size, 0);
+});
+
+test("a restored directed finding survives when a middle blocker was ruled before enqueue and the last after", async t => {
+  const { queue, withdrawals, deps, decide } = await queuedBatch(t, ["finding", "blocker", "blocker"], 1);
+  const restored = new SwarmDoorbell(deps);
+  t.after(() => restored.dispose());
+  const [id] = queue;
+  decide(2);
+  await restored.withdrawStaleQueuedMessages("root");
+  assert.deepEqual(withdrawals, []);
+  assert.deepEqual([...queue], [id]);
+});
 
 test("v0.21 decodes legacy messages and rejects ruling fields even after receipts roll off", () => {
   const empty = createSwarmBoard({ ...run, nowMs: 1 });

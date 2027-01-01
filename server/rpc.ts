@@ -492,7 +492,7 @@ export async function handleWorkspaceTeamState(
     ? await swarmRuntime.getWorkspaceBoardSnapshot(runtimeHost, boardRoot.id, {
       workspaceId, publicMessagesOnly: true, allowClosedRootRead: !active,
     }).catch(() => null) : null;
-  // workspace_state advertises support before clients can request the pool projection.
+  // workspace_state advertises projection capabilities while serving the original board shape.
   const summary = snapshot && projectSwarmBoardSnapshot(snapshot).summary;
   const commitTitles = snapshot && summary && boardRoot && swarmRuntime && serverId && snapshot.state.serverId === serverId && titleReadSeq !== undefined
     ? await swarmAgentTitles(paseo, swarmRuntime, serverId, boardRoot.id, summary,
@@ -557,6 +557,7 @@ export async function handleWorkspaceTeamState(
     workspaceId,
     dashboardVersion: SWARM_DASHBOARD_PROJECTION_VERSION,
     poolProjectionVersion: SWARM_POOL_PROJECTION_VERSION,
+    reviewRulingsSupported: true,
     cwd: directory,
     homeDir,
     catalogFresh,

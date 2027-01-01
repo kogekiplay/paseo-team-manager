@@ -307,7 +307,9 @@ test("registered workspace and preview RPCs resolve live Swarm settings, draft p
   const workspace = async () => {
     const raw = await handlers.get(getWorkspaceTeamStateRpc.name)!({ workspaceId: root.workspaceId, agentId }, { paseo });
     const state = getWorkspaceTeamStateRpc.output.parse(raw);
-    const { swarmEnforceDispatch, swarmDispatchStyle, dashboardVersion, poolProjectionVersion, liveRefresh, ...legacy } = state;
+    const { swarmEnforceDispatch, swarmDispatchStyle, dashboardVersion, poolProjectionVersion,
+      reviewRulingsSupported, liveRefresh, ...legacy } = state;
+    assert.equal(reviewRulingsSupported, true);
     assert.deepEqual(v019State.parse(JSON.parse(JSON.stringify(raw))), JSON.parse(JSON.stringify(legacy)));
     return state;
   };

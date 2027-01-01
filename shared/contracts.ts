@@ -803,6 +803,7 @@ export const workspaceTeamStateOutputSchema = z.object({
   swarmBoard: WorkspaceSwarmBoardSummarySchema.optional(),
   dashboardVersion: SwarmDashboardProjectionVersionSchema.optional(),
   poolProjectionVersion: SwarmPoolProjectionVersionSchema.optional(),
+  reviewRulingsSupported: z.boolean().optional(),
   activeCommanderId: z.string().nullable().optional(),
   sessionTitleManagement: SessionTitleManagementSummarySchema.optional(),
   sessionMemberOverrides: SessionMemberOverridesMapSchema.default({}),

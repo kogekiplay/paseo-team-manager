@@ -318,28 +318,11 @@ function staleBlockerBatch(root: SwarmDoorbellRoot, message: QueuedMessage) {
     const target = { root, cursor, key: deliveryKey };
     return message.authorizations.every(item => item.seq <= cursor.lastReadSeq || staleGrant(target, item));
   }
-  // Restored receipts lack the frozen grants. Only withdraw if the journal accounts for
-  // the entire accepted batch. A missing prefix or a mixed wake can still need attention.
-  const journal = readSwarmJournal(root);
-  const receipt = journal.events.findLast(event => event.kind === "peer_wake" && event.deliveryStatus === "queued" &&
+  // After restart, the journal range can include alerts retired before enqueue.
+  // Only a single-event receipt identifies the stale blocker unambiguously.
+  const receipt = root.journal?.events.findLast(event => event.kind === "peer_wake" && event.deliveryStatus === "queued" &&
     event.targetAgentId === recipientId && event.throughSeq === throughSeq);
-  if (!receipt?.fromSeq || !receipt.count || receipt.fromSeq <= journal.evictedThroughSeq) return false;
-  const { fromSeq, count } = receipt;
-  let blockers = 0;
-  for (const event of journal.events) {
-    if (event.seq < fromSeq || event.seq > throughSeq) continue;
-    if (event.kind === "message_posted") {
-      const post = root.board.messages.find(row => row.messageId === event.messageId);
-      if (!post || (post.kind === "mention" && post.toAgentIds.includes(recipientId))) return false;
-    }
-    if (event.kind === "status_changed" && event.toStatus === "done") return false;
-    if (event.kind !== "peer_wake" || event.deliveryStatus !== "deferred" || event.targetAgentId !== recipientId) continue;
-    if (event.summary !== "TASK_BLOCKED" || !staleTaskWake(root.board, { ...event, escalation: "TASK_BLOCKED" }, "blocker")) {
-      return false;
-    }
-    blockers++;
-  }
-  return blockers === count;
+  return receipt?.count === 1 && receipt.fromSeq === throughSeq;
 }
 
 function staleQueuedMessage(root: SwarmDoorbellRoot, message: QueuedMessage, alert?: SwarmParentAlertRecord) {
