@@ -533,6 +533,7 @@ export class WorkspaceClaimCoordinator {
     const outstanding = [...this.gates].filter(([key]) => JSON.parse(key)[0] === serverId);
     await Promise.all(outstanding.map(([, gate]) => gate.done));
     const retired = new Set<string>();
+    const maxRetirements = 256;
     rebuild: for (let attempt = 0; attempt < MAX_WORKSPACE_CLAIM_ACQUIRE_ATTEMPTS; attempt++) {
       if (claims.publishing.size) {
         await Promise.all(claims.publishing.values());
@@ -564,12 +565,14 @@ export class WorkspaceClaimCoordinator {
             locations.set(id, location);
             continue;
           }
-          if (root.rootCommanderId === callerRootId || claims.localWriteEpoch !== epoch ||
+          if (claims.localWriteEpoch !== epoch) continue rebuild;
+          if (root.rootCommanderId === callerRootId || retired.size >= maxRetirements ||
               await this.ports.retireArchivedMissingWorkspaceRoot?.(serverId, root, id).catch(() => false) !== true) {
             throw new Error("UNVERIFIED_WORKSPACE");
           }
-          // Retirement is a disk publication. Rebuild from scratch, even if the checkout has since returned.
+          // Each distinct retirement makes bounded progress. Reserve the retry budget for conflicting writes.
           retired.add(key);
+          attempt--;
           continue rebuild;
         }
         const entries = await this.entries(root, locations);

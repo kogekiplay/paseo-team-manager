@@ -1639,7 +1639,8 @@ export class SwarmStore {
   /** Cold recovery can finish a run and retire its last claims in one publication. */
   retireWorkspaceClaims(
     serverId: string, rootCommanderId: string,
-    prepare: (state: SwarmRootRuntimeState) => Pick<SwarmPersistedRootState, "board" | "reservations"> | null,
+    prepare: (state: SwarmRootRuntimeState) => Pick<SwarmPersistedRootState, "board" | "reservations"> &
+      Partial<Pick<SwarmPersistedRootState, "workerPool" | "workerDispatchJobs" | "executionLeases" | "assignmentOutbox">> | null,
     canWrite: () => boolean,
   ): Promise<SwarmStoreResult> {
     const key = fileName(serverId, rootCommanderId);

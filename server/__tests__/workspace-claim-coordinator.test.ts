@@ -6,7 +6,8 @@ import { test, type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { SwarmStore } from "../swarm-store.ts";
 import {
-  committedWriteFailure, projectWorkspaceClaimRoot, workspaceClaimDigest, workspaceClaimIds, WorkspaceClaimCoordinator,
+  committedWriteFailure, MAX_WORKSPACE_CLAIM_ACQUIRE_ATTEMPTS, projectWorkspaceClaimRoot,
+  workspaceClaimDigest, workspaceClaimIds, WorkspaceClaimCoordinator,
   type WorkspaceClaimPorts, type WorkspaceClaimRoot,
 } from "../workspace-claim-coordinator.ts";
 
@@ -227,6 +228,59 @@ test("cold recovery reloads persistent retirement once per Root and keeps its ot
   assert.deepEqual(await publish(root("third"), new WorkspaceClaimCoordinator(ports)),
     { ok: false, code: "CLAIM_INDEX_UNAVAILABLE" });
   assert.deepEqual(checks, ["server/second/missing"]);
+});
+
+test("cold recovery rescans when a local write releases the claim during a workspace miss", async t => {
+  const { coordinator, ports, disk, publish, scans } = await setup(t);
+  const previous = root("old", ["held"], "missing");
+  const released = root("old", [], "missing");
+  disk.set("serverold", previous);
+  const resolve = ports.resolveWorkspace;
+  ports.resolveWorkspace = async (server, id) => {
+    if (id === "missing") {
+      const finish = coordinator.trackLocalWrite(previous, released);
+      disk.set("serverold", released);
+      finish!(true);
+    }
+    return resolve(server, id);
+  };
+  const retire = t.mock.fn(async () => false);
+  ports.retireArchivedMissingWorkspaceRoot = retire;
+  assert.deepEqual(await publish(root("new")), { ok: true });
+  assert.equal(scans(), 2);
+  assert.equal(retire.mock.callCount(), 0);
+});
+
+test("cold recovery retires more missing worktrees than the acquisition retry budget in one request", async t => {
+  const { ports, disk, publish } = await setup(t);
+  const missing = Array.from({ length: MAX_WORKSPACE_CLAIM_ACQUIRE_ATTEMPTS + 2 }, (_, i) => "gone-" + i);
+  disk.set("serverold", poolRoot("old", missing, "worktree"));
+  const resolve = ports.resolveWorkspace;
+  ports.resolveWorkspace = (server, id) => id.startsWith("gone-") ? Promise.resolve(null) : resolve(server, id);
+  const retired: string[] = [];
+  ports.retireArchivedMissingWorkspaceRoot = async (server, candidate, id) => {
+    retired.push(id);
+    const claims = candidate.board.claims!.filter(claim => claim.workspaceId !== id);
+    disk.set(server + candidate.rootCommanderId, { ...candidate, board: { ...candidate.board, claims } });
+    return true;
+  };
+  assert.deepEqual(await publish(root("new")), { ok: true });
+  assert.deepEqual(retired, missing);
+  assert.deepEqual(workspaceClaimIds(disk.get("serverold")!), []);
+});
+
+test("cold recovery bounds retirements even if every reload reveals a different missing worktree", async t => {
+  const { ports, disk, publish } = await setup(t);
+  disk.set("serverold", poolRoot("old", ["gone-0"], "worktree"));
+  ports.resolveWorkspace = async () => null;
+  let retired = 0;
+  ports.retireArchivedMissingWorkspaceRoot = async () => {
+    if (++retired > 256) return false;
+    disk.set("serverold", poolRoot("old", ["gone-" + retired], "worktree"));
+    return true;
+  };
+  assert.deepEqual(await publish(root("new")), { ok: false, code: "CLAIM_INDEX_UNAVAILABLE" });
+  assert.equal(retired, 256);
 });
 
 test("a checkout restored after retirement cannot resurrect a claim during commit or a cold reload", async t => {
