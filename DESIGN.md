@@ -4,7 +4,7 @@
 
 让 Paseo 顶层会话与显式指定的下级指挥（「指挥 / Commander」）**自动知道**自己需要统筹当前工作区项目、如何组建并调度子智能体团队，同时坚持**指挥只负责规划、拆解、派发与验收，不直接修改业务代码**。
 
-v0.24.0 使用开发 SDK `@getpaseo/plugin@0.22.3`，daemon 和 app 均要求 Paseo `>=0.22.0`。插件由宿主提供运行环境，零运行时第三方依赖，兼容桌面端、Web 与移动端（iOS/Android）及明暗主题、中英文界面。
+v0.24.1 使用开发 SDK `@getpaseo/plugin@0.22.3`，daemon 和 app 均要求 Paseo `>=0.22.0`。插件由宿主提供运行环境，零运行时第三方依赖，兼容桌面端、Web 与移动端（iOS/Android）及明暗主题、中英文界面。
 
 自 v0.22.1 起，同一 Paseo 宿主的黑板协作文本保留 Web/API 路由和本机文件路径。密钥、密码、带凭据的 URL 和内部票据仍须脱敏。共享投影继续省略私有字段，黑板可见性在同一宿主上仍严格按 Root 隔离。
 
@@ -582,6 +582,12 @@ Swarm 启用后，指挥可随时通过 `team_swarm_plan` 提交任务或 `pool`
 - 服务端在 `team.workspace_state` 声明 `reviewRulingsSupported: true`，内嵌消息沿用旧结构。客户端仅在能力值为 `true` 时向详情、增量和事件接口传 `includeReviewRulings: true`。未声明能力时省略参数，兼容 v0.23.1 的严格输入。服务端仅按此参数返回裁决字段和事件，工人池投影独立协商，事件过滤先于分页。
 - 概览与消息板在打开裁决草稿时冻结 `expectedVersion`。并发改判触发 `VERSION_CONFLICT`，用户重新打开表单后按最新版本提交。未确认写入以 `rule:${messageId}:${expectedVersion}` 区分目标，同版本相同内容的断线重试沿用 `operationId`，跨版本改判生成新操作 ID。
 
+**v0.24.1 仪表盘右侧分屏比例与 GPUI 原生桌面兼容**
+
+- `client/settings-layout-model.ts` 按主窗格数量选择仪表盘位置。单主窗格时向右分屏（`side: "right", size: 0.33`，约占 1/3），多主窗格时复用最右侧主窗格，保留用户调整的宽度。旧宿主拒绝首选位置时，依次尝试 `beside` 和主窗格。无法读取布局或没有主窗格时，从 `beside` 回退到 `focused`。
+- `client/platform.ts` 将 `web`（含 Electron）和 GPUI 原生端的 `macos`、`linux`、`windows` 识别为桌面平台。输入框的 Swarm 胶囊在桌面窗口宽度达到 600 时检测分屏。`Platform.OS` 或 `layout.platform` 为 `macos`、`ios` 时选用 Menlo，兼容 Paseo #15438 中 macOS 原生端仍报告 `layout.platform === "web"` 的情况，其他平台使用 `monospace`。
+- 消息板卡片测量折叠正文时，若 `PixelRatio.getFontScale()` 缺失或返回非正数、非有限值，则按 `1` 计算，有效值上限为 `1`。`requirements.paseo` 与 `requirements.app` 均为 `>=0.22.0`，兼容 Electron 0.23.2 与 iOS、Android。
+
 #### v0.20.0 看板只读投影与目录失效
 
 `team.workspace_state` 声明 `dashboardVersion: 1` 后，客户端才在 `team.swarm_board_detail` 和 `team.swarm_changes` 中请求该版本并订阅目录变化。旧服务端沿用原输入和黑板订阅。V1 由 `server/swarm-dashboard.ts` 的 `buildSwarmDashboardProjection` 基于同次 Root 扫描、绑定和可见消息创建，只读 DTO `SwarmDashboardProjectionV1` 随响应返回，运行快照仍为 v1。客户端按 Root、`runId`、`generation` 和 `revision` 核对投影与黑板。
@@ -923,4 +929,4 @@ v0.21.1 新增两项预检。
 
 推送到 `main` 或更新拉取请求时，GitHub Actions 在 macOS 和 Linux 上使用 Node 26.14.0，依次执行 `npm ci`、`npm run typecheck`、`npm test` 和 `npm run version:check`。`main` 的推送另跑 `npm run test:scale`，验证 128 个常驻工人的基线。
 
-准备发版时运行 `npm run version:set -- 0.24.0`（把示例替换成目标版本）。脚本同步 npm 清单与锁文件、插件清单及文档开头的当前版本。运行 `npm run version:check` 可检查一致性，失败时会列出文件和行号。
+准备发版时运行 `npm run version:set -- 0.24.1`（把示例替换成目标版本）。脚本同步 npm 清单与锁文件、插件清单及文档开头的当前版本。运行 `npm run version:check` 可检查一致性，失败时会列出文件和行号。

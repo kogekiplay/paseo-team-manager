@@ -1,6 +1,6 @@
 # Paseo Team Manager
 
-Paseo Team Manager v0.24.0 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The plugin pins the development SDK to `0.22.3` and declares zero third-party runtime dependencies. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
+Paseo Team Manager v0.24.1 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The plugin pins the development SDK to `0.22.3` and declares zero third-party runtime dependencies. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
 
 Starting in v0.22.1, collaboration text on the same Paseo host's Swarm board preserves web and API routes and local file paths. Swarm still redacts secrets such as keys, passwords, URLs with embedded credentials and internal tickets. Private fields remain outside shared projections, and board visibility still enforces strict isolation between Roots on the same host.
 
@@ -767,6 +767,11 @@ During an active Swarm run, the root Commander can accept or reject a blocker or
 - **Write a ruling.** Use MCP `team_swarm_board(action:"resolve", resolution:"rule_finding")` with `decision` set to `accepted` or `rejected`, or RPC `team.swarm_pool_decide(decision:"accept_finding"|"reject_finding")`. Supply `messageId`, `reason`, `operationId` and `expectedVersion = ruling?.revision ?? revision` from the message. The RPC also takes the workspace and root Commander IDs. Each successful write emits a `finding_ruled` audit event. A stale version returns `VERSION_CONFLICT`. Read the latest ruling before submitting a new decision. Retry an unconfirmed write with the same operation ID and version.
 - **Reminders.** Doorbell retires the pending alert for the ruled blocker. It withdraws a queued batch only when every reminder in it has been read or is stale. After a restart, it keeps multi-item batches and withdraws a stale blocker only when the receipt identifies that single event.
 - **Compatibility with v0.23.1.** Check `team.workspace_state.reviewRulingsSupported === true` before sending `includeReviewRulings: true` to `team.swarm_board_detail`, `team.swarm_changes` or `team.swarm_events`. Omit the flag on older servers. The embedded workspace board and requests without this opt-in retain the earlier message and event formats, including for clients that request `poolProjectionVersion: 1`.
+
+## Improvements in v0.24.1
+
+- **Swarm Dashboard.** With one main pane, the dashboard opens on the right at about one third of the workspace width (`0.33`). With multiple main panes, it reuses the rightmost one and preserves your pane widths. If an older host rejects the requested placement, the plugin tries `beside` and then a main pane.
+- **Native desktop support.** The Swarm shortcut detects split panes on Electron, the web and Paseo's native GPUI clients for macOS, Linux and Windows (`react-native-gpui`). Native macOS and iOS clients use Menlo for monospaced text. Board cards measure text at scale `1` if `PixelRatio.getFontScale()` is unavailable or returns an invalid value. Both `requirements.paseo` and `requirements.app` stay at `>=0.22.0` for full backward compatibility with the Electron client (Paseo 0.23.2) and the iOS and Android apps.
 
 ## Installation
 
