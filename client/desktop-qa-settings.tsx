@@ -1222,7 +1222,9 @@ export function DesktopQaSettingsSection({
           flexDirection: "row",
           alignItems: "flex-start",
           gap: 8,
-          flex: 1,
+          flex: isNarrow ? undefined : 1,
+          width: isNarrow ? "100%" : undefined,
+          minWidth: 0,
         },
         alertBannerText: {
           flex: 1,
@@ -1425,7 +1427,9 @@ export function DesktopQaSettingsSection({
           gap: 12,
         },
         numericField: {
-          flex: 1,
+          flex: isCompactLayout ? undefined : 1,
+          width: isCompactLayout ? "100%" : undefined,
+          minWidth: 0,
           gap: 6,
         },
         fieldHeader: {
@@ -1514,7 +1518,9 @@ export function DesktopQaSettingsSection({
           gap: 8,
         },
         baselineInfo: {
-          flex: 1,
+          flex: isCompactLayout ? undefined : 1,
+          width: isCompactLayout ? "100%" : undefined,
+          minWidth: 0,
           gap: 2,
         },
         baselineTitleRow: {

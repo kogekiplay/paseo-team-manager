@@ -3353,7 +3353,9 @@ function TeamPanelView({
           alignItems: "center",
           gap: 7,
           flexWrap: "wrap",
-          flex: 1,
+          flex: isNarrow ? undefined : 1,
+          width: isNarrow ? "100%" : undefined,
+          minWidth: 0,
         },
         headerActions: {
           flexDirection: "row",
@@ -3431,7 +3433,9 @@ function TeamPanelView({
           flexWrap: "wrap",
           alignItems: "center",
           gap: 6,
-          flex: 1,
+          flex: isNarrow ? undefined : 1,
+          width: isNarrow ? "100%" : undefined,
+          minWidth: 0,
         },
         titleAuthLabel: {
           color: theme.colors.foreground,
@@ -3537,7 +3541,9 @@ function TeamPanelView({
           flexWrap: "wrap",
           alignItems: "center",
           gap: 6,
-          flex: 1,
+          flex: isNarrow ? undefined : 1,
+          width: isNarrow ? "100%" : undefined,
+          minWidth: 0,
         },
         swarmBarActions: {
           flexDirection: "row",
@@ -3737,7 +3743,15 @@ function TeamPanelView({
           alignItems: "center",
           flexWrap: "wrap",
           gap: 5,
-          flex: 1,
+          flex: isNarrow ? undefined : 1,
+          width: isNarrow ? "100%" : undefined,
+          minWidth: 0,
+        },
+        memberItemTitleRow: {
+          flexDirection: "row",
+          alignItems: "center",
+          flexWrap: "wrap",
+          gap: 5,
         },
         itemTitle: {
           color: theme.colors.foreground,
@@ -3869,7 +3883,7 @@ function TeamPanelView({
 
     return (
       <View key={member.id} style={styles.itemCard}>
-        <View style={styles.itemTitleRow}>
+        <View style={styles.memberItemTitleRow}>
           <Text style={styles.itemTitle}>{member.name}</Text>
           <View
             style={[

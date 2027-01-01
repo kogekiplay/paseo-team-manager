@@ -882,7 +882,9 @@ export function SwarmModeCard({
           gap: 8,
         },
         expiredText: {
-          flex: 1,
+          flex: isNarrow ? undefined : 1,
+          width: isNarrow ? "100%" : undefined,
+          minWidth: 0,
           color: theme.colors.statusWarning,
           fontSize: 12,
           lineHeight: 17,

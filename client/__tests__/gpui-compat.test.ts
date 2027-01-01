@@ -3,8 +3,15 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import {
+  resolveDesktopQaDeciderPolicy,
+  resolveDesktopQaSettings,
+} from "../../shared/desktop-qa-settings.ts";
 import { DEFAULT_TEAM_SETTINGS } from "../../shared/settings.ts";
-import { buildSwarmModeTogglePatch } from "../../shared/swarm-mode.ts";
+import {
+  buildSwarmModeTogglePatch,
+  DEFAULT_SWARM_MODE_SETTINGS,
+} from "../../shared/swarm-mode.ts";
 import {
   TEAM_TOOL_TIMELINE_KIND,
   TEAM_TOOL_TIMELINE_VERSION,
@@ -17,6 +24,7 @@ import {
 } from "../platform.ts";
 import {
   createSwarmDashboardPresenceRegistry,
+  deriveSwarmBannerView,
   PASEO_DESKTOP_SPLIT_MIN_WIDTH,
 } from "../settings-layout-model.ts";
 import type { SwarmMessageCardModel } from "../swarm-message-card.tsx";
@@ -706,5 +714,523 @@ describe("paseo-plugin.json backward compatibility", () => {
     };
     assert.equal(manifest.requirements?.paseo, ">=0.22.0");
     assert.equal(manifest.requirements?.app, ">=0.22.0");
+  });
+});
+
+function hasPositiveFlex(style: Record<string, unknown>): boolean {
+  return typeof style.flex === "number" && style.flex > 0;
+}
+
+function assertNoFlexInExplicitColumnContainers(
+  root: VNode,
+  label: string,
+): void {
+  const columnContainers = collectNodesByPredicate(
+    root,
+    (node) => flattenStyle(node.props.style).flexDirection === "column",
+  );
+  for (const container of columnContainers) {
+    for (const child of container.children) {
+      if (!child || typeof child !== "object") continue;
+      const childStyle = flattenStyle(child.props.style);
+      assert.equal(
+        hasPositiveFlex(childStyle),
+        false,
+        `${label}: found flex=${String(childStyle.flex)} inside flexDirection="column" container`,
+      );
+    }
+  }
+}
+
+function findDirectChildOfColumn(
+  root: VNode,
+  predicate: (child: VNode, parent: VNode) => boolean,
+): { parent: VNode; child: VNode } | null {
+  const containers = collectNodesByPredicate(root, (node) =>
+    node.children.some((c) => typeof c === "object" && c !== null),
+  );
+  for (const parent of containers) {
+    for (const child of parent.children) {
+      if (child && typeof child === "object" && predicate(child, parent)) {
+        return { parent, child };
+      }
+    }
+  }
+  return null;
+}
+
+describe("GPUI Taffy auto-height column flex:1 collapse prevention", () => {
+  it("omits flex:1 on SwarmMessageBoard root when scrollable={false} across feed, emptyRun, and directoryRevoked, and keeps flex:1 when scrollable={true}", () => {
+    const { renderer, samples } = sampleWorkspace();
+    const { SwarmMessageBoard } = renderer.load<{
+      SwarmMessageBoard: AnyComponent;
+    }>("swarm-message-board.tsx");
+    const baseProps: Record<string, unknown> = { ...samples.SwarmMessageBoard[1] };
+
+    // scrollable={false}: regular message feed
+    const embeddedFeed = renderer.mount<Record<string, unknown>>(
+      SwarmMessageBoard,
+      {
+        ...baseProps,
+        scrollable: false,
+        emptyRun: false,
+        directoryRevoked: false,
+      },
+    );
+    const feedRoot = findNodeByTestId(embeddedFeed.tree, "swarm-message-board");
+    assert.ok(feedRoot, "Expected swarm-message-board root node");
+    assert.equal(feedRoot.type, "View");
+    assert.equal(flattenStyle(feedRoot.props.style).flex, undefined);
+    assert.equal(flattenStyle(feedRoot.props.style).gap, 10);
+
+    // scrollable={false}: emptyRun state
+    embeddedFeed.rerender({
+      messages: [],
+      messageRoutes: [],
+      emptyRun: true,
+      directoryRevoked: false,
+    });
+    const emptyRoot = findNodeByTestId(
+      embeddedFeed.tree,
+      "swarm-message-board-empty-run",
+    );
+    assert.ok(emptyRoot, "Expected swarm-message-board-empty-run root node");
+    assert.equal(flattenStyle(emptyRoot.props.style).flex, undefined);
+
+    // scrollable={false}: directoryRevoked state
+    embeddedFeed.rerender({
+      emptyRun: false,
+      directoryRevoked: true,
+    });
+    const revokedRoot = findNodeByTestId(
+      embeddedFeed.tree,
+      "swarm-message-board-revoked",
+    );
+    assert.ok(revokedRoot, "Expected swarm-message-board-revoked root node");
+    assert.equal(flattenStyle(revokedRoot.props.style).flex, undefined);
+
+    // scrollable={true}: retains flex:1 across all 3 paths
+    embeddedFeed.rerender({
+      ...baseProps,
+      scrollable: true,
+      emptyRun: false,
+      directoryRevoked: false,
+    });
+    const scrollFeedRoot = findNodeByTestId(
+      embeddedFeed.tree,
+      "swarm-message-board",
+    );
+    assert.ok(scrollFeedRoot, "Expected scrollable swarm-message-board root");
+    assert.equal(scrollFeedRoot.type, "ScrollView");
+    assert.equal(flattenStyle(scrollFeedRoot.props.style).flex, 1);
+
+    embeddedFeed.rerender({
+      messages: [],
+      messageRoutes: [],
+      scrollable: true,
+      emptyRun: true,
+      directoryRevoked: false,
+    });
+    const scrollEmptyRoot = findNodeByTestId(
+      embeddedFeed.tree,
+      "swarm-message-board-empty-run",
+    );
+    assert.ok(scrollEmptyRoot);
+    assert.equal(flattenStyle(scrollEmptyRoot.props.style).flex, 1);
+
+    embeddedFeed.rerender({
+      scrollable: true,
+      emptyRun: false,
+      directoryRevoked: true,
+    });
+    const scrollRevokedRoot = findNodeByTestId(
+      embeddedFeed.tree,
+      "swarm-message-board-revoked",
+    );
+    assert.ok(scrollRevokedRoot);
+    assert.equal(flattenStyle(scrollRevokedRoot.props.style).flex, 1);
+
+    embeddedFeed.unmount();
+  });
+
+  it("drops flex:1 on TeamRosterTimelineCard sourceLabelRow in compact column mode and preserves flex:1 in wide row mode", async () => {
+    for (const compact of [true, false]) {
+      const { renderer, samples } = sampleWorkspace();
+      renderer.state.rpcHandler = async () => ({
+        source: null,
+        recordedAt: null,
+        snapshot: null,
+        error: null,
+      });
+      const { TeamRosterTimelineCard } = renderer.load<{
+        TeamRosterTimelineCard: AnyComponent;
+      }>("roster-timeline.tsx");
+      const view = renderer.mount(TeamRosterTimelineCard, {
+        ...samples.TeamWorkspacePanel[1],
+        agentId: "root",
+        layout: { compact, platform: "web" },
+        timestamp: 1000,
+        item: {
+          data: {
+            callId: "roster-flex-check",
+            status: "completed",
+            embeddedSnapshot: null,
+            embeddedText: "## Roster",
+            errorText: null,
+          },
+        },
+      });
+      await settle(() =>
+        press(
+          collectNodesByPredicate(view.tree, (n) => n.type === "Pressable")[0]!,
+        ),
+      );
+      assertNoFlexInExplicitColumnContainers(
+        view.tree,
+        `TeamRosterTimelineCard(compact=${compact})`,
+      );
+      const match = findDirectChildOfColumn(
+        view.tree,
+        (child, parent) => {
+          const parentDir = flattenStyle(parent.props.style).flexDirection;
+          return (
+            (parentDir === "column" || parentDir === "row") &&
+            child.type === "View" &&
+            textContent(child) === "rosterTimeline.sourceEmbedded"
+          );
+        },
+      );
+      assert.ok(match, `Expected sourceLabelRow in compact=${compact}`);
+      const parentStyle = flattenStyle(match.parent.props.style);
+      const childStyle = flattenStyle(match.child.props.style);
+      if (compact) {
+        assert.equal(parentStyle.flexDirection, "column");
+        assert.equal(childStyle.flex, undefined);
+        assert.equal(childStyle.width, "100%");
+      } else {
+        assert.equal(parentStyle.flexDirection, "row");
+        assert.equal(childStyle.flex, 1);
+      }
+      view.unmount();
+    }
+  });
+
+  it("drops flex:1 on SwarmModeCard expiredText and SwarmPanelSection headerLeft in narrow column mode and preserves flex:1 in wide row mode", () => {
+    for (const isNarrow of [true, false]) {
+      const { renderer, samples } = sampleWorkspace();
+      const { SwarmModeCard } = renderer.load<{ SwarmModeCard: AnyComponent }>(
+        "swarm-mode-card.tsx",
+      );
+      const expiredBanner = deriveSwarmBannerView(
+        {
+          ...DEFAULT_SWARM_MODE_SETTINGS,
+          enabled: true,
+          expiresAt: 1_000,
+        },
+        2_000,
+      );
+      assert.equal(expiredBanner.expired, true);
+      const cardView = renderer.mount(SwarmModeCard, {
+        theme: samples.TeamSettingsScreen[1].theme,
+        locale: "en",
+        banner: expiredBanner,
+        availableProviders: [],
+        isNarrow,
+        isCompactLayout: isNarrow,
+        resetRevision: 0,
+        onToggle: () => {},
+        onPatch: () => {},
+      });
+      assertNoFlexInExplicitColumnContainers(
+        cardView.tree,
+        `SwarmModeCard(isNarrow=${isNarrow})`,
+      );
+      const expiredTextNode = collectNodesByPredicate(
+        cardView.tree,
+        (n) =>
+          n.type === "Text" &&
+          textContent(n) === "settings.swarm.expiredNotice",
+      )[0];
+      assert.ok(expiredTextNode, "Expected expiredNotice Text node");
+      const expiredStyle = flattenStyle(expiredTextNode.props.style);
+      if (isNarrow) {
+        assert.equal(expiredStyle.flex, undefined);
+        assert.equal(expiredStyle.width, "100%");
+      } else {
+        assert.equal(expiredStyle.flex, 1);
+      }
+      cardView.unmount();
+
+      const { SwarmPanelSection } = renderer.load<{
+        SwarmPanelSection: AnyComponent;
+      }>("swarm-panel-section.tsx");
+      const panelView = renderer.mount(SwarmPanelSection, {
+        ...samples.SwarmPanelSection[1],
+        isNarrow,
+      });
+      assertNoFlexInExplicitColumnContainers(
+        panelView.tree,
+        `SwarmPanelSection(isNarrow=${isNarrow})`,
+      );
+      const headerMatch = findDirectChildOfColumn(
+        panelView.tree,
+        (child, parent) => {
+          const parentDir = flattenStyle(parent.props.style).flexDirection;
+          return (
+            (parentDir === "column" || parentDir === "row") &&
+            child.type === "View" &&
+            textContent(child).includes("panel.swarm.label")
+          );
+        },
+      );
+      assert.ok(headerMatch, `Expected SwarmPanelSection headerLeft (isNarrow=${isNarrow})`);
+      const headerLeftStyle = flattenStyle(headerMatch.child.props.style);
+      if (isNarrow) {
+        assert.equal(flattenStyle(headerMatch.parent.props.style).flexDirection, "column");
+        assert.equal(headerLeftStyle.flex, undefined);
+        assert.equal(headerLeftStyle.width, "100%");
+      } else {
+        assert.equal(flattenStyle(headerMatch.parent.props.style).flexDirection, "row");
+        assert.equal(headerLeftStyle.flex, 1);
+      }
+      panelView.unmount();
+    }
+  });
+
+  it("omits flex:1 in narrow column containers across TeamSettingsScreen, DesktopQaSettingsSection, and TeamWorkspacePanel while preserving wide row flex:1", async () => {
+    for (const narrow of [true, false]) {
+      const width = narrow ? 380 : 1200;
+      const layout = { compact: narrow, platform: "web" };
+
+      // 1. DesktopQaSettingsSection (alertBannerLeft, baselineInfo, numericField)
+      {
+        const { renderer, samples } = sampleWorkspace();
+        renderer.state.windowDimensions = { width, height: 800 };
+        const { DesktopQaSettingsSection } = renderer.load<{
+          DesktopQaSettingsSection: AnyComponent;
+        }>("desktop-qa-settings.tsx");
+        const view = renderer.mount(DesktopQaSettingsSection, {
+          ...samples.TeamSettingsScreen[1],
+          layout,
+          value: { ...resolveDesktopQaSettings(DEFAULT_TEAM_SETTINGS), enabled: true },
+          deciderPolicy: resolveDesktopQaDeciderPolicy(DEFAULT_TEAM_SETTINGS),
+          statusError: "probe failed",
+          onPatch: () => {},
+          onRefreshStatus: () => {},
+        });
+        const policyToggle = collectNodesByPredicate(
+          view.tree,
+          (n) =>
+            n.type === "Pressable" &&
+            textContent(n).includes("settings.desktopQA.deciderPolicy.title"),
+        )[0];
+        assert.ok(policyToggle, "Expected deciderPolicy accordion toggle");
+        press(policyToggle);
+        const advancedToggle = collectNodesByPredicate(
+          view.tree,
+          (n) =>
+            n.type === "Pressable" &&
+            textContent(n).includes("settings.desktopQA.advancedToggleShow"),
+        )[0];
+        assert.ok(advancedToggle, "Expected advanced accordion toggle");
+        press(advancedToggle);
+
+        assertNoFlexInExplicitColumnContainers(
+          view.tree,
+          `DesktopQaSettingsSection(narrow=${narrow})`,
+        );
+
+        const alertMatch = findDirectChildOfColumn(
+          view.tree,
+          (child, parent) =>
+            parent.props.accessibilityRole === "alert" &&
+            child.type === "View" &&
+            textContent(child).includes("probe failed"),
+        );
+        assert.ok(alertMatch, `Expected alertBannerLeft (narrow=${narrow})`);
+        assert.equal(
+          flattenStyle(alertMatch.child.props.style).flex,
+          narrow ? undefined : 1,
+        );
+        if (narrow) {
+          assert.equal(flattenStyle(alertMatch.child.props.style).width, "100%");
+        }
+        view.unmount();
+      }
+
+      // 2. TeamSettingsScreen (overviewSwitchCell, memberTitleRow, memberRespLine, flexInput)
+      {
+        const { renderer, samples } = sampleWorkspace();
+        renderer.state.windowDimensions = { width, height: 800 };
+        const { TeamSettingsScreen } = renderer.load<{
+          TeamSettingsScreen: AnyComponent;
+        }>("settings-screen.tsx");
+        const view = renderer.mount(TeamSettingsScreen, {
+          ...samples.TeamSettingsScreen[1],
+          layout,
+        });
+        await settle();
+        assertNoFlexInExplicitColumnContainers(
+          view.tree,
+          `TeamSettingsScreen/orchestration(narrow=${narrow})`,
+        );
+        const switchCellMatch = findDirectChildOfColumn(
+          view.tree,
+          (child, parent) => {
+            const parentDir = flattenStyle(parent.props.style).flexDirection;
+            return (
+              (parentDir === "column" || parentDir === "row") &&
+              child.type === "View" &&
+              child.children.some(
+                (grandchild) =>
+                  typeof grandchild === "object" &&
+                  grandchild !== null &&
+                  grandchild.type === "SettingsSwitch" &&
+                  grandchild.props.label === "settings.overview.teamModeLabel",
+              )
+            );
+          },
+        );
+        assert.ok(switchCellMatch, `Expected overviewSwitchCell (narrow=${narrow})`);
+        assert.equal(
+          flattenStyle(switchCellMatch.child.props.style).flex,
+          narrow ? undefined : 1,
+        );
+
+        // Switch to General tab and open Excluded Directories to verify flexInput
+        const generalTab = collectNodesByPredicate(
+          view.tree,
+          (n) =>
+            n.type === "Pressable" &&
+            textContent(n).includes("settings.tabs.general"),
+        )[0];
+        assert.ok(generalTab, "Expected general settings tab");
+        press(generalTab);
+        const excludedToggle = collectNodesByPredicate(
+          view.tree,
+          (n) =>
+            n.type === "Pressable" &&
+            textContent(n).includes("settings.generalTab.excludedDirsAccordionTitle"),
+        )[0];
+        assert.ok(excludedToggle, "Expected excludedDirs accordion toggle");
+        press(excludedToggle);
+        assertNoFlexInExplicitColumnContainers(
+          view.tree,
+          `TeamSettingsScreen/general(narrow=${narrow})`,
+        );
+        const dirInput = collectNodesByPredicate(
+          view.tree,
+          (n) =>
+            n.type === "TextInput" &&
+            n.props.placeholder === "settings.excludedDirs.inputPlaceholder",
+        )[0];
+        assert.ok(dirInput, "Expected excluded directory TextInput");
+        assert.equal(
+          flattenStyle(dirInput.props.style).flex,
+          narrow ? undefined : 1,
+        );
+        view.unmount();
+      }
+
+      // 3. TeamWorkspacePanel (headerTitleRow, swarmBarLeft, itemTitleRow, and standalone memberItemTitleRow)
+      {
+        const { renderer, samples } = sampleWorkspace();
+        renderer.state.windowDimensions = { width, height: 800 };
+        const { TeamWorkspacePanel } = renderer.load<{
+          TeamWorkspacePanel: AnyComponent;
+        }>("team-panel.tsx");
+        const view = renderer.mount(TeamWorkspacePanel, {
+          ...samples.TeamWorkspacePanel[1],
+          layout,
+        });
+        await settle();
+        assertNoFlexInExplicitColumnContainers(
+          view.tree,
+          `TeamWorkspacePanel(narrow=${narrow})`,
+        );
+
+        // Check headerTitleRow inside headerRow (workspace title in sampleWorkspace is "Review")
+        const headerMatch = findDirectChildOfColumn(
+          view.tree,
+          (child, parent) => {
+            const parentDir = flattenStyle(parent.props.style).flexDirection;
+            return (
+              (parentDir === "column" || parentDir === "row") &&
+              child.type === "View" &&
+              textContent(child) === "Review"
+            );
+          },
+        );
+        assert.ok(headerMatch, `Expected TeamWorkspacePanel headerTitleRow (narrow=${narrow})`);
+        assert.equal(
+          flattenStyle(headerMatch.child.props.style).flex,
+          narrow ? undefined : 1,
+        );
+
+        // Check swarmBarLeft inside swarmBarTopRow
+        const swarmBarMatch = findDirectChildOfColumn(
+          view.tree,
+          (child, parent) => {
+            const parentDir = flattenStyle(parent.props.style).flexDirection;
+            return (
+              (parentDir === "column" || parentDir === "row") &&
+              child.type === "View" &&
+              textContent(child).startsWith("panel.swarm.label")
+            );
+          },
+        );
+        assert.ok(swarmBarMatch, `Expected TeamWorkspacePanel swarmBarLeft (narrow=${narrow})`);
+        assert.equal(
+          flattenStyle(swarmBarMatch.child.props.style).flex,
+          narrow ? undefined : 1,
+        );
+
+        // Check itemTitleRow inside itemHeader (agent card for "worker")
+        const agentTitleMatch = findDirectChildOfColumn(
+          view.tree,
+          (child, parent) => {
+            const parentDir = flattenStyle(parent.props.style).flexDirection;
+            return (
+              (parentDir === "column" || parentDir === "row") &&
+              child.type === "View" &&
+              textContent(child).startsWith("workerbackend")
+            );
+          },
+        );
+        assert.ok(agentTitleMatch, `Expected TeamWorkspacePanel itemTitleRow (narrow=${narrow})`);
+        assert.equal(
+          flattenStyle(agentTitleMatch.child.props.style).flex,
+          narrow ? undefined : 1,
+        );
+
+        // Expand Team Roster accordion to check standalone memberItemTitleRow inside always-column itemCard
+        const membersToggle = collectNodesByPredicate(
+          view.tree,
+          (n) =>
+            n.type === "Pressable" &&
+            textContent(n).includes("panel.rosterAccordionTitle"),
+        )[0];
+        assert.ok(membersToggle, `Expected TeamWorkspacePanel roster toggle (narrow=${narrow})`);
+        press(membersToggle);
+        const firstMember = DEFAULT_TEAM_SETTINGS.presets[0].members[0];
+        const memberTitleMatch = findDirectChildOfColumn(
+          view.tree,
+          (child, parent) =>
+            child.type === "View" &&
+            flattenStyle(parent.props.style).flexDirection === undefined &&
+            textContent(child).startsWith(firstMember.name + firstMember.roleId),
+        );
+        assert.ok(
+          memberTitleMatch,
+          `Expected memberItemTitleRow inside always-column itemCard (narrow=${narrow})`,
+        );
+        assert.equal(
+          flattenStyle(memberTitleMatch.child.props.style).flex,
+          undefined,
+          `Expected memberItemTitleRow to omit flex:1 even when narrow=${narrow}`,
+        );
+        view.unmount();
+      }
+    }
   });
 });

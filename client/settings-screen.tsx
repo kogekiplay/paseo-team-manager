@@ -2625,7 +2625,9 @@ function ReadyTeamSettingsContent({
           flexDirection: isCompactLayout ? "column" : "row",
         },
         overviewSwitchCell: {
-          flex: 1,
+          flex: isCompactLayout ? undefined : 1,
+          width: isCompactLayout ? "100%" : undefined,
+          minWidth: 0,
         },
         overviewSwitchCellBorder: {
           borderTopColor: theme.colors.border,
@@ -2809,7 +2811,9 @@ function ReadyTeamSettingsContent({
           width: "100%",
         },
         flexInput: {
-          flex: 1,
+          flex: isNarrow ? undefined : 1,
+          width: isNarrow ? "100%" : undefined,
+          minWidth: 0,
         },
         actionRow: {
           flexDirection: "row",
@@ -3050,7 +3054,9 @@ function ReadyTeamSettingsContent({
           flexWrap: "wrap",
           alignItems: "center",
           gap: 5,
-          flex: 1,
+          flex: isNarrow ? undefined : 1,
+          width: isNarrow ? "100%" : undefined,
+          minWidth: 0,
         },
         memberName: {
           color: theme.colors.foreground,
@@ -3082,7 +3088,8 @@ function ReadyTeamSettingsContent({
         memberRespLine: {
           color: theme.colors.foregroundMuted,
           fontSize: 12,
-          flex: 1,
+          flex: isCompactLayout ? undefined : 1,
+          width: isCompactLayout ? "100%" : undefined,
           minWidth: 0,
         },
         modalBody: {

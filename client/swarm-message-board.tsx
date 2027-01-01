@@ -356,7 +356,7 @@ function isAgentNavigable(
   return navigableByAgentId.get(trimmed) === true;
 }
 
-function createStyles(theme: PluginTheme, compact: boolean) {
+function createStyles(theme: PluginTheme, compact: boolean, scrollable: boolean) {
   const selectedTint = `${theme.colors.accent}1C`;
   const bannerTint = `${theme.colors.accent}14`;
   const warningTint = `${theme.colors.statusWarning}14`;
@@ -364,7 +364,7 @@ function createStyles(theme: PluginTheme, compact: boolean) {
 
   return StyleSheet.create({
     root: {
-      flex: 1,
+      flex: scrollable ? 1 : undefined,
       gap: 10,
     },
     scrollContent: {
@@ -1710,7 +1710,10 @@ export const SwarmMessageBoard = memo(function SwarmMessageBoard({
   ]);
 
   const compact = layoutMode === "compact";
-  const styles = useMemo(() => createStyles(theme, compact), [compact, theme]);
+  const styles = useMemo(
+    () => createStyles(theme, compact, scrollable),
+    [compact, scrollable, theme],
+  );
   const cardStyles = useMemo(
     () => createMessageCardStyles(theme, compact),
     [compact, theme],

@@ -616,7 +616,8 @@ export function TeamRosterTimelineCard({
           flexDirection: "row",
           alignItems: "center",
           gap: 5,
-          flex: 1,
+          flex: layout.compact ? undefined : 1,
+          width: layout.compact ? "100%" : undefined,
           minWidth: 0,
         },
         sourceText: {

@@ -2589,7 +2589,9 @@ export function SwarmPanelSection({
           flexWrap: "wrap",
           alignItems: "center",
           gap: 6,
-          flex: 1,
+          flex: isNarrow ? undefined : 1,
+          width: isNarrow ? "100%" : undefined,
+          minWidth: 0,
         },
         headerTitle: {
           color: theme.colors.foreground,
