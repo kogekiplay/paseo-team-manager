@@ -569,6 +569,7 @@ export function buildSessionPillRefreshSignature(agent: {
 export type ComposerPillDisplayState =
   | "loading"
   | "error"
+  | "projectless-unavailable"
   | "background"
   | "global-disabled"
   | "root-commander"
@@ -593,6 +594,8 @@ export interface ComposerTeamPillViewInput {
   readonly globalEnabled: boolean;
   readonly settingsLoaded: boolean;
   readonly agentReady: boolean;
+  readonly isProjectlessWorkspace?: boolean;
+  readonly localRoleId?: string | null;
   readonly liveStatus?: string | null;
   readonly sessionState: SessionTeamStateOutput | null;
   readonly loading: boolean;
@@ -675,6 +678,15 @@ export function deriveComposerTeamPillView(
   }
 
   if (input.error && !s) {
+    if (input.isProjectlessWorkspace === true) {
+      return {
+        ...baseEmpty,
+        state: "projectless-unavailable",
+        tone: "muted",
+        pillDisabled: false,
+        roleId: input.localRoleId ?? null,
+      };
+    }
     return {
       ...baseEmpty,
       state: "error",
