@@ -2,6 +2,7 @@ import {
   useAgent,
   useRpc,
   useTranslation,
+  useWorkspace,
   type PluginComposerPillItemProps,
   type PluginComposerPillPopoverProps,
 } from "@getpaseo/plugin/client";
@@ -20,6 +21,7 @@ import {
   type SetSessionTeamModeInput,
 } from "../shared/contracts.ts";
 import { TEAM_MANAGER_ICON } from "../shared/icon.ts";
+import { resolveSessionIdentity } from "../shared/policy.ts";
 import { SETTINGS_ID } from "../shared/settings.ts";
 import { messages } from "./messages.ts";
 import {
@@ -39,6 +41,9 @@ import { useTeamSettingsStore } from "./settings-store.ts";
 type Str = string;
 type Bool = boolean;
 
+const useWorkspaceIfAvailable =
+  typeof useWorkspace === "function" ? useWorkspace : () => null;
+
 function useSessionTeamPillState(agentId: Str, workspaceId: Str) {
   const fetchSessionState = useRpc(getSessionTeamStateRpc);
   const {
@@ -53,6 +58,14 @@ function useSessionTeamPillState(agentId: Str, workspaceId: Str) {
   const refreshSignature = useAgent(agentId, (agent) =>
     buildSessionPillRefreshSignature(agent),
   );
+  // A successful session RPC is authoritative even in a workspace without a project.
+  const isProjectlessWorkspace =
+    useWorkspaceIfAvailable(workspaceId, (workspace) => workspace?.projectId === null) === true;
+  const localRoleId = useAgent(agentId, (agent) => {
+    if (!isProjectlessWorkspace) return null;
+    const identity = resolveSessionIdentity(agent);
+    return identity.kind === "team-member" ? identity.roleId : null;
+  });
 
   const [sessionState, setSessionState] =
     useState<SessionTeamStateOutput | null>(null);
@@ -144,6 +157,8 @@ function useSessionTeamPillState(agentId: Str, workspaceId: Str) {
         globalEnabled: settings.enabled,
         settingsLoaded,
         agentReady,
+        isProjectlessWorkspace,
+        localRoleId,
         liveStatus,
         sessionState,
         loading,
@@ -153,6 +168,8 @@ function useSessionTeamPillState(agentId: Str, workspaceId: Str) {
       settings.enabled,
       settingsLoaded,
       agentReady,
+      isProjectlessWorkspace,
+      localRoleId,
       liveStatus,
       sessionState,
       loading,
@@ -219,6 +236,10 @@ function buildPillLabel(
       return t("composer.loadingLabel");
     case "error":
       return t("composer.errorLabel");
+    case "projectless-unavailable":
+      return view.roleId
+        ? t("composer.projectlessMemberLabel", { role: view.roleId })
+        : t("composer.projectlessLabel");
     case "global-disabled":
       return t("composer.globalDisabledLabel");
     case "conflict":
@@ -403,6 +424,7 @@ function ComposerTeamPillPopover({
   }, [setSessionMode, agentId, view.canReloadNow, toast, t]);
 
   const parentDisplay = view.parentTitle || view.parentAgentId;
+  const projectlessUnavailable = view.state === "projectless-unavailable";
 
   const styles = useMemo(
     () =>
@@ -653,10 +675,19 @@ function ComposerTeamPillPopover({
         </View>
       ) : null}
 
-      {view.state === "error" ? (
-        <View style={styles.dangerBox}>
-          <Text style={styles.dangerTitle}>{t("composer.errorLabel")}</Text>
-          {error ? <Text style={styles.bodyText}>{error}</Text> : null}
+      {projectlessUnavailable || view.state === "error" ? (
+        <View style={projectlessUnavailable ? styles.infoBox : styles.dangerBox}>
+          <Text style={projectlessUnavailable ? styles.boxTitle : styles.dangerTitle}>
+            {projectlessUnavailable ? t("composer.projectlessTitle") : t("composer.errorLabel")}
+          </Text>
+          {projectlessUnavailable && view.roleId ? (
+            <Text style={styles.mutedText}>
+              {t("composer.roleLabel", { role: view.roleId })}
+            </Text>
+          ) : null}
+          <Text style={styles.bodyText}>
+            {projectlessUnavailable ? t("composer.projectlessHint") : error}
+          </Text>
           <Pressable
             accessibilityRole="button"
             onPress={() => void reloadState()}
