@@ -3826,7 +3826,11 @@ export class SwarmRuntimeService {
     const missing = async () => await readClaimRecord("workspace", workspaceId, () => workspace.refresh(), this.signal) === null;
     // current() is local to the handle. Keep the handles refreshed by both
     // passes so the commit guard reads those same caches without host I/O.
-    const agents = [...ids].map(id => ({ id, ref: paseo.agents.ref(id), seq: this.options.getOpenSeq?.(id) }));
+    const key = rootKey(serverId, rootCommanderId);
+    const cached = this.views.get(key)?.context.agentsById;
+    const agents = [...ids].map(id => ({
+      id, ref: paseo.agents.ref(id), seq: this.options.getOpenSeq?.(id), previous: cached?.get(id),
+    }));
     const evidence = new Map<string, string>();
     const cleanup: Array<() => void | Promise<void>> = [];
     let connected: (() => boolean) | undefined;
@@ -3836,16 +3840,19 @@ export class SwarmRuntimeService {
         proof.invalidated = true;
         return false;
       }
-      const view = this.views.get(rootKey(serverId, rootCommanderId));
-      for (const { id, ref, seq } of agents) {
+      const view = this.views.get(key);
+      for (const { id, ref, seq, previous } of agents) {
         if (this.options.getOpenSeq?.(id) !== seq) return false;
         const current = ref.current?.();
         if (current && retiredAgentEvidence(current, rootCommanderId, id) !== evidence.get(id)) {
           proof.invalidated = true;
           return false;
         }
+        // Archiving can leave a live row in the last scan. Both host reads
+        // supersede that row. A new scan during verification can still veto.
         const agent = view?.context.agentsById.get(id);
-        if (agent && !agent.archivedAt && (id === rootCommanderId || agent.status !== "closed")) return false;
+        if (agent && agent !== previous && !agent.archivedAt &&
+            (id === rootCommanderId || agent.status !== "closed")) return false;
       }
       return !proof.invalidated;
     };

@@ -282,6 +282,25 @@ function related(a: Location, b: Location) {
   return a.ancestors.has(b.key) || b.ancestors.has(a.key);
 }
 
+// Before locking only external holders can trigger rediscovery. At commit
+// recheck the caller too, using only local evidence under the gates.
+async function verifyPhysicalLocations(
+  serverId: string, index: Index, locations: Map<string, Location>, externalTo?: string,
+) {
+  const targets = [...locations.values()];
+  const check = new Set<Location>(externalTo === undefined ? targets : []);
+  for (const [holder, entries] of index) {
+    if (holder === externalTo) continue;
+    for (const entry of entries) {
+      if (entry.exclusive || targets.some(target => related(target, entry.location))) check.add(entry.location);
+    }
+  }
+  for (const location of check) {
+    if (await realpath(location.registeredPath) !== location.directory ||
+        await directoryKey(serverId, location.directory) !== location.key) throw new Error("UNVERIFIED_WORKSPACE");
+  }
+}
+
 function overlapsCheckout(checkout: Location, entry: Entry, caseInsensitive?: boolean) {
   if (entry.location.ancestors.has(checkout.key)) return true;
   if (!checkout.ancestors.has(entry.key)) return false;
@@ -714,6 +733,14 @@ export class WorkspaceClaimCoordinator {
     } catch {
       return unavailable();
     }
+    try {
+      await verifyPhysicalLocations(serverId, index, locations, rootCommanderId);
+    } catch {
+      // A deleted checkout leaves the snapshot digest intact. Only recovery
+      // can verify its absence with the host and retire an archived holder.
+      claims.invalidate(pending);
+      return retryAcquisition;
+    }
     const keys = new Set([...locations.values()].map(location => location.key));
     for (const entry of index.get(rootCommanderId) ?? []) keys.add(entry.key);
     keys.add(JSON.stringify([serverId, rootCommanderId]));
@@ -724,7 +751,10 @@ export class WorkspaceClaimCoordinator {
       for (const entries of index.values()) {
         for (const entry of entries) {
           const current = locations.get(entry.workspaceId);
-          if (current && current.key !== entry.key) return unavailable();
+          if (current && current.key !== entry.key) {
+            claims.invalidate(pending);
+            return unavailable();
+          }
         }
       }
       let active = true;
@@ -760,20 +790,11 @@ export class WorkspaceClaimCoordinator {
         try {
           entries = await this.entries(candidate, locations);
           if (entries.length) await refreshExternalPaths(index, rootCommanderId, locations);
-          // resolveWorkspace can invoke an SDK refresh. Only use local filesystem
-          // evidence while either the workspace gates or the Root lock is held.
-          const check = new Set(locations.values());
-          for (const held of index.values()) for (const entry of held) {
-            if (entry.exclusive || [...locations.values()].some(target => related(target, entry.location))) check.add(entry.location);
-          }
-          for (const location of check) {
-            if (await realpath(location.registeredPath) !== location.directory ||
-                await directoryKey(serverId, location.directory) !== location.key) return unavailable();
-          }
         } catch (error) {
           return error instanceof InvalidPath ? { ok: false, code: "INVALID_CLAIM_PATH" } as const : unavailable();
         }
         try {
+          await verifyPhysicalLocations(serverId, index, locations);
           await this.verify(serverId, claims, index);
         } catch {
           claims.invalidate(pending);
