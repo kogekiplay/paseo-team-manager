@@ -1836,7 +1836,7 @@ export function SwarmDashboardPanel({
         () =>
           sendRetryablePoolWrite({
             unconfirmed: unconfirmedPoolWritesRef.current,
-            target: `rule:${message.messageId}`,
+            target: `rule:${message.messageId}:${expectedVersion}`,
             content: {
               decision,
               messageId: message.messageId,

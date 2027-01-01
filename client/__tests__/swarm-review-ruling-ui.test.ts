@@ -23,6 +23,12 @@ import {
 } from "../../shared/contracts.ts";
 import type { SwarmEvent } from "../../shared/swarm-events.ts";
 import {
+  createSwarmBoard,
+  postSwarmMessage,
+  ruleSwarmFinding,
+  type SwarmBoard,
+} from "../../shared/swarm-board.ts";
+import {
   SwarmActivityController,
   type SwarmActivityTransport,
 } from "../swarm-activity-store.ts";
@@ -1132,6 +1138,269 @@ describe("v0.24.0 Review Ruling UI: Dashboard Overview rulings panel & Board inl
     assert.equal(boardUi.sent.decide[0]!.expectedVersion, 4);
     assert.equal(boardUi.sent.decide[0]!.decision, "reject_finding");
     assert.equal(boardUi.has("swarm-message-board-ruling-notice"), true);
+  });
+
+  it("regression (message-65): isolates retry keys by expectedVersion with real ruleSwarmFinding across Overview and Board", async () => {
+    const identity = {
+      serverId: "host-1",
+      rootCommanderId: "cmd-1",
+      runId: "run-ruling",
+      generation: 1,
+    };
+    const commanderActor = {
+      ...identity,
+      agentId: "cmd-1",
+      roleId: "commander",
+      bound: true,
+    };
+    const reviewerActor = {
+      ...identity,
+      agentId: "agent-reviewer",
+      roleId: "reviewer",
+      bound: true,
+    };
+
+    const createRealBoardFixture = () => {
+      let nowMs = 1_700_000_000_000;
+      const created = createSwarmBoard({ ...identity, nowMs });
+      assert.equal(created.ok, true);
+      nowMs += 1_000;
+      const posted = postSwarmMessage(created.board, {
+        actor: reviewerActor,
+        kind: "blocker",
+        summary: "Rollback risk",
+        body: "Rollback leaks write lock",
+        operationId: "post-blocker-1",
+        nowMs,
+      });
+      assert.equal(posted.ok, true);
+      let liveBoard: SwarmBoard = posted.board;
+      assert.equal(liveBoard.messages[0]?.messageId, "message-1");
+      assert.equal(liveBoard.messages[0]?.revision, 1);
+
+      const project = (includePool: boolean): WorkspaceSwarmBoardSummary =>
+        makeBoard({
+          ...(includePool ? makePool() : {}),
+          runId: liveBoard.runId,
+          generation: liveBoard.generation,
+          revision: liveBoard.revision,
+          eventSeq: liveBoard.revision,
+          recentMessages: liveBoard.messages.map((m) => ({
+            messageId: m.messageId,
+            kind: m.kind,
+            revision: m.revision,
+            ...(m.ruling ? { ruling: m.ruling } : {}),
+            fromAgentId: m.authorAgentId,
+            fromRoleId: m.authorRoleId,
+            toAgentId: m.toAgentIds[0] ?? null,
+            toRoleId: m.toRoleIds[0] ?? null,
+            taskId: m.taskId ?? null,
+            createdAtMs: m.createdAtMs,
+            body: m.body,
+          })),
+        });
+
+      const applyRuling = (input: {
+        readonly messageId: string;
+        readonly decision: "accepted" | "rejected";
+        readonly reason: string;
+        readonly expectedVersion: number;
+        readonly operationId: string;
+      }) => {
+        nowMs += 1_000;
+        const result = ruleSwarmFinding(liveBoard, {
+          actor: commanderActor,
+          messageId: input.messageId,
+          decision: input.decision,
+          reason: input.reason,
+          expectedVersion: input.expectedVersion,
+          operationId: input.operationId,
+          nowMs,
+        });
+        if (result.ok) {
+          liveBoard = result.board;
+        }
+        return result;
+      };
+
+      return {
+        getBoard: () => liveBoard,
+        project,
+        applyRuling,
+      };
+    };
+
+    const sameReason = "Fix rollback lock release before merge";
+
+    for (const surface of ["overview", "board"] as const) {
+      const ids =
+        surface === "overview"
+          ? {
+              accept: "swarm-pool-ruling-accept-message-1",
+              change: "swarm-pool-ruling-change-message-1",
+              input: "swarm-pool-ruling-reason-message-1",
+              submit: "swarm-pool-ruling-confirm-message-1",
+              cancel: "swarm-pool-ruling-cancel-message-1",
+              form: "swarm-pool-ruling-form-message-1",
+            }
+          : {
+              accept: "board-ruling-accept-message-1",
+              change: "board-ruling-change-message-1",
+              input: "board-ruling-input-message-1",
+              submit: "board-ruling-submit-message-1",
+              cancel: "board-ruling-cancel-message-1",
+              form: "board-ruling-form-message-1",
+            };
+
+      // Part 1: Receipt lost on v1 -> external reject to v3 -> close old draft ->
+      // reopen override on v3 with identical reason -> fresh opId & expectedVersion=3 -> board becomes accepted
+      {
+        const fixture = createRealBoardFixture();
+        let dropFirstReceipt = true;
+        const replayedFlags: boolean[] = [];
+
+        const ui = await mountDashboard({
+          workspaceState: {
+            reviewRulingsSupported: true,
+            poolProjectionVersion: surface === "overview" ? 1 : undefined,
+          },
+          board: fixture.project(surface === "overview"),
+          tab: surface,
+          decideHandler: async (input) => {
+            const res = fixture.applyRuling({
+              messageId: input.messageId!,
+              decision:
+                input.decision === "accept_finding" ? "accepted" : "rejected",
+              reason: input.reason!,
+              expectedVersion: input.expectedVersion,
+              operationId: input.operationId,
+            });
+            if (!res.ok) {
+              return { ok: false, mode: "rejected", code: res.code };
+            }
+            replayedFlags.push(res.replayed);
+            if (dropFirstReceipt) {
+              dropFirstReceipt = false;
+              throw new Error("connection lost after commit");
+            }
+            return { ok: true, mode: "applied" };
+          },
+        });
+
+        if (surface === "overview") {
+          await ui.press("swarm-overview-pool-rulings");
+        }
+        await ui.press(ids.accept);
+        await ui.type(ids.input, sameReason);
+        await ui.press(ids.submit);
+
+        // First submit committed on server (rev=2, accepted), but receipt was lost.
+        assert.equal(ui.sent.decide.length, 1);
+        assert.equal(ui.sent.decide[0]!.expectedVersion, 1);
+        assert.equal(fixture.getBoard().revision, 2);
+        assert.equal(fixture.getBoard().messages[0]?.ruling?.decision, "accepted");
+        assert.equal(ui.has(ids.form), true);
+
+        // External ruling rejects message-1 at rev=3.
+        const externalReject = fixture.applyRuling({
+          messageId: "message-1",
+          decision: "rejected",
+          reason: "Externally rejected at rev 3",
+          expectedVersion: 2,
+          operationId: "external-reject-op",
+        });
+        assert.equal(externalReject.ok, true);
+        assert.equal(fixture.getBoard().revision, 3);
+        assert.equal(fixture.getBoard().messages[0]?.ruling?.decision, "rejected");
+        assert.equal(fixture.getBoard().messages[0]?.ruling?.revision, 3);
+
+        // Sync updated rev=3 board into UI, then close old draft and reopen override on rev=3.
+        await ui.pushConcurrentBoardUpdate(
+          fixture.project(surface === "overview"),
+          [makeFindingRuledEvent(3, "REJECTED", { revision: 3, messageId: "message-1" })],
+        );
+        await ui.press(ids.cancel);
+        assert.equal(ui.has(ids.form), false);
+
+        await ui.press(ids.change);
+        await ui.type(ids.input, sameReason);
+        await ui.press(ids.submit);
+
+        // Must send a BRAND NEW operationId and expectedVersion=3 (never replay v1 opId).
+        assert.equal(ui.sent.decide.length, 2);
+        assert.notEqual(
+          ui.sent.decide[1]!.operationId,
+          ui.sent.decide[0]!.operationId,
+          `${surface}: new draft on v3 must not replay lost v1 operationId`,
+        );
+        assert.equal(ui.sent.decide[1]!.expectedVersion, 3);
+        assert.equal(ui.sent.decide[1]!.decision, "accept_finding");
+        assert.equal(ui.sent.decide[1]!.reason, sameReason);
+        assert.deepEqual(replayedFlags, [false, false]);
+        assert.equal(fixture.getBoard().revision, 4);
+        assert.equal(fixture.getBoard().messages[0]?.ruling?.decision, "accepted");
+        assert.equal(fixture.getBoard().messages[0]?.ruling?.revision, 4);
+        assert.equal(fixture.getBoard().messages[0]?.ruling?.reason, sameReason);
+      }
+
+      // Part 2: Same open draft retried directly after dropped receipt still reuses opId & expectedVersion=1
+      {
+        const fixture = createRealBoardFixture();
+        let dropFirstReceipt = true;
+        const replayedFlags: boolean[] = [];
+
+        const ui = await mountDashboard({
+          workspaceState: {
+            reviewRulingsSupported: true,
+            poolProjectionVersion: surface === "overview" ? 1 : undefined,
+          },
+          board: fixture.project(surface === "overview"),
+          tab: surface,
+          decideHandler: async (input) => {
+            const res = fixture.applyRuling({
+              messageId: input.messageId!,
+              decision:
+                input.decision === "accept_finding" ? "accepted" : "rejected",
+              reason: input.reason!,
+              expectedVersion: input.expectedVersion,
+              operationId: input.operationId,
+            });
+            if (!res.ok) {
+              return { ok: false, mode: "rejected", code: res.code };
+            }
+            replayedFlags.push(res.replayed);
+            if (dropFirstReceipt) {
+              dropFirstReceipt = false;
+              throw new Error("connection lost after commit");
+            }
+            return { ok: true, mode: "applied" };
+          },
+        });
+
+        if (surface === "overview") {
+          await ui.press("swarm-overview-pool-rulings");
+        }
+        await ui.press(ids.accept);
+        await ui.type(ids.input, sameReason);
+        await ui.press(ids.submit);
+        assert.equal(ui.sent.decide.length, 1);
+        assert.equal(ui.has(ids.form), true);
+
+        // Retry directly without closing the open draft -> idempotent replay on v1
+        await ui.press(ids.submit);
+        assert.equal(ui.sent.decide.length, 2);
+        assert.equal(
+          ui.sent.decide[1]!.operationId,
+          ui.sent.decide[0]!.operationId,
+          `${surface}: direct retry on open draft must reuse operationId`,
+        );
+        assert.equal(ui.sent.decide[1]!.expectedVersion, 1);
+        assert.deepEqual(replayedFlags, [false, true]);
+        assert.equal(ui.has(ids.form), false);
+        assert.equal(fixture.getBoard().revision, 2);
+        assert.equal(fixture.getBoard().messages[0]?.ruling?.decision, "accepted");
+      }
+    }
   });
 });
 
