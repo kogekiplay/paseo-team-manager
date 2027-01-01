@@ -116,7 +116,7 @@ import { captureSwarmTurnOrigin, inspectSwarmTurnOutput, type SwarmTurnErrorCode
 import {
   PERMISSION_RETRY_MS, SwarmPermissionAlerts, type SwarmPermissionRequest, type SwarmPermissionResolution,
 } from "./swarm-permission.ts";
-import { evaluateSwarmStall } from "./swarm-stall.ts";
+import { evaluateSwarmStall, isAllSwarmTasksTerminal, pauseSwarmReview } from "./swarm-stall.ts";
 import {
   committedWriteFailure, WorkspaceClaimCoordinator, type WorkspaceClaimLease, type WorkspaceClaimRoot,
   projectWorkspaceClaimRoot, workspaceClaimIds,
@@ -1565,9 +1565,23 @@ function stagePoolPlan(root: PreparedRoot, state: SwarmRootRuntimeState, actor: 
   // The plan identity covers resize targets, CAS and Brief as well as the expanded tasks.
   const receipt = { ...result.receipt, fingerprint: planFingerprint(input) };
   const key = JSON.stringify([actor.agentId, input.operationId]);
+  let stallState: SwarmRootPatch["stallState"];
+  if (tasks.length) {
+    // The first event of this plan supersedes every Stall already queued for delivery.
+    stallState = {
+      lastProgressAtMs: Math.max(nowMs, state.stallState?.lastProgressAtMs ?? 0),
+      lastProgressEventSeq: readSwarmJournal(state).seq + 1,
+      reminderCount: 0, lastReminderAtMs: null, paused: false,
+    };
+  } else if (actor.agentId === board.rootCommanderId &&
+      targets.every(target => target.count <= (pool.desiredByRole[target.roleId.toLowerCase()] ?? 0)) &&
+      isAllSwarmTasksTerminal(result.board)) {
+    stallState = pauseSwarmReview(result.board, state.stallState, nowMs);
+  }
   const patch = {
     board: { ...result.board, poolOperationDigests: { ...result.board.poolOperationDigests, [key]: receipt } },
     reservations: state.reservations, ...resized,
+    ...(stallState && { stallState }),
     poolPolicyGeneration: computeSwarmPoolPolicyGeneration(context.swarm.configured),
   };
   const noted = stagePoolHandoffs(state, patch, tasks);
@@ -6665,6 +6679,7 @@ export class SwarmRuntimeService {
     }
     if (saved.ok && "poolVersion" in saved && !saved.replayed) {
       await this.scheduler(paseo, localServerId).schedule(key);
+      void this.watchdog.notifyRootActivity(key).catch(() => {});
       const current = this.store.getState(localServerId, rootCommanderId);
       if (current?.workerPool && current.board.runId === saved.runId) {
         const receipt = findSwarmOperation(current.board, member.agentId, input.operationId);

@@ -24,10 +24,11 @@ import {
   type SwarmRuntimePrivateState, type SwarmParentAlertRecord, type SwarmParentAlertOverflow, type SwarmCapacityDeferral,
 } from "../shared/swarm-runtime-state.ts";
 import { hasPendingParentReceipt, swarmPrivateFields } from "./swarm-snapshot-compat.ts";
+import { isAllSwarmTasksTerminal, isSwarmAgentBusy, isSwarmStallPauseConfirmed, pauseSwarmReview } from "./swarm-stall.ts";
 import type { HostAgentQueueState } from "./paseo-types.ts";
 import type { SwarmTurnErrorCode } from "./swarm-turn-error.ts";
 
-export { swarmMemberDeliveryKey };
+export { isSwarmAgentBusy, swarmMemberDeliveryKey };
 
 export interface SwarmDoorbellAgentState {
   status: string;
@@ -49,12 +50,6 @@ export interface SwarmDoorbellAgentState {
   queue: { held: boolean; items: readonly Pick<HostAgentQueueState["items"][number], "id">[] };
 }
 
-export function isSwarmAgentBusy(state: SwarmDoorbellAgentState): boolean {
-  return state.status !== "idle" || !!(state.isBusy || state.activeTurn || state.nextTurnPending ||
-    state.pendingPermission || state.pendingPermissions?.length || state.pendingPermissionsCount ||
-    state.waitingOn || state.localWaitingOn || state.queue.held || state.queue.items.length);
-}
-
 export interface SwarmDoorbellRoot extends SwarmRoutingContext, SwarmRuntimePrivateState {
   journal?: SwarmJournal;
   resumingOwners?: ReadonlySet<string>;
@@ -69,7 +64,7 @@ export interface SwarmDoorbellRoot extends SwarmRoutingContext, SwarmRuntimePriv
 }
 
 export interface SwarmDoorbellPatch extends Pick<SwarmRuntimePrivateState,
-  "deliveryState" | "pendingNotifications" | "criticalAlerts" | "wakeAttempts" | "failureKeys" |
+  "deliveryState" | "stallState" | "pendingNotifications" | "criticalAlerts" | "wakeAttempts" | "failureKeys" |
   "parentAlerts" | "parentAlertOverflows" | "parentAlertDedupKeys" | "capacityDeferrals"> {
   context?: { explicitEvents: SwarmEventDraft[] };
   parentAlertOverflowAdded?: number;
@@ -165,7 +160,7 @@ function staleCriticalAlert(board: SwarmBoard, alert: NonNullable<SwarmRuntimePr
   return staleTaskWake(board, { ...alert, escalation: alert.kind }, "blocker");
 }
 
-function staleIntent(root: { board: SwarmBoard; journal?: SwarmJournal }, intent: Intent) {
+function staleIntent(root: Pick<SwarmDoorbellRoot, "board" | "journal" | "stallState">, intent: Intent) {
   // Returning a collaborative seat can reopen and settle the same task attempt.
   if (intent.wakeReason === "completion") {
     const latest = root.journal?.events.findLast(event => event.taskId === intent.taskId &&
@@ -173,9 +168,17 @@ function staleIntent(root: { board: SwarmBoard; journal?: SwarmJournal }, intent
     if (latest && (latest.seq > intent.throughSeq || (latest.actorAgentId && intent.actorAgentId &&
         latest.actorAgentId !== intent.actorAgentId))) return true;
   }
-  if (intent.wakeReason === "stall" && root.journal?.events.some(event =>
-    event.seq === intent.throughSeq && event.summary === "directed_request")) {
-    return !root.board.tasks.some(isUnfinishedSwarmTask);
+  if (intent.wakeReason === "stall") {
+    if ((root.stallState?.lastProgressEventSeq ?? 0) > intent.throughSeq) return true;
+    // Older pool snapshots did not advance the clock on enqueue. The journal orders same-ms
+    // writes, and task creation times survive eviction of the original events.
+    if (root.journal?.events.some(event => event.seq > intent.throughSeq && event.kind === "task_created")) return true;
+    const stall = root.journal?.events.find(event => event.seq === intent.throughSeq);
+    const atMs = stall?.atMs ?? root.stallState?.lastReminderAtMs;
+    if (atMs != null && root.board.tasks.some(task => task.createdAtMs > atMs)) return true;
+    if (stall?.summary === "directed_request") {
+      return !root.board.tasks.some(isUnfinishedSwarmTask);
+    }
   }
   const revision = intent.revision ?? (intent.escalation === "TASK_BLOCKED"
     ? root.journal?.events.find(event => event.seq === intent.fromSeq)?.revision : undefined);
@@ -1003,6 +1006,20 @@ function unreadRequests(cursor: SwarmDeliveryState, through: number, items: Auth
   return { firstUnreadRequestSeq: seqs[0], unreadRequestSeqs: seqs.length ? seqs : undefined };
 }
 
+function readCurrentReview(root: SwarmDoorbellRoot, lastReadSeq: number, readSeqs: ReadonlySet<number>) {
+  const journal = readSwarmJournal(root);
+  const covered = (seq: number) => lastReadSeq >= seq || readSeqs.has(seq);
+  // A clock reconstructed from the board can lack a progress sequence. Pool edits and receipts
+  // at the journal head do not represent task or contract progress.
+  const progressSeq = root.stallState?.lastProgressEventSeq || journal.events.findLast(event =>
+    event.kind === "status_changed" || event.kind === "contract_updated" || event.taskVersion !== undefined)?.seq;
+  if (progressSeq && covered(progressSeq)) return true;
+  // A tail page can cover the latest reminder even when a gap pins the contiguous cursor.
+  const stall = journal.events.findLast(event => event.kind === "peer_wake" && event.wakeReason === "stall");
+  if (stall && stall.seq > (progressSeq ?? 0)) return covered(stall.seq);
+  return !progressSeq && journal.seq > 0 && lastReadSeq >= journal.seq;
+}
+
 // Task transitions and their notification receipts must be committed together,
 // including a resident's atomic done + next assignment.
 export function retireSwarmTaskWakes(
@@ -1018,9 +1035,21 @@ export function retireSwarmTaskWakes(
         (task.status !== prior.status && (prior.status === "done" || task.status === "done" || task.status === "failed")) ||
         (stillBlocked(state.board, prior) && !stillBlocked(board, task)))) retired.add(task.taskId);
   }
+  const retiredSeqs = new Set<number>();
+  // A new plan can supersede a Stall before any of its tasks have finished.
+  if (state.pendingNotifications?.length) {
+    const root = { board, journal: state.journal, stallState: state.stallState };
+    const remaining = state.pendingNotifications.filter(item => {
+      if (item.needsResync || (!retired.size && item.wakeReason !== "stall")) return true;
+      const resolved = item.taskId && retired.has(item.taskId) && item.wakeReason === "mention";
+      if (!resolved && !staleIntent(root, item)) return true;
+      retiredSeqs.add(item.throughSeq);
+      return false;
+    });
+    if (retiredSeqs.size) patch.pendingNotifications = remaining;
+  }
   if (!retired.size) return patch;
   const allEnded = !board.tasks.some(isUnfinishedSwarmTask);
-  const retiredSeqs = new Set<number>();
   for (const event of readSwarmJournal(state).events) {
     if ((event.taskId && retired.has(event.taskId)) || (event.toTaskId && retired.has(event.toTaskId))) retiredSeqs.add(event.seq);
   }
@@ -1034,15 +1063,6 @@ export function retireSwarmTaskWakes(
         fromSeq: alert.eventSeq, throughSeq: alert.eventSeq, count: 1, reason: "blocker",
         taskId: alert.taskId, attempt: alert.attempt,
       }, "suppressed", "STALE_INTENT"));
-      return false;
-    });
-  }
-  if (state.pendingNotifications) {
-    patch.pendingNotifications = state.pendingNotifications.filter(item => {
-      if (item.needsResync) return true;
-      const resolved = item.taskId && retired.has(item.taskId) && item.wakeReason === "mention";
-      if (!resolved && !staleIntent({ board, journal: state.journal }, item)) return true;
-      retiredSeqs.add(item.throughSeq);
       return false;
     });
   }
@@ -2012,12 +2032,19 @@ export class SwarmDoorbell {
           frozenRecipientId: undefined, frozenSourceAgentId: undefined };
       }) : undefined;
       const settled = parentAlerts?.some((alert, index) => alert !== existing![index]);
-      if (!settled && lastReadSeq === cursor.lastReadSeq && unread.firstUnreadRequestSeq === cursor.firstUnreadRequestSeq &&
+      // Use the full read's snapshot sequence across cursor gaps. New work may have committed since that snapshot.
+      const pauseReview = agentId === rootId && !isSwarmStallPauseConfirmed(root.stallState) &&
+        isAllSwarmTasksTerminal(root.board) &&
+        ((action === "read" && !taskId && readCurrentReview(root, upToSeq, readSeqs)) ||
+          (action === "events" && readCurrentReview(root, lastReadSeq, readSeqs)));
+      if (!pauseReview && !settled && lastReadSeq === cursor.lastReadSeq &&
+          unread.firstUnreadRequestSeq === cursor.firstUnreadRequestSeq &&
           unread.unreadRequestSeqs?.length === cursor.unreadRequestSeqs?.length &&
           (!remaining || (remaining.pendingNotifications.length === (root.pendingNotifications?.length ?? 0) &&
             remaining.criticalAlerts?.length === root.criticalAlerts?.length))) return;
       await this.commitParentChanges(root, {
         deliveryState: { ...root.deliveryState, [key]: { ...cursor, lastReadSeq, ...unread } },
+        ...(pauseReview && { stallState: pauseSwarmReview(root.board, root.stallState, this.now()) }),
         ...remaining, ...(settled && { parentAlerts }),
       });
     });

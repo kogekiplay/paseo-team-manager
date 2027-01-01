@@ -14,7 +14,7 @@ import {
 import { matchesSwarmRunScope } from "../shared/swarm-scope.ts";
 import { rankSwarmPoolTasks } from "../shared/swarm-task-pool.ts";
 import type { PoolWorker } from "../shared/swarm-worker-pool.ts";
-import { isSwarmAgentBusy, type SwarmDoorbellAgentState } from "./swarm-doorbell.ts";
+import type { SwarmDoorbellAgentState } from "./swarm-doorbell.ts";
 import { hasUnsettledParentAlerts, hasUnsettledPoolWorkers, hasUnsettledSwarmDispatch } from "./swarm-snapshot-compat.ts";
 
 type StallMember = SwarmRoutingMember & SwarmDoorbellAgentState;
@@ -61,7 +61,29 @@ export interface SwarmStallResult {
 const dispatching = new Set(["staged", "provisioning", "workspace_ready", "creating", "bound", "queued", "outcome_unknown"]);
 const terminal = (task: SwarmTask) => task.status === "done" || task.status === "failed";
 
-function progress(input: SwarmStallInput): SwarmStallState {
+export function isSwarmAgentBusy(state: SwarmDoorbellAgentState): boolean {
+  return state.status !== "idle" || !!(state.isBusy || state.activeTurn || state.nextTurnPending ||
+    state.pendingPermission || state.pendingPermissions?.length || state.pendingPermissionsCount ||
+    state.waitingOn || state.localWaitingOn || state.queue.held || state.queue.items.length);
+}
+
+export function isAllSwarmTasksTerminal(board: SwarmBoard): boolean {
+  return board.tasks.length > 0 && board.brief?.status !== "pending" && board.tasks.every(task =>
+    (terminal(task) || !!task.dropped) && task.approvalState !== "proposed" &&
+    !task.awaitingRedispatch && !task.needsContractReview);
+}
+
+export function isSwarmStallPauseConfirmed(state?: SwarmStallState): boolean {
+  return !!state?.paused && (state.lastReminderAtMs !== null || state.reminderCount >= limits.maxStallReminders);
+}
+
+export function pauseSwarmReview(board: SwarmBoard, prior: SwarmStallState | undefined, nowMs: number): SwarmStallState {
+  const state = prior ?? progress({ board, nowMs });
+  return { ...state, paused: true, lastReminderAtMs: state.lastReminderAtMs ?? nowMs };
+}
+
+function progress(input: Pick<SwarmStallInput,
+  "board" | "stallState" | "nowMs" | "lastProgressAtMs" | "lastProgressEventSeq">): SwarmStallState {
   const { board, stallState: prior } = input;
   // Messages, read receipts and peer_wake commits can update the Root independently of the work.
   let at = Math.max(board.createdAtMs, board.brief?.updatedAtMs ?? 0, input.lastProgressAtMs ?? 0);
@@ -112,7 +134,7 @@ function canSchedule(input: SwarmStallInput, workers: readonly PoolWorker[]) {
 }
 
 function chooseActor(
-  input: SwarmStallInput, eligible: readonly StallMember[],
+  input: SwarmStallInput, eligible: readonly StallMember[], stallState: SwarmStallState,
 ): SwarmStallActor | null {
   const { board, reservations, deliveryState } = input;
   const tasks = new Map(board.tasks.map(task => [task.taskId, task]));
@@ -170,6 +192,19 @@ function chooseActor(
     }
   }
   if (!root) return null;
+  if (isAllSwarmTasksTerminal(board)) {
+    const review = { agentId: root.agentId, reason: "review" as const };
+    // Preserve the usual review priority on timestamp ties. Older work belongs to a previous cycle.
+    const candidates = [
+      ...board.contracts.filter(contract => contract.status === "proposed"),
+      ...board.tasks.filter(task => task.status === "failed" && !task.dropped),
+      ...board.tasks.filter(task => task.integrationStatus === "pending_review"),
+    ];
+    const latest = candidates.filter(item => item.updatedAtMs >= stallState.lastProgressAtMs)
+      .sort((a, b) => b.updatedAtMs - a.updatedAtMs)[0];
+    if (!latest) return review;
+    return "contractKey" in latest ? { ...review, contractKey: latest.contractKey } : { ...review, taskId: latest.taskId };
+  }
   if (board.brief?.status === "pending") return { agentId: root.agentId, reason: "review" };
   const proposal = board.contracts.find(contract => contract.status === "proposed");
   if (proposal) return { agentId: root.agentId, reason: "review", contractKey: proposal.contractKey };
@@ -214,8 +249,10 @@ export function evaluateSwarmStall(input: SwarmStallInput): SwarmStallResult {
   if (stallState.reminderCount >= limits.maxStallReminders) stallState.paused = true;
   // A pause without a reminder timestamp records NO_SAFE_ACTOR. Keep checking
   // for a recovered actor without spending a reminder or relying on journal retention.
-  if (stallState.paused && (stallState.lastReminderAtMs !== null || stallState.reminderCount >= limits.maxStallReminders)) {
-    return skip();
+  if (isSwarmStallPauseConfirmed(stallState)) return skip();
+  // Older snapshots can already have sent a terminal review without pausing.
+  if (stallState.reminderCount > 0 && isAllSwarmTasksTerminal(board)) {
+    return { ...skip(), stallState: pauseSwarmReview(board, stallState, nowMs) };
   }
   const directory = swarmRoutingDirectory(input);
   const members = input.members.flatMap(host => {
@@ -283,7 +320,7 @@ export function evaluateSwarmStall(input: SwarmStallInput): SwarmStallResult {
   if (settled && (board.claims?.length || board.fileClaims?.length || board.returnedWorktrees?.length ||
       input.executionLeases?.some(lease => lease.status === "active") || input.workerPool?.leases.some(lease => lease.status === "active") ||
       hasUnsettledPoolWorkers(input) || hasUnsettledParentAlerts(input) || hasUnsettledSwarmDispatch(input))) return retry();
-  const actor = chooseActor(input, eligible);
+  const actor = chooseActor(input, eligible, stallState);
   if (!actor) {
     const next = skip(nowMs + limits.stallAfterMs);
     if (stallState.paused) return next;
@@ -293,7 +330,8 @@ export function evaluateSwarmStall(input: SwarmStallInput): SwarmStallResult {
   }
   stallState.reminderCount++;
   stallState.lastReminderAtMs = nowMs;
-  stallState.paused = (settled && actor.reason === "review") || stallState.reminderCount >= limits.maxStallReminders;
+  stallState.paused = (actor.reason === "review" && isAllSwarmTasksTerminal(board)) ||
+    stallState.reminderCount >= limits.maxStallReminders;
   return { actor, stallState, nextDeadlineMs: stallState.paused ? null : nowMs + limits.stallAfterMs };
 }
 

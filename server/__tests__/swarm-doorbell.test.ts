@@ -11,8 +11,8 @@ import { SWARM_DOORBELL_LIMITS as limits } from "../../shared/swarm-routing.ts";
 import { initialSwarmDeliveryState, SwarmParentAlertKindSchema, SwarmRuntimePrivateStateSchema } from "../../shared/swarm-runtime-state.ts";
 import type { SwarmRunMember } from "../../shared/swarm-scope.ts";
 import {
-  stageSwarmParentAlert, SwarmDoorbell, swarmMemberDeliveryKey, type SwarmDoorbellAgentState, type SwarmDoorbellDependencies,
-  type SwarmDoorbellRoot,
+  retireSwarmTaskWakes, stageSwarmParentAlert, SwarmDoorbell, swarmMemberDeliveryKey,
+  type SwarmDoorbellAgentState, type SwarmDoorbellDependencies, type SwarmDoorbellRoot,
 } from "../swarm-doorbell.ts";
 
 const scope = { serverId: "local", rootCommanderId: "root", runId: "run", generation: 1 };
@@ -187,6 +187,78 @@ test("a Root Stall can address itself while ordinary self-mentions stay suppress
   f.intent("root", "root");
   await f.bell.flush("root", "root");
   assert.equal(f.sent.length, 1);
+});
+
+test("only a full commander read acknowledges terminal review, even with an unchanged cursor", async t => {
+  const f = fixture();
+  t.after(() => f.bell.dispose());
+  const seq = f.append({ kind: "status_changed", taskId: "T0", toStatus: "failed" });
+  f.root.board.tasks[0].status = "failed";
+  const prior = { lastProgressAtMs: 2, lastProgressEventSeq: seq, reminderCount: 0, lastReminderAtMs: null, paused: true };
+  f.root.stallState = prior;
+  const read = (id: string, taskId?: string) =>
+    f.bell.markAgentRead("root", id, seq, f.key(id), () => true, taskId, "read");
+  await read("root");
+  assert.equal(f.cursor("root").lastReadSeq, seq);
+  assert.deepEqual(f.root.stallState, prior);
+  f.root.board.tasks[1].status = "done";
+  await read("w1");
+  await read("root", "T0");
+  assert.deepEqual(f.root.stallState, prior);
+  await read("root");
+  assert.deepEqual(f.root.stallState, { ...prior, lastReminderAtMs: 10 });
+  const acknowledged = f.root.stallState;
+  await f.advance(100);
+  await read("root");
+  assert.equal(f.root.stallState, acknowledged);
+});
+
+test("a full read cannot acknowledge a failure committed before its receipt takes the root lock", async t => {
+  const f = fixture(1);
+  t.after(() => f.bell.dispose());
+  const [task] = f.root.board.tasks;
+  task.status = "claimed";
+  const snapshot = f.append({ kind: "task_created", taskId: task.taskId }, { kind: "pool_changed" },
+    { kind: "claimed", taskId: task.taskId, attempt: task.attempt, ownerAgentId: "w0" });
+  const read = (seq: number) =>
+    f.bell.markAgentRead("root", "root", seq, f.key("root"), event => event.seq === snapshot, undefined, "read");
+  const receipt = read(snapshot);
+  task.status = "failed";
+  const failed = f.append({ kind: "status_changed", taskId: task.taskId, toStatus: "in_progress" },
+    { kind: "task_updated", taskId: task.taskId }, { kind: "status_changed", taskId: task.taskId, toStatus: "failed" });
+  f.root.stallState = { lastProgressAtMs: 10, lastProgressEventSeq: failed, reminderCount: 0, lastReminderAtMs: null, paused: false };
+  await receipt;
+  assert.equal(f.root.stallState.paused, false);
+  await read(failed);
+  assert.equal(f.cursor("root").lastReadSeq, 0);
+  assert.equal(f.root.stallState.paused, true);
+});
+
+test("a tail page acknowledges current progress or the latest Stall across a gap, but skips older events", async t => {
+  for (const { page, savedSeq } of [
+    { page: "progress", savedSeq: true }, { page: "stall", savedSeq: true }, { page: "stall", savedSeq: false },
+  ]) {
+    const f = fixture(1);
+    t.after(() => f.bell.dispose());
+    f.root.board.tasks[0].status = "failed";
+    const stall: SwarmEventDraft = { kind: "peer_wake", wakeReason: "stall", targetAgentId: "root", summary: "review" };
+    f.append({ kind: "task_created", taskId: "T0" });
+    const old = f.append(stall);
+    const progress = f.append({ kind: "status_changed", taskId: "T0", toStatus: "failed" });
+    const latest = f.append(stall);
+    const other = f.append({ kind: "pool_changed" });
+    const prior = { lastProgressAtMs: 2, lastProgressEventSeq: savedSeq ? progress : 0,
+      reminderCount: 1, lastReminderAtMs: 8, paused: false };
+    f.root.stallState = prior;
+    const read = (seq: number) =>
+      f.bell.markAgentRead("root", "root", seq, f.key("root"), event => event.seq === seq, undefined, "events");
+    await read(old);
+    await read(other);
+    assert.deepEqual(f.root.stallState, prior);
+    await read(page === "progress" ? progress : latest);
+    assert.equal(f.cursor("root").lastReadSeq, 0);
+    assert.deepEqual(f.root.stallState, { ...prior, paused: true });
+  }
 });
 
 test("capacity deferral escalates once per continuous wait and clears on recovery", async t => {
@@ -733,6 +805,53 @@ function completeBranch(f: ReturnType<typeof fixture>, index: number) {
     fromSeq: seq, throughSeq: seq });
   return seq;
 }
+
+function queueFailureReview(f: ReturnType<typeof fixture>) {
+  f.root.board.tasks[0].status = "failed";
+  const source = { actorAgentId: "root", taskId: "T0", attempt: 1, wakeReason: "stall" as const };
+  const seq = f.append({ ...source, kind: "peer_wake", targetAgentId: "root", deliveryStatus: "deferred", summary: "review" });
+  f.root.pendingNotifications!.push({ ...source, deliveryKey: f.key("root"), fromSeq: seq, throughSeq: seq });
+}
+
+test("a previous cycle's unsent Stall is retired and cannot join the next completion", async t => {
+  const f = fixture();
+  t.after(() => f.bell.dispose());
+  queueFailureReview(f);
+  const progress = f.append({ kind: "status_changed", taskId: "T1", toStatus: "in_progress" });
+  f.root.stallState = { lastProgressAtMs: 10, lastProgressEventSeq: progress, reminderCount: 0, lastReminderAtMs: null, paused: false };
+  const before = structuredClone(f.root);
+  const done = completeBranch(f, 1);
+  const patch = retireSwarmTaskWakes(before, f.root.board, []);
+  assert.deepEqual(patch.pendingNotifications, []);
+
+  // A restored outbox can still contain the old intent. Revalidate it at delivery too.
+  f.root.stallState.lastProgressEventSeq = done;
+  await f.bell.flush("root", "root");
+  assert.equal(f.sent.length, 1);
+  assert.match(f.sent[0].text, /T1 已完成/);
+  assert.doesNotMatch(f.sent[0].text, /T0|有待确认/);
+  assert.deepEqual(f.root.pendingNotifications, []);
+});
+
+test("older snapshots can supersede a pending Stall before any task retires", async t => {
+  for (const compacted of [false, true]) {
+    const f = fixture();
+    t.after(() => f.bell.dispose());
+    queueFailureReview(f);
+    f.root.stallState = { lastProgressAtMs: 2, lastProgressEventSeq: 0, reminderCount: 1, lastReminderAtMs: 10, paused: true };
+    if (compacted) await f.advance(1);
+    const task = f.root.board.tasks[1];
+    task.status = "claimed";
+    task.createdAtMs = compacted ? 11 : 10;
+    task.updatedAtMs = task.createdAtMs;
+    const head = f.append({ kind: "task_created", taskId: task.taskId });
+    if (compacted) f.root.journal = { seq: head, evictedThroughSeq: head, events: [] };
+    assert.deepEqual(retireSwarmTaskWakes(f.root, f.root.board, []).pendingNotifications, []);
+    await f.bell.flush("root", "root");
+    assert.deepEqual(f.root.pendingNotifications, []);
+    assert.deepEqual(f.sent, []);
+  }
+});
 
 test("completion alone waits five minutes after any Commander wake and coalesces across restart", async t => {
   const f = fixture(4);
