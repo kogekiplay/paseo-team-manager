@@ -1463,7 +1463,8 @@
       "split_task": "Split task",
       "settle_task": "Settle task",
       "approve_task": "Approve task",
-      "reject_task": "Reject task"
+      "reject_task": "Reject task",
+      "rule_finding": "Rule on finding"
     },
     "boardPostKinds": {
       "finding": "Post finding",

@@ -140,6 +140,11 @@ function stillBlocked(board: SwarmBoard, task: SwarmTask) {
 }
 
 function staleTaskWake(board: SwarmBoard, scope: WakeScope, reason: SwarmWakeReason, deliveryKey?: string) {
+  if (reason === "blocker" && scope.revision !== undefined &&
+      (scope.escalation === "TASK_BLOCKED" || deliveryKey === swarmDeliveryKey(board)) &&
+      board.messages.some(message => message.revision === scope.revision && message.kind === "blocker" && message.ruling)) {
+    return true;
+  }
   if (!scope.taskId) return false;
   const task = board.tasks.find(item => item.taskId === scope.taskId);
   if (!task || (scope.attempt && task.attempt !== scope.attempt)) return true;
@@ -180,7 +185,7 @@ function staleIntent(root: Pick<SwarmDoorbellRoot, "board" | "journal" | "stallS
       return !root.board.tasks.some(isUnfinishedSwarmTask);
     }
   }
-  const revision = intent.revision ?? (intent.escalation === "TASK_BLOCKED"
+  const revision = intent.revision ?? (intent.wakeReason === "blocker"
     ? root.journal?.events.find(event => event.seq === intent.fromSeq)?.revision : undefined);
   return staleTaskWake(root.board, { ...intent, revision }, intent.wakeReason, intent.deliveryKey);
 }
@@ -1036,27 +1041,41 @@ export function retireSwarmTaskWakes(
         (stillBlocked(state.board, prior) && !stillBlocked(board, task)))) retired.add(task.taskId);
   }
   const retiredSeqs = new Set<number>();
+  // A ruling retires only the parent escalation for this post. The same task
+  // can still have another open blocker or an independent blocked status.
+  const ruled = board.messages.find(message => message.kind === "blocker" && message.ruling &&
+    message.ruling.revision > state.board.revision);
+  const stale = new Set<number>();
+  let ruledPostSeq: number | undefined;
+  if (ruled) {
+    for (const alert of state.criticalAlerts ?? []) {
+      if (alert.kind === "TASK_BLOCKED" && alert.revision === ruled.revision) stale.add(alert.eventSeq);
+    }
+    for (const event of state.journal?.events ?? []) {
+      if (event.revision !== ruled.revision) continue;
+      if (event.kind === "message_posted" && event.messageId === ruled.messageId) ruledPostSeq = event.seq;
+      if (event.kind === "peer_wake" && event.summary === "TASK_BLOCKED") stale.add(event.seq);
+    }
+  }
   // A new plan can supersede a Stall before any of its tasks have finished.
   if (state.pendingNotifications?.length) {
     const root = { board, journal: state.journal, stallState: state.stallState };
     const remaining = state.pendingNotifications.filter(item => {
-      if (item.needsResync || (!retired.size && item.wakeReason !== "stall")) return true;
+      if (item.needsResync) return true;
+      const ruledWake = item.wakeReason === "blocker" && (stale.has(item.throughSeq) ||
+        (item.fromSeq === ruledPostSeq && item.deliveryKey === swarmDeliveryKey(board)));
+      if (!ruledWake && !retired.size && item.wakeReason !== "stall") return true;
       const resolved = item.taskId && retired.has(item.taskId) && item.wakeReason === "mention";
-      if (!resolved && !staleIntent(root, item)) return true;
+      if (!ruledWake && !resolved && !staleIntent(root, item)) return true;
       retiredSeqs.add(item.throughSeq);
       return false;
     });
     if (retiredSeqs.size) patch.pendingNotifications = remaining;
   }
-  if (!retired.size) return patch;
-  const allEnded = !board.tasks.some(isUnfinishedSwarmTask);
-  for (const event of readSwarmJournal(state).events) {
-    if ((event.taskId && retired.has(event.taskId)) || (event.toTaskId && retired.has(event.toTaskId))) retiredSeqs.add(event.seq);
-  }
-  const stale = new Set<number>();
+  if (!retired.size && !stale.size) return patch;
   if (state.criticalAlerts) {
     patch.criticalAlerts = state.criticalAlerts.filter(alert => {
-      if (!staleCriticalAlert(board, alert)) return true;
+      if (!stale.has(alert.eventSeq) && (!retired.size || !staleCriticalAlert(board, alert))) return true;
       stale.add(alert.eventSeq);
       retiredSeqs.add(alert.eventSeq);
       events.push(peerWake({ agentId: alert.recipientAgentId }, {
@@ -1066,7 +1085,7 @@ export function retireSwarmTaskWakes(
       return false;
     });
   }
-  if (state.parentAlerts?.some(alert => retired.has(alert.taskId) && pendingParentAlert(alert))) {
+  if (state.parentAlerts?.some(alert => (retired.has(alert.taskId) || stale.has(alert.progressEpoch)) && pendingParentAlert(alert))) {
     patch.parentAlerts = state.parentAlerts.map(alert => {
       // Frozen receipts and overflow counts have their own settlement path.
       if (!pendingParentAlert(alert) || needsParentReceipt(alert) || alert.overflowCount || alert.frozenOverflowCount) return alert;
@@ -1075,10 +1094,16 @@ export function retireSwarmTaskWakes(
       const task = board.tasks.find(item => item.taskId === alert.taskId);
       const obsolete = task && retired.has(task.taskId) && (task.dropped || task.attempt !== alert.attempt ||
         task.status === "done" || (task.status === "failed" && alert.kind !== "task_failed"));
-      const resolved = alert.kind === "task_stalled" && stale.has(alert.progressEpoch) && indexedParentAlert(state, alert);
+      const resolved = alert.kind === "task_stalled" && stale.has(alert.progressEpoch) &&
+        (indexedParentAlert(state, alert) || (alert.taskId === ruled?.taskId && alert.lastErrorCode === "TASK_BLOCKED"));
       if (!obsolete && !resolved) return alert;
       return { ...alert, status: "suppressed", lastErrorCode: "STALE_INTENT", nextRetryAtMs: undefined };
     });
+  }
+  if (!retired.size) return patch;
+  const allEnded = !board.tasks.some(isUnfinishedSwarmTask);
+  for (const event of readSwarmJournal(state).events) {
+    if ((event.taskId && retired.has(event.taskId)) || (event.toTaskId && retired.has(event.toTaskId))) retiredSeqs.add(event.seq);
   }
   for (const [key, cursor] of Object.entries(state.deliveryState ?? {})) {
     if (!cursor.firstUnreadRequestSeq && !cursor.unreadRequestSeqs?.length) continue;
@@ -1162,6 +1187,7 @@ function recoverRange(target: Target, events: readonly SwarmEvent[]): Intent[] {
         escalation: event.summary, revision: event.revision });
       continue;
     }
+    if (event.kind !== "message_posted") continue;
     const message = event.messageId && messages.get(event.messageId);
     if (!message || !message.toAgentIds.includes(member.agentId)) continue;
     intents.push({ deliveryKey: key, actorAgentId: message.authorAgentId, taskId: message.taskId ?? event.taskId,

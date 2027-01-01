@@ -255,13 +255,18 @@ export function projectVisibleSwarmMessages(
 function readableMessages(messages: SwarmMessage[], viewerAgentId: string, root: boolean, audience: "public" | "board") {
   // The dashboard and the reader tool both request board prose after the visibility check.
   const sanitize = audience === "board" ? sanitizeSwarmReadableMessage : sanitizeSwarmPublicSummary;
-  return messages.map(({ operationId, fingerprint, recipientBindings,
+  return messages.map(({ operationId, fingerprint, recipientBindings, ruling,
     ...message }: AddressedMessage) => ({
     ...message,
     toAgentIds: root || message.authorAgentId === viewerAgentId ? [...message.toAgentIds] :
       message.toAgentIds.filter(id => id === viewerAgentId),
     summary: sanitize(message.summary, MAX_SWARM_MESSAGE_CHARS),
     body: sanitize(message.body, MAX_SWARM_MESSAGE_CHARS),
+    ...(ruling && { ruling: {
+      ...ruling, reason: sanitize(ruling.reason, MAX_SWARM_MESSAGE_CHARS) || "[REDACTED]",
+      decidedByAgentId: isSafeSwarmPublicId(ruling.decidedByAgentId) ? ruling.decidedByAgentId : "[REDACTED]",
+      decidedByRoleId: isSafeSwarmPublicId(ruling.decidedByRoleId) ? ruling.decidedByRoleId : "[REDACTED]",
+    } }),
   }));
 }
 

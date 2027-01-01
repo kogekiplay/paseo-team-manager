@@ -33,6 +33,7 @@
       "workspaceRetired": "Its workspace is no longer in use",
       "quorumMissed": "Can't reach the quorum",
       "failed": "Failed without giving a reason",
+      "accepted": "Accepted",
       "rejected": "Not approved",
       "reassigned": "Reassigned to someone else",
       "cancelled": "Cancelled"
@@ -221,6 +222,7 @@
       "file_conflict": "File Conflict",
       "contract_updated": "Contract Updated",
       "message_posted": "Message",
+      "finding_ruled": "Review decision",
       "watchdog_flagged": "Watchdog",
       "binding_reverted": "Binding Reverted",
       "run_status_changed": "Run Status",
@@ -589,6 +591,8 @@
       "send_back": "Send back",
       "approve_task": "Approve",
       "reject_task": "Reject",
+      "accept_finding": "Accept finding",
+      "reject_finding": "Reject finding",
       "approve_authorization": "Allow",
       "reject_authorization": "Deny"
     },

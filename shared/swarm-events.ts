@@ -19,7 +19,7 @@ export const SWARM_EVENT_KINDS = [
   "brief", "task_created", "reserved", "bound", "claimed", "status_changed", "blocked", "reassigned",
   "review_rejected", "verified", "merged", "file_claimed", "file_released", "file_conflict", "contract_updated",
   "message_posted", "watchdog_flagged", "binding_reverted", "run_status_changed", "task_updated", "reservation_released",
-  "peer_wake", "worker_changed", "participant_changed", "pool_changed",
+  "peer_wake", "worker_changed", "participant_changed", "pool_changed", "finding_ruled",
 ] as const;
 export const SwarmEventKindSchema = z.enum(SWARM_EVENT_KINDS);
 export type SwarmEventKind = z.infer<typeof SwarmEventKindSchema>;
@@ -91,6 +91,7 @@ export const SwarmEventSchema = z.strictObject({
       case "watchdog_flagged": return event.warningKind && event.severity;
       case "contract_updated": return event.contractKey && event.contractVersion;
       case "message_posted": return event.messageId;
+      case "finding_ruled": return event.messageId && (event.summary === "ACCEPTED" || event.summary === "REJECTED");
       default: return event.taskId;
     }
   }
@@ -299,6 +300,10 @@ export function deriveSwarmEvents(
   for (const message of board.messages) {
     if (message.revision > (before?.revision ?? 0)) drafts.push({
       kind: "message_posted", messageId: message.messageId, ...(message.toTaskId && { toTaskId: message.toTaskId }),
+      ...(message.taskId && { taskId: message.taskId }),
+    });
+    if (message.ruling && message.ruling.revision > (before?.revision ?? 0)) drafts.push({
+      kind: "finding_ruled", messageId: message.messageId, summary: message.ruling.decision.toUpperCase(),
       ...(message.taskId && { taskId: message.taskId }),
     });
   }

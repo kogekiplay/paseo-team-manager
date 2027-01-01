@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { formatToolCallErrorText, RosterTimelineItemDataSchema } from "./roster-timeline.ts";
+import { sanitizeSwarmPublicSummary } from "./swarm-plan.ts";
 
 export const TEAM_TOOL_TIMELINE_KIND = "team-tool-call";
 export const TEAM_TOOL_TIMELINE_VERSION = 1;
@@ -188,7 +189,8 @@ function toolFields(tool: TeamToolCanonicalName, input: Fields, output: Fields) 
         case "propose_tasks": count = lengthOf(input.tasks); break;
         case "read": count = lengthOf(output.tasks); break;
       }
-      const target = label(input.taskId) ?? label(input.contractKey) ?? label(input.toTaskId) ?? label(input.toRoleId);
+      const target = subAction === "rule_finding" ? label(input.messageId) ?? label(output.messageId)
+        : label(input.taskId) ?? label(input.contractKey) ?? label(input.toTaskId) ?? label(input.toRoleId);
       return { action, subAction, target, count };
     }
     case "team_swarm_plan":
@@ -215,6 +217,16 @@ export function extractTeamToolTimelineData({ callId, status, phase, error, reso
 }): TeamToolTimelineItemData {
   const { canonicalName: tool, rawToolName, input, output } = resolved;
   const { fields, summaryText, detailText } = readOutput(output);
+  const args = decodeRecord(input) ?? {};
+  const data = toolFields(tool, args, fields);
+  let summary = summaryText;
+  if (data.subAction === "rule_finding" && status === "completed" && fields.ok !== false) {
+    const decision = fields.rulingDecision ?? args.decision;
+    if (decision === "accepted" || decision === "rejected") {
+      const reason = text(args.reason);
+      summary = reason ? truncate(decision + " · " + sanitizeSwarmPublicSummary(reason), SUMMARY_LIMIT) : decision;
+    }
+  }
   const failure = status === "failed" ? formatToolCallErrorText(error) ?? detailText : null;
   return {
     callId: truncate(callId, 512),
@@ -226,8 +238,8 @@ export function extractTeamToolTimelineData({ callId, status, phase, error, reso
     subAction: null,
     target: null,
     count: null,
-    ...toolFields(tool, decodeRecord(input) ?? {}, fields),
-    summaryText,
+    ...data,
+    summaryText: summary,
     detailText,
     errorText: failure ? truncate(failure, ERROR_LIMIT) : null,
   };

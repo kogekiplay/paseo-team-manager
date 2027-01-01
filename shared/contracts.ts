@@ -12,6 +12,7 @@ import { SessionTitleManagementStatusSchema } from "./session-title.ts";
 import {
   detectSensitiveSwarmSecret, MAX_SWARM_MESSAGE_CHARS, MAX_SWARM_MESSAGES, MAX_SWARM_TASKS,
   SwarmBoardSnapshotSchema, SwarmClaimStatusSchema, SwarmContractStatusSchema,
+  SwarmReviewRulingDecisionSchema, SwarmReviewRulingSchema,
   SwarmFailureSchema, SwarmIntegrationStatusSchema, SwarmMessageKindSchema, SwarmFeedbackSchema, SwarmHintSchema, SwarmRunStatusSchema, SwarmTaskStatusSchema,
 } from "./swarm-board.ts";
 import { refineSwarmId, SwarmAuthoritativeCapacitySchema } from "./swarm-capacity.ts";
@@ -246,7 +247,7 @@ export const SwarmBoardActionV022Schema = z.enum([
 ]);
 export const SwarmResolutionV022Schema = z.enum([
   "accept_contract", "unblock_task", "reassign_task", "drop_task", "set_integration_status", "settle_returned_worktree",
-  "reprioritize", "cancel_task", "split_task", "settle_task", "approve_task", "reject_task",
+  "reprioritize", "cancel_task", "split_task", "settle_task", "approve_task", "reject_task", "rule_finding",
 ]);
 export type SwarmBoardActionV022 = z.infer<typeof SwarmBoardActionV022Schema>;
 export type SwarmResolutionV022 = z.infer<typeof SwarmResolutionV022Schema>;
@@ -292,6 +293,7 @@ export const swarmBoardV022InputSchema = z.strictObject({
   toAgentId: boardId.optional(), toRoleId: planTask.roleId.optional(),
   contractKey: swarmContractKeyInput.optional(), contractValue: planTask.goal.optional(), breaking: z.boolean().optional(),
   resolution: SwarmResolutionV022Schema.optional(),
+  messageId: boardId.optional(), decision: SwarmReviewRulingDecisionSchema.optional(), reason: swarmMessageText("reason").optional(),
   sinceRevision: swarmCount.optional(), beforeRevision: z.int().positive().optional(),
   includeCompleted: z.boolean().optional(), limit: z.int().min(1).max(MAX_SWARM_MESSAGES).optional(),
 }).superRefine((data, ctx) => {
@@ -303,6 +305,7 @@ export const swarmBoardV022InputSchema = z.strictObject({
   const files = action === "claim_files" || action === "release_files";
   const returning = action === "send_back";
   const accept = action === "resolve" && (resolution === "accept_contract" || (!resolution && data.contractKey));
+  const ruling = action === "resolve" && resolution === "rule_finding";
   if (action !== "read" && action !== "events") {
     if (!operationId) invalid("operationId");
     const append = action === "post" && messageKind && messageKind !== "contract";
@@ -312,14 +315,26 @@ export const swarmBoardV022InputSchema = z.strictObject({
       if (action === "claim_next") source = "workerVersion";
       else if (posting || (action === "update" && data.claimId)) source = "claimVersion";
       else if (accept) source = "contractVersion（契约提案的 version）";
+      else if (ruling) source = "messageRevision（首次用消息 revision，改判用 ruling.revision）";
       else if (action === "post") source = "来源任务的 taskVersion，指挥未指定任务时用黑板 revision";
       else if (resolution === "settle_returned_worktree") source = "黑板 revision";
       else if (allowZero) source = "黑板 revision（首次 set_brief 或重置损坏运行时填 0）";
       invalid("expectedVersion", `${action} 的 expectedVersion 请填 ${source}。`);
     }
   }
-  if ((files || returning || action === "claim" || action === "update" || (action === "resolve" && !accept)) && !taskId) {
+  if ((files || returning || action === "claim" || action === "update" || (action === "resolve" && !accept && !ruling)) && !taskId) {
     invalid("taskId");
+  }
+  if (ruling) {
+    if (!data.messageId) invalid("messageId");
+    if (!data.decision) invalid("decision");
+    if (!data.reason) invalid("reason");
+  } else {
+    if (data.messageId) invalid("messageId", "仅 rule_finding 使用 messageId。");
+    if (data.decision) invalid("decision", "仅 rule_finding 使用 decision。");
+    if (data.reason && resolution !== "approve_task" && resolution !== "reject_task" && resolution !== "cancel_task") {
+      invalid("reason", "仅 rule_finding、approve_task、reject_task、cancel_task 使用 reason。");
+    }
   }
   if (accept && !data.contractKey) invalid("contractKey");
   if (resolution && action !== "resolve") invalid("resolution", "仅 resolve 使用 resolution，请移除此字段。");
@@ -507,6 +522,8 @@ export const WorkspaceSwarmTaskSummarySchema = z.strictObject({
 });
 export const WorkspaceSwarmMessageSummarySchema = z.strictObject({
   messageId: swarmId,
+  revision: z.int().positive().optional(),
+  ruling: SwarmReviewRulingSchema.optional(),
   kind: SwarmMessageKindSchema,
   fromAgentId: swarmId,
   fromRoleId: swarmId,
@@ -959,12 +976,18 @@ export const swarmPoolMutateOutputSchema = z.strictObject({
 });
 export const swarmPoolDecideInputSchema = z.strictObject({
   ...poolWrite,
-  decision: z.enum(["approve_task", "reject_task", "approve_authorization", "reject_authorization"]),
-  taskId: poolId.optional(), authorizationId: poolId.optional(), reason: swarmMessageText("reason").optional(),
-}).refine(input =>
-  input.decision === "approve_task" || input.decision === "reject_task"
+  decision: z.enum(["approve_task", "reject_task", "approve_authorization", "reject_authorization", "accept_finding", "reject_finding"]),
+  taskId: poolId.optional(), authorizationId: poolId.optional(), messageId: poolId.optional(),
+  reason: swarmMessageText("reason").optional(),
+}).refine(input => {
+  if (input.decision === "accept_finding" || input.decision === "reject_finding") {
+    return !!input.messageId && !!input.reason && input.expectedVersion > 0 && !input.taskId && !input.authorizationId;
+  }
+  if (input.messageId) return false;
+  return input.decision === "approve_task" || input.decision === "reject_task"
     ? !!input.taskId && !input.authorizationId
-    : !!input.authorizationId && !input.taskId, "Decision requires the matching target");
+    : !!input.authorizationId && !input.taskId;
+}, "Decision requires the matching target");
 export const swarmPoolDecideOutputSchema = z.strictObject(poolWriteResult);
 export const swarmPoolDetailInputSchema = z.strictObject({
   ...poolScope, taskId: poolId, includeLateProposals: z.boolean().optional(),

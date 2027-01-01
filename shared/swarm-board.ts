@@ -3,7 +3,7 @@ import {
   detectSensitiveSwarmSecret, hasSwarmBatchConflict, isSafeSwarmPublicId, isSafeSwarmPublicText, isSensitiveSwarmIssue,
   MAX_SWARM_CONTRACT_CHARS, MAX_SWARM_PLAN_BATCH, MAX_SWARM_SNAPSHOT_BYTES,
   normalizeSwarmClaimPath, normalizeSwarmWritePath, sanitizeSwarmHint, sanitizeSwarmReadableMessage, sanitizeSwarmReadableSummary,
-  sanitizeSwarmText, swarmUtf8ByteLength, swarmWritePathsConflict,
+  sanitizeSwarmText, swarmMessageText, swarmUtf8ByteLength, swarmWritePathsConflict,
   validateSwarmTaskDag, validSwarmWorkspaceTargets, type ExpandedSwarmTask,
 } from "./swarm-plan.ts";
 import {
@@ -63,7 +63,7 @@ export type SwarmBoardErrorCode = z.infer<typeof SwarmBoardErrorCodeSchema>;
 
 export const SwarmHintSchema = z.string().min(1).max(240).refine(value => sanitizeSwarmHint(value) === value);
 const SwarmExpectedVersionSchema = z.strictObject({
-  name: z.enum(["claimVersion", "taskVersion", "workerVersion", "boardRevision", "contractVersion", "poolVersion"]),
+  name: z.enum(["claimVersion", "taskVersion", "workerVersion", "boardRevision", "contractVersion", "poolVersion", "messageRevision"]),
   current: z.int().nonnegative(),
 });
 export const SwarmFailureSchema = z.strictObject({
@@ -154,6 +154,12 @@ const lateProposal = z.strictObject({
   claimId: id.optional(),
 });
 export const SwarmFeedbackSchema = note;
+export const SwarmReviewRulingDecisionSchema = z.enum(["accepted", "rejected"]);
+export const SwarmReviewRulingSchema = z.strictObject({
+  decision: SwarmReviewRulingDecisionSchema, reason: SwarmFeedbackSchema,
+  decidedByAgentId: id, decidedByRoleId: id, decidedAtMs: nonnegative, revision: positive,
+});
+export type SwarmReviewRuling = z.infer<typeof SwarmReviewRulingSchema>;
 export const SwarmReviewReturnSchema = z.strictObject({
   attempt: positive, returnedBy: id, reviewedBy: id, feedback: SwarmFeedbackSchema, returnedAtMs: nonnegative,
   previousEvidence: safeText(300).optional(), previousWorkspaceId: id.optional(), previousBranchName: id.optional(),
@@ -275,10 +281,12 @@ const recipientBinding = z.strictObject({
 });
 type RecipientBinding = z.infer<typeof recipientBinding>;
 export const SwarmMessageSchema = z.strictObject({
+  ruling: SwarmReviewRulingSchema.optional(),
   recipientBindings: z.array(recipientBinding).max(128).optional(),
   ...messageFields, messageId: id, revision: positive, authorAgentId: id, authorRoleId: id,
   operationId: id.nullish(), fingerprint: operationFingerprint.optional(), contractVersion: positive.optional(), createdAtMs: nonnegative,
-}).refine(message => !message.toTaskId || message.toAgentIds.length > 0)
+}).refine(message => !message.ruling || message.kind === "blocker" || message.kind === "finding")
+  .refine(message => !message.toTaskId || message.toAgentIds.length > 0)
   .refine(message => !message.recipientBindings || (
     new Set(message.recipientBindings.map(binding => binding.agentId)).size === message.recipientBindings.length &&
     message.recipientBindings.every(binding => message.toAgentIds.includes(binding.agentId) &&
@@ -299,6 +307,7 @@ export type SwarmPlanOperationDigest = z.infer<typeof planDigestSchema>;
 
 const receiptPaths = z.array(SwarmClaimPathsSchema.element).max(16).optional();
 const receiptSchema = z.strictObject({
+  rulingDecision: SwarmReviewRulingDecisionSchema.optional(),
   taskIds: planIds.optional(), claimId: id.optional(), claimVersion: positive.optional(), nextClaimId: id.nullable().optional(),
   revokedClaimIds: ids.optional(),
   plan: planDetails.optional(),
@@ -522,6 +531,9 @@ export const SwarmBoardSnapshotSchema = z.strictObject({
   }
   return board.messages.every((message, index) => message.revision <= board.revision
     && message.messageId === "message-" + message.revision
+    && (!message.ruling || (message.ruling.revision > message.revision && message.ruling.revision <= board.revision
+      && message.ruling.decidedAtMs >= message.createdAtMs && message.ruling.decidedAtMs <= board.updatedAtMs
+      && message.ruling.decidedByAgentId !== message.authorAgentId))
     && (!message.taskId || taskIds.has(message.taskId)) && message.toTaskIds.every(id => taskIds.has(id))
     && (!message.toTaskId || taskIds.has(message.toTaskId))
     && (!message.contractVersion || message.contractVersion <= (versions.get(message.contractKey!) ?? 0))
@@ -1430,6 +1442,37 @@ export function postSwarmMessage(
   });
 }
 
+const ruleFindingInput = z.strictObject({
+  ...writeFields, messageId: id, taskId: id.optional(), expectedVersion: positive,
+  decision: SwarmReviewRulingDecisionSchema, reason: swarmMessageText("reason"),
+});
+
+export function ruleSwarmFinding(board: SwarmBoard, input: z.input<typeof ruleFindingInput>): SwarmBoardWriteResult {
+  return write(board, "rule_finding", ruleFindingInput, input, (data, revision) => {
+    if (board.status !== "active") return failure("RUN_DRAINING");
+    const { actor, messageId, taskId, decision, reason, expectedVersion, nowMs } = data;
+    const message = board.messages.find(item => item.messageId === messageId);
+    if (!message || (message.kind !== "blocker" && message.kind !== "finding") ||
+        (taskId && taskId !== message.taskId)) return failure("INVALID_TRANSITION");
+    if (actor.agentId !== board.rootCommanderId) {
+      const task = board.tasks.find(item => item.taskId === message.taskId);
+      if (!task || !mayManage(board, actor, task)) return failure("UNAUTHORIZED");
+    }
+    if (actor.agentId === message.authorAgentId) return failure("REVIEW_NOT_ALLOWED");
+    const current = message.ruling?.revision ?? message.revision;
+    if (expectedVersion !== current) {
+      return swarmVersionConflict("messageRevision", current, message.ruling?.decision ?? "pending");
+    }
+    const ruling = {
+      decision, reason, decidedByAgentId: actor.agentId, decidedByRoleId: actor.roleId, decidedAtMs: nowMs, revision,
+    };
+    return {
+      ok: true, patch: { messages: board.messages.map(item => item === message ? { ...message, ruling } : item) },
+      result: { messageId, ...(message.taskId && { taskId: message.taskId }), rulingDecision: decision },
+    };
+  });
+}
+
 export function hasUnsettledHelpers(board: SwarmBoard, task: SwarmTask) {
   const parents = new Map(board.tasks.map(item => [item.taskId, item.parentTaskId]));
   return board.tasks.some(item => {
@@ -1805,18 +1848,21 @@ export function readSwarmBoardView(board: SwarmBoard, input: z.input<typeof read
   const visibleContracts = board.contracts.filter(contract => !taskId ||
     (target && (contract.taskId === taskId || target.contractRefs.some(ref => ref.contractKey === contract.contractKey))));
   const since = sinceRevision ?? 0;
-  const inWindow = ({ revision }: { revision: number }) => beforeRevision === undefined
-    ? revision > since : revision < beforeRevision;
-  // Only messages roll out of the ring. Contracts retain their own revisions.
-  const messages = visibleMessages.filter(message => message.revision > oldestAvailableRevision && inWindow(message));
+  // A ruling updates an existing row. Page by its latest change while keeping the original post ID and revision.
+  const changedAt = (item: SwarmMessage | SwarmContract) => "ruling" in item && item.ruling
+    ? item.ruling.revision : item.revision;
+  const inWindow = (item: SwarmMessage | SwarmContract) => beforeRevision === undefined
+    ? changedAt(item) > since : changedAt(item) < beforeRevision;
+  const messages = visibleMessages.filter(message => message.revision > oldestAvailableRevision && inWindow(message))
+    .sort((a, b) => changedAt(a) - changedAt(b));
   const contracts = visibleContracts.filter(inWindow).sort((a, b) => a.revision - b.revision);
   // A proposal and the corresponding contract share a single revision.
-  const revisions = [...new Set([...messages, ...contracts].map(item => item.revision))].sort((a, b) => a - b);
+  const revisions = [...new Set([...messages, ...contracts].map(changedAt))].sort((a, b) => a - b);
   const forward = sinceRevision !== undefined;
   const window = forward ? revisions.slice(0, limit) : revisions.slice(-limit);
   const pageRows = (page: number[]) => {
     const included = new Set(page);
-    const inPage = (item: { revision: number }) => included.has(item.revision);
+    const inPage = (item: SwarmMessage | SwarmContract) => included.has(changedAt(item));
     return { messages: messages.filter(inPage), contracts: contracts.filter(inPage) };
   };
   let page = window;
@@ -1844,7 +1890,7 @@ export function readSwarmBoardView(board: SwarmBoard, input: z.input<typeof read
   }
   const firstReturnedRevision = page[0] ?? null;
   const omittedOlderMessages = firstReturnedRevision === null ? 0
-    : visibleMessages.filter(message => message.revision < firstReturnedRevision).length;
+    : visibleMessages.filter(message => changedAt(message) < firstReturnedRevision).length;
   const omittedOlderContracts = firstReturnedRevision === null ? 0
     : visibleContracts.filter(contract => contract.revision < firstReturnedRevision).length;
   const last = page.at(-1);

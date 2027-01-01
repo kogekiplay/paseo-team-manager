@@ -108,6 +108,8 @@ function v021Feedback<T extends { feedback?: string | null }>(item: T): T {
 
 function isV021Board(board: SwarmBoardSnapshot) {
   return !hasExtension(board, poolBoardFields)
+    && board.messages.every(message => !Object.hasOwn(message, "ruling"))
+    && board.operationReceipts.every(receipt => !Object.hasOwn(receipt, "rulingDecision"))
     && [...board.tasks, ...board.operationReceipts, ...board.tasks.flatMap(task => task.reviewHistory ?? [])]
       .every(item => v021Feedback(item) === item)
     && !board.fileClaims?.some(file => hasExtension(file, ["claimId", "slotAttempt"]))

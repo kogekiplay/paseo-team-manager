@@ -1463,7 +1463,8 @@
       "split_task": "拆分任务",
       "settle_task": "结算任务",
       "approve_task": "批准任务",
-      "reject_task": "驳回任务"
+      "reject_task": "驳回任务",
+      "rule_finding": "裁决审查意见"
     },
     "boardPostKinds": {
       "finding": "发布发现",

@@ -179,6 +179,11 @@ function publicText(summary: string): string {
 
 type VisibleMessage = ReturnType<typeof projectVisibleSwarmMessages>[number];
 
+export function swarmMessageReviewFields({ kind, revision, ruling }: VisibleMessage) {
+  if (kind !== "blocker" && kind !== "finding" && !ruling) return {};
+  return { revision, ...(ruling && { ruling }) };
+}
+
 function audience(message: VisibleMessage, rootCommanderId: string): SwarmDashboardMessageRoute["audience"] {
   if (message.toTaskId || message.toTaskIds.length) return "task";
   if (message.toRoleIds.length) return "role";
@@ -237,6 +242,7 @@ function messages({ routing, rootCommanderId }: SwarmDashboardInput, members: Sw
     const toTaskId = publicId(message.toTaskId);
     recentMessages.push({
       messageId, kind: message.kind, fromAgentId, fromRoleId, toAgentId: toAgentIds[0] ?? null,
+      ...swarmMessageReviewFields(message),
       toRoleId: publicId(message.toRoleIds[0]), ...(toTaskId && { toTaskId }),
       taskId: publicId(message.taskId), createdAtMs: message.createdAtMs,
       body: message.body,

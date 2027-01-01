@@ -1248,7 +1248,7 @@ test("MCP inputs and shared contracts keep Unicode and control checks out of JSO
     ["team_update_member_model", [560, 560], [565, 565]],
     ["team_rename_session", [190, 190], [195, 195]],
     ["team_desktop_qa_lock", [15944, 15944], [15949, 15949]],
-    ["team_swarm_board", [3648, 3648], [3653, 3653]],
+    ["team_swarm_board", [3826, 3826], [3831, 3831]],
     ["team_swarm_plan", [3994, 3994], [3999, 3999]],
   ]);
   for (const [name, schema] of Object.entries({ ...contracts, BusinessProgressRecordSchema, SwarmReservationTicketSchema })) {

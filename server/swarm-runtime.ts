@@ -21,7 +21,7 @@ import {
   swarmInputIssues, swarmTaskConflict, swarmVersionConflict, type SwarmFailure,
   MAX_SWARM_RECENT_POOL_RECEIPTS, MAX_SWARM_SNAPSHOT_BYTES, SWARM_SNAPSHOT_WARNING,
   claimSwarmFilesWithReplay, releaseSwarmFiles, type SwarmClaimReplayCache, sendBackSwarmTask, settleSwarmItem,
-  settleSwarmReturnedWorktree, setSwarmBrief, decideSwarmBrief,
+  settleSwarmReturnedWorktree, setSwarmBrief, decideSwarmBrief, ruleSwarmFinding,
   claimSwarmTask, createSwarmBoard, detectSensitiveSwarmSecret, findSwarmOperation, MAX_SWARM_PLAN_OPERATION_DIGESTS, SWARM_SNAPSHOT_RETENTION_MS,
   compactSwarmReadPage, postSwarmMessage, readSwarmBoardView, registerSwarmTasks, resolveSwarmItem, sanitizeSwarmText, updateSwarmTask,
   type SwarmActor, type SwarmBoard, type SwarmBoardError, type SwarmBoardWriteResult, type SwarmOperationReceipt, type SwarmTask,
@@ -131,7 +131,7 @@ import {
 import { claimDetails, evidenceNotice, taskDependencies, taskIndexEntry } from "./swarm-board-read.ts";
 import { SwarmWatchdogRetry, SwarmWatchdogScheduler } from "./swarm-watchdog.ts";
 import { queueCommanderWrite, readToolCatalog, type CatalogCache } from "./tools.ts";
-import { buildSwarmDashboardProjection, projectSwarmBoardSnapshot } from "./swarm-dashboard.ts";
+import { buildSwarmDashboardProjection, projectSwarmBoardSnapshot, swarmMessageReviewFields } from "./swarm-dashboard.ts";
 
 const turnOutcomePriority = { completed: 0, canceled: 1, failed: 2 };
 const deterministicDispatchErrors = new Set([
@@ -507,7 +507,7 @@ function publicBriefSummary(brief: SwarmBrief) {
 }
 
 function isLegacySwarmEvent({ kind }: SwarmEvent) {
-  return kind !== "worker_changed" && kind !== "participant_changed" && kind !== "pool_changed";
+  return kind !== "worker_changed" && kind !== "participant_changed" && kind !== "pool_changed" && kind !== "finding_ruled";
 }
 
 function projectedEventPage(state: SwarmRootRuntimeState, query: SwarmEventQuery, poolRequested: boolean) {
@@ -533,7 +533,7 @@ function changedFields(events: readonly SwarmEvent[]) {
     switch (event.kind) {
       case "file_claimed": case "file_released": sections.add("claims"); break;
       case "contract_updated": sections.add("contracts"); break;
-      case "peer_wake": case "message_posted": sections.add("messages"); break;
+      case "peer_wake": case "message_posted": case "finding_ruled": sections.add("messages"); break;
       case "brief": sections.add("brief"); break;
       case "watchdog_flagged": sections.add("watchdog"); break;
       case "reserved": case "bound": case "reservation_released": case "binding_reverted": sections.add("capacity"); break;
@@ -2418,6 +2418,12 @@ function boardWrite(
   const target = { taskId: taskId!, expectedVersion: input.expectedVersion! };
   const policy = resolveSwarmPoolPolicy(context.swarm.configured);
   const poolTarget = { ...write, taskId: taskId!, taskVersion: input.expectedVersion! };
+  if (input.resolution === "rule_finding") {
+    return ruleSwarmFinding(board, {
+      ...write, taskId, messageId: input.messageId!, decision: input.decision!,
+      reason: input.reason!, expectedVersion: input.expectedVersion!,
+    });
+  }
   if (action === "post_tasks" || action === "propose_tasks") {
     if (!resident || !input.claimId || !input.tasks || (taskId && taskId !== ownTask)) return fail("FORBIDDEN_ROLE");
     if (input.tasks.some(item => !root.members.has(item.roleId.toLowerCase()))) {
@@ -2510,10 +2516,10 @@ function boardWrite(
       switch (kind) {
         case "reprioritize": return reprioritizeSwarmTask(board, { ...poolTarget, priority: input.priority! });
         case "cancel_task": return cancelSwarmTask(board, {
-          ...poolTarget, reason: input.blocker ?? summary, ownerExited: claims.length > 0 && exited,
+          ...poolTarget, reason: input.reason ?? input.blocker ?? summary, ownerExited: claims.length > 0 && exited,
         });
-        case "approve_task": return approveSwarmTask(board, { ...poolTarget, reason: summary });
-        case "reject_task": return rejectSwarmTask(board, { ...poolTarget, reason: input.blocker ?? summary });
+        case "approve_task": return approveSwarmTask(board, { ...poolTarget, reason: input.reason ?? summary });
+        case "reject_task": return rejectSwarmTask(board, { ...poolTarget, reason: input.reason ?? input.blocker ?? summary });
         case "split_task":
           if (!input.tasks || input.tasks.some(item => !root.members.has(item.roleId))) return fail("ROLE_MISMATCH");
           return splitSwarmTask(board, { ...poolTarget, tasks: input.tasks }, policy);
@@ -7194,10 +7200,11 @@ export class SwarmRuntimeService {
         if (!saved.ok) return saved;
         committed = saved.state;
       }
-      const { taskId, taskVersion, messageId, contractKey, contractVersion, attempt, deduplicated, dropped,
+      const { taskId, taskVersion, messageId, contractKey, contractVersion, attempt, deduplicated, dropped, rulingDecision,
         claimedPaths, alreadyHeldPaths, releasedPaths, returnedBy, reviewedBy, feedback } = result.receipt;
       return {
         ...boardResult(result.board, result.replayed), eventSeq: committed.journal?.seq ?? 0, taskId, taskVersion, attempt,
+        ...(rulingDecision && { rulingDecision, revision: result.receipt.revision }),
         ...(committed.workerPool && { claimId: result.receipt.claimId, claimVersion: result.receipt.claimVersion,
           taskIds: result.receipt.taskIds, lateProposal: result.receipt.lateProposal,
           revokedClaimIds: result.receipt.revokedClaimIds, poolVersion: committed.workerPool.poolVersion,
@@ -7405,7 +7412,7 @@ export class SwarmRuntimeService {
 
   private async dashboardRoot(paseo: HostPaseoApi, caller: SwarmCaller | null | undefined,
     scope: Pick<SwarmPoolDetailInput, "serverId" | "rootCommanderId" | "workspaceId" | "runId" | "generation">,
-    kind: "detail" | "pool" | "brief", signal = this.signal, allowWake = true) {
+    kind: "detail" | "pool" | "brief" | "finding", signal = this.signal, allowWake = true) {
     if (!caller?.id || caller.id !== scope.rootCommanderId || caller.parentAgentId || caller.background ||
         (caller.openSeq !== undefined && caller.openSeq !== this.options.getOpenSeq?.(caller.id)) ||
         caller.archivedAt || (caller.identity && !caller.identity.isCommander)) return fail("UNAUTHORIZED");
@@ -7421,7 +7428,7 @@ export class SwarmRuntimeService {
     const state = await this.store.ensureLoaded(context.localServerId, context.rootCommanderId, { readOnly: true });
     if (!matchesRun(state, scope)) return fail("VERSION_CONFLICT");
     const sleeping = context.root.status === "closed";
-    if (kind !== "brief" && state && (state.corrupted || !state.board.poolProtocol || !state.workerPool ||
+    if (kind !== "brief" && state && (state.corrupted || (kind !== "finding" && (!state.board.poolProtocol || !state.workerPool)) ||
         (!sleeping && !resolveActor(context, state).bound))) {
       return fail("UNAUTHORIZED");
     }
@@ -7442,7 +7449,8 @@ export class SwarmRuntimeService {
   private async poolManager(paseo: HostPaseoApi, caller: SwarmCaller | null | undefined,
     scope: SwarmPoolDetailInput | SwarmPoolDecideInput | SwarmPoolMutateInput, signal?: AbortSignal) {
     const detail = !("action" in scope || "decision" in scope);
-    const access = await this.dashboardRoot(paseo, caller, scope, detail ? "detail" : "pool", signal);
+    const finding = "decision" in scope && (scope.decision === "accept_finding" || scope.decision === "reject_finding");
+    const access = await this.dashboardRoot(paseo, caller, scope, detail ? "detail" : finding ? "finding" : "pool", signal);
     if (!access.ok) return access;
     const { context, state } = access;
     const approval = "decision" in scope && scope.decision === "approve_authorization" && state?.workerDispatchJobs?.find(job =>
@@ -7492,9 +7500,12 @@ export class SwarmRuntimeService {
     if (!manager.ok) return { ok: false, mode: "rejected", code: manager.code };
     if (!manager.state) return { ok: false, mode: "rejected", code: "ROOT_NOT_FOUND" };
     const { decision, taskId, expectedVersion, operationId, reason, authorizationId } = data;
-    if (decision === "approve_task" || decision === "reject_task") {
+    const finding = decision === "accept_finding" || decision === "reject_finding";
+    if (finding || decision === "approve_task" || decision === "reject_task") {
       const result = await this.executeBoardAction(paseo, caller!, {
-        action: "resolve", resolution: decision, taskId, expectedVersion, operationId, summary: reason,
+        action: "resolve", expectedVersion, operationId, reason,
+        ...(finding ? { resolution: "rule_finding", messageId: data.messageId,
+          decision: decision === "accept_finding" ? "accepted" : "rejected" } : { resolution: decision, taskId }),
         runId: manager.state.board.runId, generation: manager.state.runGeneration,
       }, signal);
       if (!result.ok) return { ok: false, mode: "rejected", code: result.code };
@@ -7782,6 +7793,7 @@ export class SwarmRuntimeService {
       routingContext(view.context, state), rootCommanderId, "board",
     ).slice(-50).map(message => ({
       messageId: message.messageId, kind: message.kind, fromAgentId: message.authorAgentId,
+      ...swarmMessageReviewFields(message),
       fromRoleId: message.authorRoleId, toAgentId: message.toAgentIds[0] ?? null, toRoleId: message.toRoleIds[0] ?? null,
       ...(message.toTaskId && { toTaskId: message.toTaskId }),
       taskId: message.taskId ?? null, createdAtMs: message.createdAtMs,
@@ -7840,7 +7852,8 @@ export class SwarmRuntimeService {
     onAgents?.(snapshot.titleDirectory, snapshot.state.serverId, summary);
     const { nextBeforeSeq, ...page } = projectedEventPage(snapshot.state, { afterSeq, limit }, poolRequested);
     const { sections, ids } = changedFields(page.events);
-    const includeMessages = page.events.some(event => event.kind === "message_posted" || event.kind === "contract_updated");
+    const includeMessages = page.events.some(event =>
+      event.kind === "message_posted" || event.kind === "contract_updated" || event.kind === "finding_ruled");
     const { tasks, counts, contracts, fileClaims, recentMessages, authoritativeCapacity, watchdog, brief } = summary;
     return {
       ...page, ...pool, changedSections: [...sections],

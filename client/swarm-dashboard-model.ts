@@ -1891,6 +1891,7 @@ export async function readSwarmBoardChanges(
       changes.needsResync ||
       changes.runId !== runId ||
       changes.generation !== generation ||
+      (changes.recentMessages === undefined && changes.events.some(({ kind }) => kind === "finding_ruled")) ||
       changes.events.some(({ kind }) => SESSION_ROW_EVENT_KINDS.has(kind))
     ) {
       return null;
@@ -2030,6 +2031,7 @@ const TASK_NOTE_BY_CODE = {
   WORKSPACE_RETIRED: "workspaceRetired",
   INSUFFICIENT_PARTICIPANTS: "quorumMissed",
   CLAIM_FAILED: "failed",
+  ACCEPTED: "accepted",
   REJECTED: "rejected",
   REASSIGNED: "reassigned",
   CANCELLED: "cancelled",
@@ -2338,6 +2340,7 @@ export function collectReferencedSwarmAgentIds(
     for (const msg of board.recentMessages) {
       add(msg.fromAgentId);
       add(msg.toAgentId);
+      add(msg.ruling?.decidedByAgentId);
     }
     for (const worker of board.workerSummaries ?? []) {
       add(worker.agentId);

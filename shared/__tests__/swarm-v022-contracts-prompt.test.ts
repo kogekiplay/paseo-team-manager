@@ -54,7 +54,7 @@ test("v0.22 extensions retain the old shapes and use the same fields as the asse
   assert.equal(SwarmBoardActionV018Schema.safeParse("claim_next").success, false);
   assert.deepEqual(SwarmResolutionV022Schema.options, [
     "accept_contract", "unblock_task", "reassign_task", "drop_task", "set_integration_status", "settle_returned_worktree",
-    "reprioritize", "cancel_task", "split_task", "settle_task", "approve_task", "reject_task",
+    "reprioritize", "cancel_task", "split_task", "settle_task", "approve_task", "reject_task", "rule_finding",
   ]);
   for (const [old, current, added] of [
     [swarmPlanExtensionFields, swarmPlanV022ExtensionFields, ["pool", "expectedVersion"]],

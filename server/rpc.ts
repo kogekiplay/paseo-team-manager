@@ -301,6 +301,11 @@ type TitleHandle = ReturnType<PaseoApi["agents"]["ref"]> & {
 const MAX_SWARM_AGENT_TITLES = 256;
 const CACHED_TITLE_BUDGET_MS = 30;
 
+// Before projection negotiation the client strictly decodes the original message shape.
+function legacySwarmMessages(messages: WorkspaceSwarmBoardSummary["recentMessages"]) {
+  return messages.map(({ revision, ruling, ...message }) => message);
+}
+
 async function swarmAgentTitles(
   paseo: PaseoApi, runtime: SwarmRuntimeService, serverId: string, rootCommanderId: string,
   board: Pick<WorkspaceSwarmBoardSummary, "tasks" | "fileClaims" | "recentMessages" | "workerSummaries"> & Partial<Pick<SwarmChangesOutput, "events">>,
@@ -318,6 +323,7 @@ async function swarmAgentTitles(
   for (const message of board.recentMessages ?? []) {
     ids.add(message.fromAgentId);
     if (message.toAgentId) ids.add(message.toAgentId);
+    if (message.ruling) ids.add(message.ruling.decidedByAgentId);
   }
   for (const event of board.events ?? []) {
     if (event.actorAgentId) ids.add(event.actorAgentId);
@@ -494,7 +500,8 @@ export async function handleWorkspaceTeamState(
       directoryScan.visibleAgents) : undefined;
   const swarmMode = resolveSwarmModeState(getSettings().swarmMode);
   const swarmBoard = snapshot && commitTitles && boardRoot && swarmRuntime?.isReady() && swarmServerId(paseo, boardRoot.id) === serverId &&
-    summary && (swarmMode.active || summary.status === "draining") ? { ...summary, ...commitTitles() } : null;
+    summary && (swarmMode.active || summary.status === "draining")
+    ? { ...summary, recentMessages: legacySwarmMessages(summary.recentMessages), ...commitTitles() } : null;
   const authoritative = swarmBoard?.authoritativeCapacity;
   if (swarmBoard && snapshot && active && serverId) {
     // The panel can also display these titles from its existing fallback fields.
@@ -1382,8 +1389,10 @@ export function registerTeamRpcs(
         workspaceId, dashboardVersion, allowClosedRootRead: true, publicMessagesOnly: poolProjectionVersion === SWARM_POOL_PROJECTION_VERSION,
       });
       if (!snapshot || (snapshot.state ? snapshot.state.serverId : snapshot.serverId) !== serverId) return missing;
-      const { summary, dashboard } = snapshot.state
+      const { summary: projected, dashboard } = snapshot.state
         ? projectSwarmBoardSnapshot(snapshot, poolProjectionVersion) : snapshot;
+      const summary = projected && poolProjectionVersion !== SWARM_POOL_PROJECTION_VERSION
+        ? { ...projected, recentMessages: legacySwarmMessages(projected.recentMessages) } : projected;
       if (dashboardVersion === 1 && !dashboard) return missing;
       const commitTitles = await swarmAgentTitles(paseo, swarmRuntime, serverId, rootCommanderId,
         summary ?? { tasks: [], recentMessages: [] }, snapshot.titleDirectory ?? snapshot.agentsById,
@@ -1622,6 +1631,8 @@ export function registerTeamRpcs(
         swarmServerId(paseo, rootCommanderId) !== board.serverId) return missing;
     const { dashboard, ...delta } = changes;
     return { ...delta, ...commitTitles(), agentTitlesAuthoritative: false,
+      ...(delta.recentMessages && input.poolProjectionVersion !== SWARM_POOL_PROJECTION_VERSION &&
+        { recentMessages: legacySwarmMessages(delta.recentMessages) }),
       ...(input.dashboardVersion && dashboard && { dashboard }) };
   });
   server.handle(decideSwarmBriefRpc, async (input, context): Promise<SwarmBriefDecisionOutput> => {

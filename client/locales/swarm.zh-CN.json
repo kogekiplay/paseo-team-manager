@@ -33,6 +33,7 @@
       "workspaceRetired": "工作区已停用",
       "quorumMissed": "达不到法定人数",
       "failed": "执行失败，没有说明原因",
+      "accepted": "已采纳",
       "rejected": "没有通过审批",
       "reassigned": "已改派给别人",
       "cancelled": "已取消"
@@ -221,6 +222,7 @@
       "file_conflict": "文件冲突",
       "contract_updated": "契约更新",
       "message_posted": "协作消息",
+      "finding_ruled": "审查裁决",
       "watchdog_flagged": "看门狗告警",
       "binding_reverted": "绑定回滚",
       "run_status_changed": "运行状态",
@@ -589,6 +591,8 @@
       "send_back": "退回",
       "approve_task": "通过",
       "reject_task": "驳回",
+      "accept_finding": "采纳审查意见",
+      "reject_finding": "驳回审查意见",
       "approve_authorization": "批准授权",
       "reject_authorization": "拒绝授权"
     },

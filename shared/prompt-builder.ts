@@ -375,7 +375,7 @@ export function buildCommanderPrompt({
         "优先用dependsOn串起实现→复核/测试流水线、跨模块约定发黑板contract，让工人直接对端协作，勿要求「做完回我」替代黑板流转。" +
         `多视角审查/会诊设claimMode=collaborative，限${participants}人，只读共享或各用独立worktree。` +
         "按settlement选all全员提交、quorum达标或review人工验收。" +
-        "对propose_tasks和审查阻断先核实真实路径，再决定approve_task或reject_task，禁照单全收。",
+        "对propose_tasks和审查阻断先核实真实路径，提案用approve_task或reject_task，阻断用rule_finding写明理由，禁照单全收。",
       );
     }
     lines.push(

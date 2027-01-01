@@ -26,7 +26,7 @@ const privateFields = new Set([
 // Agents and people wrote these fields. Readers get the text the write accepted.
 const readableFields = new Set([
   "goal", "title", "body", "summary", "evidence", "blocker", "progressNote", "handoff", "initialPrompt",
-  "decisions", "acceptance", "forbidden", "blueprintRefs", "feedback", "brief", "nonGoals", "waitingOn",
+  "decisions", "acceptance", "forbidden", "blueprintRefs", "feedback", "reason", "brief", "nonGoals", "waitingOn",
   "briefAcceptance", "briefNonGoals", "blockerSummary", "resources", "settlementSummary",
 ]);
 
@@ -165,7 +165,7 @@ export function createSwarmBoardTool(runtime: SwarmRuntimeService, isReady = () 
   const tool = defineAgentTool({
     name: "team_swarm_board",
     title: "蜂群共享黑板",
-    description: "read 用 taskId 查详情，limit 默认40最大256，sinceRevision 增量或 beforeRevision 回翻。events 用 afterSeq/beforeSeq，最多100条。写入传 operationId 和 expectedVersion（任务版本、接受契约用契约版本、无任务用 revision）。post 发 finding/blocker/evidence/contract/mention，除 contract 外可省版本。mention 选 toAgentId/toTaskId/toRoleId。常驻工人 claim_next 用 workerVersion，update/post_tasks/propose_tasks 带 claimId（版本用 claimVersion），done 附 evidence 可带 next。旧运行先 claim 再 in_progress。仅任务含 claimScopes 时需用 claim_files、release_files（带 paths 与 attempt）动态认领；静态 writePaths 在 claim 任务后可直接写入，无需 claim_files。send_back 带 attempt、feedback。resolve 可 reprioritize/cancel_task/split_task/settle_task/approve_task/reject_task/drop_task/settle_returned_worktree（旧 attempt、黑板版本）。仅指挥可 set_brief、结束或重置损坏运行（版本0）。",
+    description: "read 用 taskId 查详情，limit 默认40最大256，sinceRevision 增量或 beforeRevision 回翻。events 用 afterSeq/beforeSeq，最多100条。写入传 operationId 和 expectedVersion（任务版本、接受契约用契约版本、无任务用 revision）。post 发 finding/blocker/evidence/contract/mention，除 contract 外可省版本。mention 选 toAgentId/toTaskId/toRoleId。常驻工人 claim_next 用 workerVersion，update/post_tasks/propose_tasks 带 claimId（版本用 claimVersion），done 附 evidence 可带 next。旧运行先 claim 再 in_progress。仅任务含 claimScopes 时需用 claim_files、release_files（带 paths 与 attempt）动态认领；静态 writePaths 在 claim 任务后可直接写入，无需 claim_files。send_back 带 attempt、feedback。resolve 可 reprioritize/cancel_task/split_task/settle_task/approve_task/reject_task/drop_task/settle_returned_worktree（旧 attempt、黑板版本）。resolve 的 rule_finding 裁决 blocker/finding，传 messageId、decision（accepted/rejected）、reason，expectedVersion 首次用消息 revision，改判用 ruling.revision。仅指挥可 set_brief、结束或重置损坏运行（版本0）。",
     input: swarmBoardInputSchema,
     async execute(input, { agent, paseo, signal }) {
       try {

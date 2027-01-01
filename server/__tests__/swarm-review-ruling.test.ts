@@ -1,0 +1,250 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import {
+  decideSwarmPoolRpc, getSwarmBoardDetailRpc, getSwarmChangesRpc, swarmChangesOutputSchema,
+  swarmPoolDecideOutputSchema, type SwarmUpdatesEvent,
+} from "../../shared/contracts.ts";
+import { DEFAULT_TEAM_SETTINGS } from "../../shared/settings.ts";
+import {
+  createSwarmBoard, postSwarmMessage, registerSwarmTasks, ruleSwarmFinding, type SwarmBoard,
+} from "../../shared/swarm-board.ts";
+import { appendSwarmEvents, readSwarmJournal, type SwarmEventDraft } from "../../shared/swarm-events.ts";
+import { buildSwarmModeTogglePatch } from "../../shared/swarm-mode.ts";
+import { swarmDeliveryKey, SwarmRuntimePrivateStateSchema } from "../../shared/swarm-runtime-state.ts";
+import type { HostPaseoApi } from "../paseo-types.ts";
+import { registerTeamRpcs } from "../rpc.ts";
+import { retireSwarmTaskWakes } from "../swarm-doorbell.ts";
+import { SwarmRuntimeService } from "../swarm-runtime.ts";
+import { SwarmRootSnapshotSchema, SwarmRootV021Schema } from "../swarm-snapshot-compat.ts";
+import { SwarmStore } from "../swarm-store.ts";
+import { createSwarmBoardTool } from "../swarm-tools.ts";
+import { commanderSnapshot, notifications } from "./test-helpers.ts";
+
+const scope = { serverId: "local", rootCommanderId: "root", workspaceId: "main" };
+const task = { taskId: "review", roleId: "backend", title: "Review", goal: "Check rollback" };
+const identity = { serverId: scope.serverId, rootCommanderId: scope.rootCommanderId };
+const run = { ...identity, runId: "run", generation: 1 };
+const commander = { ...run, agentId: "root", roleId: "commander", bound: true };
+
+function post(board: SwarmBoard, operationId: string) {
+  const { runId, generation } = board;
+  const result = postSwarmMessage(board, {
+    actor: { ...identity, runId, generation, agentId: "reviewer", roleId: task.roleId, bound: true },
+    kind: "blocker", summary: "Rollback", body: "Retry duplicates a write", taskId: task.taskId,
+    operationId, nowMs: board.updatedAtMs,
+  });
+  assert.ok(result.ok);
+  return result.board;
+}
+
+async function fixture(t: TestContext, poolEnabled: boolean) {
+  const directory = await mkdtemp(join(tmpdir(), "swarm-ruling-"));
+  const root = { ...commanderSnapshot("root", directory, scope.workspaceId), model: "main", currentModeId: null };
+  const [preset] = DEFAULT_TEAM_SETTINGS.presets;
+  const settings = {
+    ...DEFAULT_TEAM_SETTINGS,
+    presets: [{ ...preset, members: preset.members.map(member => ({ ...member, provider: "codex", model: "main" })) }],
+    swarmMode: { ...buildSwarmModeTogglePatch(undefined, true, {
+      durationHours: null, concurrencyMode: "target", targetConcurrency: 8,
+    }), poolEnabled },
+  };
+  delete settings.swarmMode.autoDispatch;
+  delete settings.swarmMode.peerWake;
+  const store = new SwarmStore({ directory });
+  const runtime = new SwarmRuntimeService({
+    homeDir: directory, store, getSettings: () => settings, isReady: () => true,
+    getAgentCapabilities: () => ({ tools: true, disabledTools: [], limited: false, reasons: [], appendSystemPrompt: true }),
+  });
+  t.after(async () => {
+    await runtime.dispose();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const sent: string[] = [];
+  const paseo = {
+    hosts: { list: async () => ({ self: { serverId: scope.serverId } }) },
+    agents: {
+      list: async () => ({ entries: [{ agent: root }], pageInfo: { nextCursor: null } }),
+      ref: (id: string) => ({
+        address: { serverId: scope.serverId }, refresh: async () => id === root.id ? { agent: root } : null,
+        queue: { list: async () => ({ held: false, items: [] }) }, send: async () => { sent.push(id); },
+      }),
+    },
+    providers: { snapshot: async () => ({ generatedAt: new Date().toISOString(), entries: [] }) },
+    workspaces: { ref: (id: string) => ({ refresh: async () => ({ id, workspaceDirectory: directory }) }) },
+  } as unknown as HostPaseoApi;
+  const plan = { operationId: "plan", tasks: [task] };
+  const started = poolEnabled
+    ? await runtime.mutateSwarmPool(paseo, root, { ...scope, ...plan, action: "enqueue", expectedVersion: 0, pool: [] })
+    : await runtime.planDispatch(paseo, root, plan);
+  assert.ok(started.ok, JSON.stringify(started));
+  // Replay an archived reviewer's report through the store, with only the Commander still in the host directory.
+  const state = () => store.getState(scope.serverId, root.id)!;
+  const saved = await store.withRootLock(scope.serverId, root.id, () => {
+    const current = state();
+    return store.saveState(current, { board: post(current.board, "report") });
+  });
+  assert.ok(saved.ok);
+  assert.equal(!!saved.state.workerPool, poolEnabled);
+  return { runtime, paseo, root, state, sent, settings, directory };
+}
+
+for (const pooled of [false, true]) {
+  test("pool RPC and MCP share the same ruling, journal, CAS and read projection, pooled=" + pooled, async t => {
+    const { runtime, paseo, root, state, sent } = await fixture(t, pooled);
+    const before = state();
+    const { runId, generation } = before.board;
+    const { messageId, revision } = before.board.messages[0];
+    const query = { workspaceId: root.workspaceId, rootCommanderId: root.id, runId, generation,
+      dashboardVersion: 1 as const, poolProjectionVersion: 1 as const };
+    const initial = swarmChangesOutputSchema.parse(await runtime.changes(paseo, { ...query, afterSeq: 0 }));
+    assert.partialDeepStrictEqual(initial.recentMessages, [{ messageId, revision }]);
+    assert.ok(!Object.hasOwn(initial.recentMessages![0], "ruling"));
+    const updates: SwarmUpdatesEvent[] = [];
+    t.after(runtime.subscribeUpdates(scope, event => { updates.push(event); }));
+    const input = { ...scope, runId, generation, messageId, operationId: "accept", expectedVersion: revision,
+      reason: "Reproduced on /api/retry", decision: "accept_finding" as const };
+    assert.deepEqual(await runtime.decideSwarmPool(paseo, root, { ...input, reason: " " }),
+      { ok: false, code: "INVALID_INPUT", mode: "rejected" });
+    assert.deepEqual(await runtime.decideSwarmPool(paseo, { ...root, id: "other" }, input),
+      { ok: false, code: "UNAUTHORIZED", mode: "rejected" });
+    const accepted = swarmPoolDecideOutputSchema.parse(await runtime.decideSwarmPool(paseo, root, input));
+    assert.partialDeepStrictEqual(accepted, { ok: true, mode: "applied", revision: revision + 1, replayed: false });
+    const delta = swarmChangesOutputSchema.parse(await runtime.changes(paseo, { ...query, afterSeq: initial.eventSeq }));
+    assert.partialDeepStrictEqual(delta.events.filter(event => event.kind === "finding_ruled"),
+      [{ messageId, summary: "ACCEPTED", actorAgentId: root.id }]);
+    assert.ok(delta.changedSections?.includes("messages") && delta.changedSections.includes("events"));
+    assert.ok(updates.some(event => event.revision === accepted.revision &&
+      event.changedSections?.includes("messages") && event.changedSections.includes("events")));
+    assert.partialDeepStrictEqual(delta.recentMessages, [{ messageId, revision, ruling: {
+      decision: "accepted", reason: input.reason, revision: accepted.revision, decidedByAgentId: root.id,
+    } }]);
+    const legacy = await runtime.changes(paseo, { ...query, poolProjectionVersion: undefined, afterSeq: initial.eventSeq });
+    assert.ok(legacy && legacy.nextAfterSeq === delta.eventSeq && !legacy.events.some(event => event.kind === "finding_ruled"));
+    const tool = createSwarmBoardTool(runtime);
+    const context = { agent: root, paseo, notifications, signal: runtime.signal };
+    const readback = await tool.execute({ action: "read", sinceRevision: revision }, context);
+    assert.partialDeepStrictEqual(readback.structuredContent, { messages: [{ messageId, ruling: { reason: input.reason } }] });
+    const conflict = await tool.execute({ action: "resolve", resolution: "rule_finding", messageId,
+      decision: "rejected", expectedVersion: revision, operationId: "stale", reason: "Updated" }, context);
+    assert.partialDeepStrictEqual(conflict.structuredContent, { code: "VERSION_CONFLICT", currentStatus: "accepted",
+      expected: { name: "messageRevision", current: accepted.revision } });
+    const appeal = { ...input, decision: "reject_finding" as const, operationId: "reject", reason: "Retry now idempotent" };
+    assert.deepEqual(await runtime.decideSwarmPool(paseo, root, appeal),
+      { ok: false, code: "VERSION_CONFLICT", mode: "rejected" });
+    const rejected = await runtime.decideSwarmPool(paseo, root, { ...appeal, expectedVersion: accepted.revision! });
+    assert.partialDeepStrictEqual(rejected, { ok: true, mode: "applied", revision: revision + 2 });
+    const retry = await runtime.decideSwarmPool(paseo, root, input);
+    assert.deepEqual(retry, { ...accepted, replayed: true });
+    const read = await runtime.executeBoardAction(paseo, root, { action: "read", sinceRevision: accepted.revision });
+    assert.partialDeepStrictEqual(read, { ok: true, messages: [{ messageId, revision, ruling: {
+      decision: "rejected", reason: appeal.reason, revision: rejected.revision,
+    } }] });
+    assert.deepEqual(state().journal?.events.filter(event => event.kind === "finding_ruled").map(event => event.summary),
+      ["ACCEPTED", "REJECTED"]);
+    assert.ok(!state().pendingNotifications?.length);
+    assert.deepEqual(sent, []);
+  });
+}
+
+test("registered RPCs expose the ruling only on negotiated detail and delta responses", async t => {
+  const { runtime, paseo, state, settings, directory } = await fixture(t, false);
+  const context = { paseo, account: { id: "owner", service: false, permissions: ["daemon.manage"] } };
+  type Handler = (input: unknown, ctx: typeof context) => Promise<unknown>;
+  const handlers = new Map<string, Handler>();
+  const server = {
+    paseo, handle(contract: { name: string }, handler: Handler) { handlers.set(contract.name, handler); },
+  } as unknown as Parameters<typeof registerTeamRpcs>[0];
+  const services = registerTeamRpcs(server, {
+    getSettings: () => settings, waitReady: async () => {}, isReady: () => true,
+  }, directory, undefined, undefined, undefined, undefined, undefined, undefined, runtime);
+  t.after(() => services.dispose());
+  const { runId, generation, messages: [message] } = state().board;
+  const input = decideSwarmPoolRpc.input.parse({
+    ...scope, runId, generation, operationId: "decision", messageId: message.messageId, expectedVersion: message.revision,
+    decision: "reject_finding", reason: "Rollback verified",
+  });
+  const result = decideSwarmPoolRpc.output.parse(await handlers.get(decideSwarmPoolRpc.name)!(input, context));
+  assert.ok(result.ok, JSON.stringify(result));
+  for (const poolProjectionVersion of [undefined, 1]) {
+    const panel = { workspaceId: scope.workspaceId, rootCommanderId: scope.rootCommanderId, poolProjectionVersion };
+    const detail = getSwarmBoardDetailRpc.output.parse(await handlers.get(getSwarmBoardDetailRpc.name)!(panel, context));
+    const delta = getSwarmChangesRpc.output.parse(await handlers.get(getSwarmChangesRpc.name)!({
+      ...panel, runId, generation, afterSeq: 0,
+    }, context));
+    assert.ok(detail.board && delta.ok);
+    assert.deepEqual(detail.board.recentMessages, delta.recentMessages);
+    const row = detail.board.recentMessages[0];
+    if (poolProjectionVersion) {
+      assert.partialDeepStrictEqual(row, { revision: message.revision, ruling: { decision: "rejected", reason: input.reason } });
+      assert.ok(delta.events.some(event => event.kind === "finding_ruled" && event.summary === "REJECTED"));
+    } else {
+      assert.ok(!Object.hasOwn(row, "revision") && !Object.hasOwn(row, "ruling"));
+      assert.ok(!delta.events.some(event => event.kind === "finding_ruled"));
+    }
+  }
+});
+
+test("ruling a blocker retires only its parent alert, including after journal eviction", () => {
+  const created = createSwarmBoard({ ...run, nowMs: 1 });
+  assert.ok(created.ok);
+  const planned = registerSwarmTasks(created.board, { actor: commander, tasks: [task], operationId: "plan", nowMs: 2 });
+  assert.ok(planned.ok);
+  const board = post(post(planned.board, "first"), "second");
+  const [first, second] = board.messages;
+  const result = ruleSwarmFinding(board, {
+    actor: commander, messageId: first.messageId, operationId: "accept", nowMs: 3,
+    decision: "accepted", reason: "Verified", expectedVersion: first.revision,
+  });
+  assert.ok(result.ok);
+  const deliveryKey = swarmDeliveryKey(board);
+  const target = { deliveryKey, taskId: task.taskId, attempt: 1 };
+  const criticalAlerts = [first, second].map(({ revision }, index) => ({
+    ...target, revision, eventSeq: index + 1, kind: "TASK_BLOCKED", senderAgentId: "reviewer", recipientAgentId: commander.agentId,
+  }));
+  const privateState = SwarmRuntimePrivateStateSchema.parse({
+    criticalAlerts,
+    pendingNotifications: criticalAlerts.map(({ eventSeq }) => ({
+      ...target, fromSeq: eventSeq, throughSeq: eventSeq, actorAgentId: "reviewer", escalation: "TASK_BLOCKED", wakeReason: "blocker",
+    })),
+    parentAlerts: criticalAlerts.map(({ eventSeq }) => ({
+      digest: String(eventSeq).repeat(64), messageId: "alert-" + eventSeq, taskId: task.taskId, attempt: 1,
+      kind: "task_stalled", status: "pending", progressEpoch: eventSeq, sourceAgentId: "reviewer", recipientId: commander.agentId,
+      deliveryOwner: "doorbell", lastErrorCode: "TASK_BLOCKED", retryCount: 0, createdAtMs: 2, updatedAtMs: 2,
+    })),
+  });
+  let journal = readSwarmJournal(null);
+  for (const { revision } of criticalAlerts) {
+    journal = appendSwarmEvents(journal, [{ kind: "peer_wake", taskId: task.taskId, wakeReason: "blocker",
+      targetAgentId: commander.agentId, summary: "TASK_BLOCKED", deliveryStatus: "deferred" }], { revision, atMs: 2 });
+  }
+  for (const retained of [journal, { seq: 2, evictedThroughSeq: 2, events: [] }]) {
+    const events: SwarmEventDraft[] = [];
+    const patch = retireSwarmTaskWakes({ ...privateState, board, journal: retained }, result.board, events);
+    assert.deepEqual(patch.pendingNotifications, privateState.pendingNotifications?.slice(1));
+    assert.deepEqual(patch.criticalAlerts, privateState.criticalAlerts?.slice(1));
+    assert.deepEqual(patch.parentAlerts?.map(row => row.status), ["suppressed", "pending"]);
+    assert.partialDeepStrictEqual(events, [{ kind: "peer_wake", deliveryStatus: "suppressed", throughSeq: 1 }]);
+  }
+});
+
+test("v0.21 decodes legacy messages and rejects ruling fields even after receipts roll off", () => {
+  const empty = createSwarmBoard({ ...run, nowMs: 1 });
+  assert.ok(empty.ok);
+  const posted = postSwarmMessage(empty.board, {
+    actor: { ...commander, agentId: "reviewer", roleId: "review" }, operationId: "post", nowMs: 2,
+    kind: "finding", summary: "Rollback", body: "Check rollback",
+  });
+  assert.ok(posted.ok);
+  const snapshot = { ...identity, version: 1, runGeneration: 1, configGeneration: "cfg", updatedAtMs: 3,
+    board: posted.board, reservations: [] };
+  assert.ok(SwarmRootV021Schema.safeParse(snapshot).success);
+  const result = ruleSwarmFinding(posted.board, { actor: commander, messageId: "message-1", operationId: "rule",
+    expectedVersion: 1, decision: "rejected", reason: "Already handled", nowMs: 3 });
+  assert.ok(result.ok);
+  const current = { ...snapshot, board: { ...result.board, operationReceipts: [] } };
+  assert.ok(SwarmRootSnapshotSchema.safeParse(current).success);
+  assert.equal(SwarmRootV021Schema.safeParse(current).success, false);
+});
