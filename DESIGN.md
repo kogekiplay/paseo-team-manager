@@ -4,7 +4,7 @@
 
 让 Paseo 顶层会话与显式指定的下级指挥（「指挥 / Commander」）**自动知道**自己需要统筹当前工作区项目、如何组建并调度子智能体团队，同时坚持**指挥只负责规划、拆解、派发与验收，不直接修改业务代码**。
 
-v0.24.1 使用开发 SDK `@getpaseo/plugin@0.22.3`，daemon 和 app 均要求 Paseo `>=0.22.0`。插件由宿主提供运行环境，零运行时第三方依赖，兼容桌面端、Web 与移动端（iOS/Android）及明暗主题、中英文界面。
+v0.24.2 使用开发 SDK `@getpaseo/plugin@0.22.3`，daemon 和 app 均要求 Paseo `>=0.22.0`。插件由宿主提供运行环境，零运行时第三方依赖，兼容桌面端、Web 与移动端（iOS/Android）及明暗主题、中英文界面。
 
 自 v0.22.1 起，同一 Paseo 宿主的黑板协作文本保留 Web/API 路由和本机文件路径。密钥、密码、带凭据的 URL 和内部票据仍须脱敏。共享投影继续省略私有字段，黑板可见性在同一宿主上仍严格按 Root 隔离。
 
@@ -588,6 +588,12 @@ Swarm 启用后，指挥可随时通过 `team_swarm_plan` 提交任务或 `pool`
 - `client/platform.ts` 将 `web`（含 Electron）和 GPUI 原生端的 `macos`、`linux`、`windows` 识别为桌面平台。输入框的 Swarm 胶囊在桌面窗口宽度达到 600 时检测分屏。`Platform.OS` 或 `layout.platform` 为 `macos`、`ios` 时选用 Menlo，兼容 Paseo #15438 中 macOS 原生端仍报告 `layout.platform === "web"` 的情况，其他平台使用 `monospace`。
 - 消息板卡片测量折叠正文时，若 `PixelRatio.getFontScale()` 缺失或返回非正数、非有限值，则按 `1` 计算，有效值上限为 `1`。`requirements.paseo` 与 `requirements.app` 均为 `>=0.22.0`，兼容 Electron 0.23.2 与 iOS、Android。
 
+**v0.24.2 GPUI 列布局、工人退出与工作树认领恢复**
+
+- GPUI 的 Taffy 布局在自动高度的列中可能把 `flex: 1` 子项压到零高。`SwarmMessageBoard` 仅在自身负责滚动时填满容器，嵌入时按内容撑开。窄屏面板和项目工作区选择器按列布局测量，桌面 QA 提示仅在横排行内使用 `flex: 1`。
+- 对创建会话后派发失败、未分配任务且状态为 `unknown` 或租约仍为 `active` 的工人，启动恢复、计划预检、会话结束和 `complete_run` 均可触发 Root 锁外限时探测。宿主确认对应会话已关闭、已归档或精确缺失后，锁内复核派发记录、工人版本和租约，原子退休工人并释放席位，保留 `failed` 和原错误码。计划将回收与调容一并提交。会话存活或探测超时时保留席位，后台按探测窗口节流。
+- `WorkspaceClaimCoordinator` 在加锁前复核相关外部工作树的实际路径和目录标识。工作树被删除时，即使快照摘要未变，也会使缓存索引失效并重新核验。宿主确认工作区缺失及持有方已归档后，系统清理旧认领，避免其他团队持续收到 `CLAIM_INDEX_UNAVAILABLE`。提交时发现目录标识变化也会使索引失效，已执行的操作不会自动重放。
+
 #### v0.20.0 看板只读投影与目录失效
 
 `team.workspace_state` 声明 `dashboardVersion: 1` 后，客户端才在 `team.swarm_board_detail` 和 `team.swarm_changes` 中请求该版本并订阅目录变化。旧服务端沿用原输入和黑板订阅。V1 由 `server/swarm-dashboard.ts` 的 `buildSwarmDashboardProjection` 基于同次 Root 扫描、绑定和可见消息创建，只读 DTO `SwarmDashboardProjectionV1` 随响应返回，运行快照仍为 v1。客户端按 Root、`runId`、`generation` 和 `revision` 核对投影与黑板。
@@ -929,4 +935,4 @@ v0.21.1 新增两项预检。
 
 推送到 `main` 或更新拉取请求时，GitHub Actions 在 macOS 和 Linux 上使用 Node 26.14.0，依次执行 `npm ci`、`npm run typecheck`、`npm test` 和 `npm run version:check`。`main` 的推送另跑 `npm run test:scale`，验证 128 个常驻工人的基线。
 
-准备发版时运行 `npm run version:set -- 0.24.1`（把示例替换成目标版本）。脚本同步 npm 清单与锁文件、插件清单及文档开头的当前版本。运行 `npm run version:check` 可检查一致性，失败时会列出文件和行号。
+准备发版时运行 `npm run version:set -- 0.24.2`（把示例替换成目标版本）。脚本同步 npm 清单与锁文件、插件清单及文档开头的当前版本。运行 `npm run version:check` 可检查一致性，失败时会列出文件和行号。

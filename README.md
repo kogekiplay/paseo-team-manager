@@ -1,6 +1,6 @@
 # Paseo Team Manager
 
-Paseo Team Manager v0.24.1 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The plugin pins the development SDK to `0.22.3` and declares zero third-party runtime dependencies. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
+Paseo Team Manager v0.24.2 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The plugin pins the development SDK to `0.22.3` and declares zero third-party runtime dependencies. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
 
 Starting in v0.22.1, collaboration text on the same Paseo host's Swarm board preserves web and API routes and local file paths. Swarm still redacts secrets such as keys, passwords, URLs with embedded credentials and internal tickets. Private fields remain outside shared projections, and board visibility still enforces strict isolation between Roots on the same host.
 
@@ -772,6 +772,12 @@ During an active Swarm run, the root Commander can accept or reject a blocker or
 
 - **Swarm Dashboard.** With one main pane, the dashboard opens on the right at about one third of the workspace width (`0.33`). With multiple main panes, it reuses the rightmost one and preserves your pane widths. If an older host rejects the requested placement, the plugin tries `beside` and then a main pane.
 - **Native desktop support.** The Swarm shortcut detects split panes on Electron, the web and Paseo's native GPUI clients for macOS, Linux and Windows (`react-native-gpui`). Native macOS and iOS clients use Menlo for monospaced text. Board cards measure text at scale `1` if `PixelRatio.getFontScale()` is unavailable or returns an invalid value. Both `requirements.paseo` and `requirements.app` stay at `>=0.22.0` for full backward compatibility with the Electron client (Paseo 0.23.2) and the iOS and Android apps.
+
+## Fixes in v0.24.2
+
+- **Native desktop layout.** The embedded Swarm Board now sizes itself to its messages in GPUI. Removing `flex: 1` from children of auto-height columns also keeps narrow panel headers, the project workspace selector and Desktop QA notices visible.
+- **Worker recovery.** If a launch fails after creating a session, Swarm checks the unassigned worker's session before releasing its slot. A confirmed close, archive or deletion lets the same plan start a replacement and lets the Commander finish the run. A live session or an inconclusive check keeps the slot reserved.
+- **Worktree claims.** Deleting an archived worktree outside Paseo could leave other teams stuck on `CLAIM_INDEX_UNAVAILABLE`. Swarm now invalidates the cached index, verifies the deletion and archive with the host, and releases stale claims.
 
 ## Installation
 
