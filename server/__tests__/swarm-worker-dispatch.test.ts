@@ -88,6 +88,7 @@ function fixture(t: TestContext, directory = process.cwd()) {
   const workspaceRequests: string[] = [];
   const faults = {
     beforeSave: (_next: SwarmWorkerDispatchState) => {},
+    refresh: async (id: string): Promise<unknown> => agents.has(id) ? { agent: agents.get(id) } : null,
     beforeCreate: async () => {},
     afterCreate: async (_agent: Record<string, unknown>) => {},
     onSend: async (_messageId: string) => {},
@@ -97,7 +98,7 @@ function fixture(t: TestContext, directory = process.cwd()) {
   function ref(id: string) {
     return {
       address: { serverId, agentId: id },
-      refresh: async () => agents.has(id) ? { agent: agents.get(id) } : null,
+      refresh: () => faults.refresh(id),
       queue: { async list() {
         probes.push(id);
         if (faults.queueUnavailable) throw new Error("offline");
@@ -183,9 +184,9 @@ function fixture(t: TestContext, directory = process.cwd()) {
     resolveWorkspace: async (_server, id) => workspaces.get(id) ?? null,
     loadRoots: async () => ({ complete: true, roots: [] }),
   });
-  function coordinator(creating = 5000, queueing = 5000, store = mockStore) {
+  function coordinator(creating = 5000, queueing = 5000, store = mockStore, probe = 5000) {
     const service = new SwarmDispatchCoordinator({
-      store, claims, paseo, workers: port, now: () => clock.now, leases: { creating, queueing }, resolveContext: async () => null,
+      store, claims, paseo, workers: port, now: () => clock.now, leases: { creating, queueing, probe }, resolveContext: async () => null,
     });
     t.after(() => service.dispose());
     return service;
@@ -420,6 +421,146 @@ test("host-mode drift and missing open receipts cannot bind a worker", async t =
   assert.equal(result.state, "outcome_unknown");
   assert.equal(f.sends.length, 0);
   assert.equal(f.state().workerPool.workers.every(worker => worker.state === "unknown"), true);
+});
+
+async function failedWorker(t: TestContext) {
+  const f = fixture(t);
+  f.faults.afterCreate = async agent => { agent.currentModeId = "admin"; };
+  const service = f.coordinator();
+  const job = f.stage();
+  const result = await service.dispatchWorker(job);
+  assert.equal(result.errorCode, "LAUNCH_POLICY_DRIFT");
+  assert.equal(f.current().phase, "failed");
+  assert.ok(f.current().createNonce);
+  assert.equal(f.state().workerPool.workers[0].state, "unknown");
+  assert.equal(f.state().workerPool.leases[0].status, "active");
+  f.clock.now = 100_000;
+  return { ...f, service, id: job.preallocatedAgentId };
+}
+
+for (const end of ["closed", "archived", "deleted", "exact message", "scoped error"]) {
+  test("failed worker releases its slot once after " + end, async t => {
+    const f = await failedWorker(t);
+    const failed = f.current();
+    const pool = f.state().workerPool;
+    assert.equal(collectWorkerSlots(pool.workers, pool.leases, f.clock.now).size, 1);
+    if (end === "archived") f.root.board = { ...f.root.board, status: "draining" };
+    const refresh = t.mock.fn(async (id: string) => {
+      if (end === "deleted") return null;
+      if (end === "exact message") throw new Error("Agent not found: " + id);
+      if (end === "scoped error") throw { code: "AGENT_NOT_FOUND", resourceType: "agent", resourceId: id };
+      return { agent: { id, status: end === "closed" ? "closed" : "idle", archivedAt: end === "archived" ? "then" : null } };
+    });
+    f.faults.refresh = refresh;
+    const cold = f.coordinator();
+    const [result] = await cold.recoverWorkers(f.root);
+    assert.equal(result?.errorCode, "LAUNCH_POLICY_DRIFT");
+    const next = f.state().workerPool;
+    assert.equal(next.poolVersion, pool.poolVersion + 1);
+    assert.equal(next.workers[0].state, "retired");
+    assert.equal(next.leases[0].status, "released");
+    assert.equal(collectWorkerSlots(next.workers, next.leases, f.clock.now).size, 0);
+    assert.deepEqual(f.current(), { ...failed, phaseUpdatedAtMs: f.clock.now, workerVersion: next.workers[0].workerVersion });
+    assert.deepEqual(await cold.recoverWorkers(f.root), []);
+    await cold.dispatchWorker(f.current());
+    assert.deepEqual(refresh.mock.calls.map(call => call.arguments), [[f.id]]);
+    assert.equal(f.requests.length, 1);
+    assert.equal(f.sends.length + f.probes.length, 0);
+  });
+}
+
+test("failed worker keeps its lease on live, ambiguous, transient and timed-out reads", async t => {
+  const f = await failedWorker(t);
+  const before = f.state();
+  const missing = "Agent not found: " + f.id;
+  const service = f.coordinator(undefined, undefined, undefined, 25);
+  const refresh = f.faults.refresh;
+  const reads = [
+    refresh, async () => undefined, async () => ({}), async () => ({ agent: { id: "other", status: "closed" } }),
+    async () => { throw new Error("Agent not found: other"); },
+    async () => { throw new Error(missing + " (host read timeout)"); },
+    async () => { throw Object.assign(new Error(missing), { code: "ETIMEDOUT" }); },
+    async () => { throw Object.assign(new Error(missing), { transient: true }); },
+    async () => { throw { code: "AGENT_NOT_FOUND" }; },
+    async () => { throw { code: "NOT_FOUND", resourceType: "agent", resourceId: "other" }; },
+    async () => { throw new Error("network unavailable"); },
+    async () => { await delay(80); return null; },
+  ];
+  for (const read of reads) {
+    const probe = t.mock.fn(read);
+    f.faults.refresh = probe;
+    await service.recoverWorkers(f.root);
+    assert.equal(probe.mock.callCount(), 1);
+    assert.equal(f.state(), before);
+  }
+  await delay(90);
+  assert.equal(f.state(), before);
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.sends.length, 0);
+});
+
+test("failed worker recovery fences an assignment acquired during the probe", async t => {
+  const f = await failedWorker(t);
+  let reads = 0;
+  f.faults.refresh = async () => {
+    reads++;
+    await f.port.mutateRoot(serverId, rootCommanderId, state => ({
+      ...state, workerPool: { ...state.workerPool, workers: state.workerPool.workers.map(worker => ({
+        ...worker, assignment: { taskId: "review", attempt: 1 },
+      })) },
+    }));
+    return null;
+  };
+  await f.service.recoverWorkers(f.root);
+  assert.deepEqual(await f.service.recoverWorkers(f.root), []);
+  assert.equal(reads, 1);
+  assert.equal(f.state().workerPool.workers[0].state, "unknown");
+  assert.equal(f.state().workerPool.leases[0].status, "active");
+});
+
+test("background recovery throttles a live failed worker without delaying an explicit check", async t => {
+  const f = await failedWorker(t);
+  const probe = t.mock.fn(f.faults.refresh);
+  f.faults.refresh = probe;
+  await f.service.recover(f.root);
+  await f.service.recover(f.root);
+  assert.equal(probe.mock.callCount(), 1);
+  f.clock.now += 5_000;
+  await f.service.recover(f.root);
+  assert.equal(probe.mock.callCount(), 2);
+  f.agents.delete(f.id);
+  await f.service.recoverWorkers(f.root);
+  assert.equal(probe.mock.callCount(), 3);
+  assert.equal(f.state().workerPool.workers[0].state, "retired");
+});
+
+test("a stale failed worker probe cannot retire a newer version of the same slot", async t => {
+  const f = await failedWorker(t);
+  f.faults.refresh = async () => {
+    await f.port.mutateRoot(serverId, rootCommanderId, state => ({
+      workerPool: { ...state.workerPool, workers: state.workerPool.workers.map(worker =>
+        ({ ...worker, workerVersion: worker.workerVersion + 1 })) },
+      workerDispatchJobs: [{ ...f.current(), workerVersion: f.current().workerVersion + 1 }],
+    }));
+    return null;
+  };
+  const [result] = await f.service.recoverWorkers(f.root);
+  assert.equal(result.errorCode, "VERSION_CONFLICT");
+  assert.equal(f.state().workerPool.workers[0].state, "unknown");
+  assert.equal(f.state().workerPool.leases[0].status, "active");
+});
+
+test("failed worker retirement retries a failed write with the same receipt", async t => {
+  const f = await failedWorker(t);
+  const before = f.state();
+  f.agents.delete(f.id);
+  f.faults.beforeSave = () => { throw new Error("disk unavailable"); };
+  await assert.rejects(f.service.recoverWorkers(f.root), /WRITE_FAILED/);
+  assert.equal(f.state(), before);
+  f.faults.beforeSave = () => {};
+  await f.service.recoverWorkers(f.root);
+  assert.equal(f.state().workerPool.workers[0].state, "retired");
+  assert.equal(f.current().errorCode, "LAUNCH_POLICY_DRIFT");
 });
 
 test("creation timeout keeps a cold slot beyond lease expiry and probes the original ID without recreating", async t => {

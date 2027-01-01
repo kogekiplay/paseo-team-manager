@@ -33,8 +33,8 @@ import {
 import { workspaceClaimIds, type WorkspaceClaimCoordinator, type WorkspaceClaimLease } from "./workspace-claim-coordinator.ts";
 import { stageSwarmParentAlert, type SwarmDoorbellPatch } from "./swarm-doorbell.ts";
 import {
-  executeSwarmWorkerDispatch, matchesSwarmDispatchGeneration, needsSwarmWorkerRecovery, swarmWorkerDispatchResult,
-  SwarmWorkerDispatchJobSchema, validWorkerCreate, validWorkerOpen,
+  executeSwarmWorkerDispatch, matchesSwarmDispatchGeneration, needsSwarmWorkerRecovery, probeFailedSwarmWorker,
+  swarmWorkerDispatchResult, SwarmWorkerDispatchJobSchema, validWorkerCreate, validWorkerOpen,
   type SwarmWorkerDispatchJob, type SwarmWorkerDispatchPort, type SwarmWorkerDispatchResult, type SwarmWorkerOpenRequest,
 } from "./swarm-worker-dispatch.ts";
 
@@ -514,6 +514,7 @@ export class SwarmDispatchCoordinator {
   private readonly activeWorkers = new Map<string, {
     controller: AbortController; promise: Promise<SwarmWorkerDispatchResult>;
   }>();
+  private readonly failedProbeAfter = new Map<string, number>();
   private disposed = false;
   private readonly receipts = new Set<Promise<void>>();
   private readonly scans = new Map<string, Promise<Map<string, HeldSlot>>>();
@@ -814,12 +815,33 @@ export class SwarmDispatchCoordinator {
     }
   }
 
-  async recoverWorkers(state: SwarmRootRuntimeState, signal?: AbortSignal) {
-    if (!state.board.poolProtocol || state.corrupted || !state.reconciled) return [];
+  // Cold lifecycle events and plan preflight can inspect failed receipts before
+  // reconciliation. Neither path may resume a launch or a welcome message.
+  async probeFailedWorkers(state: SwarmRootRuntimeState, signal?: AbortSignal, agentId?: string) {
+    if (this.disposed || signal?.aborted || !state.board.poolProtocol || state.corrupted || state.board.status === "completed" ||
+        this.deps.store.isRootLockHeld() || this.deps.claims.isWorkspaceLockHeld()) return [];
+    const jobs = state.workerDispatchJobs?.filter(job => job.phase === "failed" &&
+      (agentId === undefined || job.preallocatedAgentId === agentId) && needsSwarmWorkerRecovery(job, state)) ?? [];
+    const ended = await Promise.all(jobs.map(job => probeFailedSwarmWorker(this.deps.paseo, job, signal, this.leases.probe)));
+    return jobs.filter((_, index) => ended[index]);
+  }
+
+  async recoverWorkers(state: SwarmRootRuntimeState, signal?: AbortSignal, mode: "background" | "explicit" = "explicit") {
+    if (!state.board.poolProtocol || state.corrupted || !state.reconciled || state.board.status === "completed") return [];
     const projection = this.deps.workers?.getState(state.serverId, state.rootCommanderId);
-    const jobs = projection?.workerDispatchJobs.filter(job => needsSwarmWorkerRecovery(job) &&
+    // Turn hooks and board updates can arrive in bursts. Only another event
+    // can retry a failed worker, and explicit recovery may always recheck it.
+    const nowMs = this.now();
+    for (const [key, deadline] of this.failedProbeAfter) {
+      if (deadline <= nowMs) this.failedProbeAfter.delete(key);
+    }
+    const jobs = projection?.workerDispatchJobs.filter(job => needsSwarmWorkerRecovery(job, projection) &&
+      (job.phase !== "failed" || mode === "explicit" || !this.failedProbeAfter.has(job.agentIdempotencyKey)) &&
       job.runId === state.board.runId && job.generation === state.runGeneration) ?? [];
-    const probes = jobs.filter(job => job.inFlightMessageId || job.phase === "outcome_unknown" ||
+    for (const job of jobs) {
+      if (job.phase === "failed") this.failedProbeAfter.set(job.agentIdempotencyKey, nowMs + this.leases.probe);
+    }
+    const probes = jobs.filter(job => job.phase === "failed" || job.inFlightMessageId || job.phase === "outcome_unknown" ||
       job.phase === "creating" || job.phase === "provisioning");
     const settled = await this.dispatchWorkers(probes, signal);
     if (state.board.status === "active") {
@@ -841,7 +863,7 @@ export class SwarmDispatchCoordinator {
 
   /** Call after authoritative Root reconciliation, and again on dependency or claim edges. */
   async recover(state: SwarmRootRuntimeState, signal?: AbortSignal) {
-    if (this.deps.workers && state.board.poolProtocol) await this.recoverWorkers(state, signal);
+    if (this.deps.workers && state.board.poolProtocol) await this.recoverWorkers(state, signal, "background");
     // Probe uncertain receipts before admitting new work. A confirmed queue
     // item can free the last cold slot for a staged sibling in this same pass.
     const probes = state.dispatchJobs?.filter(job => needsHostProbe(job, state) &&

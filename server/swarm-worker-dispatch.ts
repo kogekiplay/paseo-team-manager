@@ -118,8 +118,96 @@ export function matchesSwarmDispatchGeneration(context: SwarmDispatchGenerations
     (context.stableGeneration !== undefined && context.stableGeneration === stored);
 }
 
-export function needsSwarmWorkerRecovery(job: SwarmWorkerDispatchJob) {
-  return job.phase !== "queued" && job.phase !== "failed" && job.phase !== "awaiting_authorization";
+function canRetireFailedWorker(worker: PoolWorker, lease: WorkerLease) {
+  return worker.assignment === null && (worker.state === "unknown" || lease.status === "active");
+}
+
+function failedWorkerSlot(job: SwarmWorkerDispatchJob, { workerPool, workerDispatchJobs }: Partial<SwarmWorkerDispatchState>) {
+  if (job.phase !== "failed" || !workerPool || !workerDispatchJobs) return;
+  const slot = currentSwarmWorkerDispatch({ workerPool, workerDispatchJobs }, job);
+  if (slot && canRetireFailedWorker(slot.worker, slot.lease)) return slot;
+}
+
+export function needsSwarmWorkerRecovery(job: SwarmWorkerDispatchJob, state: Partial<SwarmWorkerDispatchState> = {}) {
+  if (job.phase === "failed") return !!failedWorkerSlot(job, state);
+  return job.phase !== "queued" && job.phase !== "awaiting_authorization";
+}
+
+// Both checkout retirement and worker recovery require an exact host resource identity.
+export function isSwarmResourceNotFound(kind: "workspace" | "agent", id: string, error: unknown) {
+  if (!error || typeof error !== "object") return false;
+  const failure = error as {
+    code?: unknown; name?: unknown; message?: unknown; resourceType?: unknown; resourceId?: unknown;
+    transient?: boolean; retryable?: boolean; aborted?: boolean; canceled?: boolean; cancelled?: boolean;
+  };
+  if (failure.transient || failure.retryable || failure.aborted || failure.canceled || failure.cancelled) return false;
+  if ((failure.code != null && typeof failure.code !== "string") ||
+      (failure.message != null && typeof failure.message !== "string")) return false;
+  const code = failure.code ?? "";
+  const message = (failure.message ?? "").replace(/^(workspace|agent)\b/i, type => type.toLowerCase());
+  if (/abort|cancel|timed?[\s_-]*out|network|connection|transport|socket|transient|retryable/i.test(String(failure.name))) {
+    return false;
+  }
+  // Preserve case in IDs. A missing transport or a different resource is inconclusive.
+  const missingCode = kind.toUpperCase() + "_NOT_FOUND";
+  if (code && code !== missingCode && code !== "NOT_FOUND") return false;
+  if ((failure.resourceType !== undefined && failure.resourceType !== kind) ||
+      (failure.resourceId !== undefined && failure.resourceId !== id)) return false;
+  if ([kind + " " + id + " not found", kind + " " + id + " was not found", kind + " not found: " + id]
+    .includes(message)) return true;
+  const scoped = failure.resourceType === kind && failure.resourceId === id;
+  const missing = code === missingCode || code === "NOT_FOUND" || /^not found$/i.test(message);
+  return scoped && missing && (!message || message === code || /^not found$/i.test(message) || message === kind + " not found");
+}
+
+export async function probeFailedSwarmWorker(
+  paseo: HostPaseoApi, job: SwarmWorkerDispatchJob, signal?: AbortSignal, timeoutMs?: number,
+) {
+  const { serverId, preallocatedAgentId: id } = job;
+  try {
+    const handle = paseo.agents.ref(id);
+    if (handle.address.serverId !== serverId || handle.address.agentId !== id) return false;
+    const snapshot = await withSwarmReceiptProbe(serverId, () => handle.refresh(), signal, timeoutMs)
+      .catch(error => isSwarmResourceNotFound("agent", id, error) ? null : undefined);
+    if (signal?.aborted || handle.address.serverId !== serverId || handle.address.agentId !== id) return false;
+    const agent = snapshot?.agent;
+    return snapshot === null || (agent?.id === id && (agent.archivedAt != null || agent.status === "closed"));
+  } catch {
+    return false;
+  }
+}
+
+// Apply only the exact receipts probed outside the lock. A plan can commit these
+// retirements with its resize, preserving the caller's original pool CAS.
+export function retireFailedSwarmWorkers(
+  state: Partial<SwarmWorkerDispatchState>, confirmed: readonly SwarmWorkerDispatchJob[], nowMs: number,
+) {
+  const { workerPool, workerDispatchJobs } = state;
+  if (!workerPool || !workerDispatchJobs || !confirmed.length) return null;
+  const retired = new Map<string, PoolWorker>();
+  const released = new Set<string>();
+  for (const job of confirmed) {
+    const slot = failedWorkerSlot(job, state);
+    if (!slot) continue;
+    const { worker, lease } = slot;
+    const time = Math.max(nowMs, worker.updatedAtMs, job.phaseUpdatedAtMs);
+    const next = worker.state === "retired" ? worker : advance(advance(worker, "retiring", time), "retired", time);
+    retired.set(worker.workerId, next);
+    released.add(lease.leaseId);
+  }
+  if (!retired.size) return null;
+  return {
+    workerPool: {
+      ...workerPool, poolVersion: workerPool.poolVersion + 1,
+      workers: workerPool.workers.map(worker => retired.get(worker.workerId) ?? worker),
+      leases: workerPool.leases.map(lease => released.has(lease.leaseId) ? { ...lease, status: "released" as const } : lease),
+    },
+    workerDispatchJobs: workerDispatchJobs.map(job => {
+      const worker = retired.get(job.workerId);
+      return worker ? { ...job, workerVersion: worker.workerVersion,
+        phaseUpdatedAtMs: Math.max(nowMs, worker.updatedAtMs, job.phaseUpdatedAtMs) } : job;
+    }),
+  };
 }
 
 // Authorization may fail after open. No welcome has been delivered or remains in flight.
@@ -357,6 +445,11 @@ export async function executeSwarmWorkerDispatch(expected: SwarmWorkerDispatchJo
     return value;
   }
 
+  function writeFailure(error: unknown): never {
+    if (error instanceof DispatchFailure) throw error;
+    throw new DispatchFailure("WRITE_FAILED");
+  }
+
   async function commit(phase: SwarmWorkerDispatchJob["phase"], patch: Change = {}, guard?: () => boolean) {
     const before = job;
     let saved: SwarmWorkerDispatchJob | undefined;
@@ -398,10 +491,7 @@ export async function executeSwarmWorkerDispatch(expected: SwarmWorkerDispatchJo
       });
       saved = updated;
       return { workerPool, workerDispatchJobs: state.workerDispatchJobs.map(row => row.workerId === job.workerId ? updated : row) };
-    }).catch(error => {
-      if (error instanceof DispatchFailure) throw error;
-      throw new DispatchFailure("WRITE_FAILED");
-    });
+    }).catch(writeFailure);
     if (!ok || !saved) throw new DispatchFailure("VERSION_CONFLICT");
     job = saved;
     return swarmWorkerDispatchResult(job);
@@ -595,8 +685,17 @@ export async function executeSwarmWorkerDispatch(expected: SwarmWorkerDispatchJo
   }
 
   try {
-    current();
-    if (job.phase === "failed") return swarmWorkerDispatchResult(job);
+    const { worker, lease } = current();
+    if (job.phase === "failed") {
+      if (!canRetireFailedWorker(worker, lease) || !await probeFailedSwarmWorker(paseo, job, signal, leases.probe)) {
+        return swarmWorkerDispatchResult(job);
+      }
+      const saved = await port.mutateRoot(serverId, rootCommanderId, state => {
+        const { root } = current(state);
+        return retireFailedSwarmWorkers(state, [job], Math.max(now(), root.updatedAtMs));
+      }).catch(writeFailure);
+      return swarmWorkerDispatchResult(job, saved ? job.errorCode : "VERSION_CONFLICT");
+    }
     if (job.phase === "queued") {
       await verify();
       return { ...swarmWorkerDispatchResult(job), state: "reused" as const };
@@ -615,6 +714,7 @@ export async function executeSwarmWorkerDispatch(expected: SwarmWorkerDispatchJo
     return await execution.withSlot(job, launch);
   } catch (error) {
     const code = error instanceof DispatchFailure ? error.message : "DISPATCH_UNAVAILABLE";
+    if (job.phase === "failed") return swarmWorkerDispatchResult(job, code);
     if (signal.aborted || code === "VERSION_CONFLICT" || code === "DISPATCH_BUSY" || code === "WRITE_FAILED" ||
         code === "RUN_DRAINING" || code === "WORKER_BUSY") return swarmWorkerDispatchResult(job, code);
     const reason = workerApprovalReason(code);
