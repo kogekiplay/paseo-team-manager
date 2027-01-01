@@ -1573,10 +1573,13 @@ export function DesktopQaSettingsSection({
           borderColor: theme.colors.statusDanger,
         },
         calloutText: {
-          flex: 1,
           color: theme.colors.statusWarning,
           fontSize: 12,
           lineHeight: 16,
+        },
+        calloutBoxText: {
+          flex: 1,
+          minWidth: 0,
         },
         calloutTextDanger: {
           color: theme.colors.statusDanger,
@@ -2375,6 +2378,7 @@ export function DesktopQaSettingsSection({
                         <Text
                           style={[
                             styles.calloutText,
+                            styles.calloutBoxText,
                             statusView.permissions.accessibility !==
                               "granted" ||
                             statusView.permissions.screenRecording !== "granted"
@@ -2751,7 +2755,11 @@ export function DesktopQaSettingsSection({
                           color={theme.colors.statusDanger}
                         />
                         <Text
-                          style={[styles.calloutText, styles.calloutTextDanger]}
+                          style={[
+                            styles.calloutText,
+                            styles.calloutBoxText,
+                            styles.calloutTextDanger,
+                          ]}
                         >
                           {t(
                             "settings.desktopQA.statusPanel.retryPausedNotice",

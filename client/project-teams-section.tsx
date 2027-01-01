@@ -219,7 +219,7 @@ export function ProjectTeamsSection({
           gap: 8,
         },
         workspaceSelectWrap: {
-          flex: 1,
+          minWidth: 0,
         },
         discoverButton: {
           flexDirection: "row",

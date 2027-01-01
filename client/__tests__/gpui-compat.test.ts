@@ -7,6 +7,7 @@ import {
   resolveDesktopQaDeciderPolicy,
   resolveDesktopQaSettings,
 } from "../../shared/desktop-qa-settings.ts";
+import type { DesktopQaStatusOutput } from "../../shared/freefall-contracts.ts";
 import { DEFAULT_TEAM_SETTINGS } from "../../shared/settings.ts";
 import {
   buildSwarmModeTogglePatch,
@@ -57,6 +58,11 @@ type AnyComponent = (props: Record<string, unknown>) => unknown;
 
 function flattenStyle(style: unknown): Record<string, unknown> {
   if (!style) return {};
+  if (typeof style === "function") {
+    return flattenStyle(
+      (style as (state: { pressed: boolean }) => unknown)({ pressed: false }),
+    );
+  }
   if (Array.isArray(style)) {
     return Object.assign({}, ...style.map(flattenStyle));
   }
@@ -1232,5 +1238,286 @@ describe("GPUI Taffy auto-height column flex:1 collapse prevention", () => {
         view.unmount();
       }
     }
+  });
+
+  it("omits flex:1 on ProjectTeamsSection workspaceSelectWrap inside default column workspaceBar while keeping flex:1 on row modeTabButton", () => {
+    for (const narrow of [true, false]) {
+      const { renderer } = sampleWorkspace();
+      const theme = createTestTheme();
+      renderer.state.windowDimensions = {
+        width: narrow ? 380 : 1200,
+        height: 800,
+      };
+      const workspaces = [{ id: "workspace", key: "workspace" }];
+      const workspaceSnapshot = {
+        id: "workspace",
+        title: "Review",
+        projectDisplayName: "Paseo",
+        projectRootPath: "/repo/paseo-team-manager",
+        directory: "/repo/paseo-team-manager",
+      };
+      Object.assign(renderer.sdk, {
+        useWorkspaces: () => workspaces,
+        useWorkspace: () => workspaceSnapshot,
+      });
+
+      const { ProjectTeamsSection } = renderer.load<{
+        ProjectTeamsSection: AnyComponent;
+      }>("project-teams-section.tsx");
+      const view = renderer.mount(ProjectTeamsSection, {
+        theme,
+        layout: { compact: narrow, platform: "web" },
+        settings: DEFAULT_TEAM_SETTINGS,
+        activePreset: DEFAULT_TEAM_SETTINGS.presets[0],
+        providers: [],
+        onSavePreset: async () => ({ ok: true }),
+        onApplyScope: async () => true,
+        onEditSavedPreset: () => {},
+      });
+
+      assertNoFlexInExplicitColumnContainers(
+        view.tree,
+        `ProjectTeamsSection(narrow=${narrow})`,
+      );
+
+      // workspaceSelectWrap is a direct child of default column workspaceBar (flexDirection === undefined)
+      const workspaceWrapMatch = findDirectChildOfColumn(
+        view.tree,
+        (child, parent) =>
+          child.type === "View" &&
+          parent.type === "View" &&
+          flattenStyle(parent.props.style).flexDirection === undefined &&
+          flattenStyle(parent.props.style).gap === 8 &&
+          textContent(child).includes("settings.projectTeams.workspaceLabel"),
+      );
+      assert.ok(
+        workspaceWrapMatch,
+        `Expected workspaceSelectWrap inside default column workspaceBar (narrow=${narrow})`,
+      );
+      assert.equal(
+        hasPositiveFlex(flattenStyle(workspaceWrapMatch.child.props.style)),
+        false,
+        `Expected workspaceSelectWrap to omit flex:1 inside column workspaceBar (narrow=${narrow})`,
+      );
+      assert.equal(
+        flattenStyle(workspaceWrapMatch.child.props.style).flex,
+        undefined,
+      );
+
+      // Verify all direct children of workspaceBar omit positive flex
+      for (const child of workspaceWrapMatch.parent.children) {
+        if (!child || typeof child !== "object") continue;
+        assert.equal(
+          hasPositiveFlex(flattenStyle(child.props.style)),
+          false,
+          `Expected no positive flex child in workspaceBar (narrow=${narrow})`,
+        );
+      }
+
+      // Row sibling modeTabButton inside modeSwitchRow (flexDirection: "row") retains flex: 1
+      const modeTabMatch = findDirectChildOfColumn(
+        view.tree,
+        (child, parent) =>
+          child.type === "Pressable" &&
+          flattenStyle(parent.props.style).flexDirection === "row" &&
+          textContent(child) === "settings.projectTeams.tabs.discoverImport",
+      );
+      assert.ok(
+        modeTabMatch,
+        `Expected modeTabButton inside row modeSwitchRow (narrow=${narrow})`,
+      );
+      assert.equal(flattenStyle(modeTabMatch.child.props.style).flex, 1);
+
+      view.unmount();
+    }
+  });
+
+  it("omits flex:1 on DesktopQaSettingsSection calloutText inside default column providerGroup while preserving flex:1 inside row calloutBox", () => {
+    const statusWithCallouts: DesktopQaStatusOutput = {
+      enabled: true,
+      health: {
+        checkedAt: 1735000000000,
+        ageMs: 120,
+        platform: "darwin",
+        source: "live",
+        installed: true,
+        appVersion: "0.3.1",
+        build: "310",
+        clientUpgraded: true,
+        freefallRunning: true,
+        brainOnline: true,
+        clientConnected: true,
+        mcpAvailable: true,
+        routeVerified: true,
+        mode: "background",
+        screenRecording: "granted",
+        accessibility: "granted",
+        microphone: "unknown",
+        talkShortcut: "unknown",
+        diagnosticFreshness: "recent",
+        privateBinding: "verified",
+        targetVerified: true,
+        frameAvailable: true,
+        configuredPlanner: "inherit",
+        runningPlanner: "ollama:codex/gpt-6.1-terra",
+        configuredDecider: "inherit",
+        runningDecider: "openai:gpt-6-luna",
+        decisionBackend: "openai:gpt-6-luna",
+        geminiConfigured: true,
+        geminiAuthorized: true,
+        modelHealth: {
+          planner: { state: "quota_exhausted" },
+          decider: { state: "available" },
+        },
+        axCapabilities: {
+          axTrusted: true,
+          semanticTreeAvailable: true,
+          targetValidated: true,
+          coordinateMappingAvailable: true,
+          freefallElementTableAvailable: true,
+          fastExecutionAvailable: true,
+          failureReason: null,
+        },
+        axAdapterAvailable: true,
+        blockedReason: null,
+      },
+      metrics: {
+        sampleCount: 1,
+        successRate: 1,
+        firstAttemptPassRate: 1,
+        p50Ms: 1200,
+        p95Ms: 1200,
+        lastDurationMs: 1200,
+        lastFailureReason: null,
+      },
+      lock: {
+        state: "idle",
+        queueLength: 0,
+        ownedByCurrentTeam: false,
+        occupiedByOtherWorkspace: false,
+        waitMs: null,
+      },
+    };
+
+    const verify = (narrow: boolean) => {
+      const { renderer, samples } = sampleWorkspace();
+      renderer.state.windowDimensions = {
+        width: narrow ? 380 : 1200,
+        height: 800,
+      };
+      const { DesktopQaSettingsSection } = renderer.load<{
+        DesktopQaSettingsSection: AnyComponent;
+      }>("desktop-qa-settings.tsx");
+      const view = renderer.mount<Record<string, unknown>>(
+        DesktopQaSettingsSection,
+        {
+          ...samples.TeamSettingsScreen[1],
+          layout: { compact: narrow, platform: "web" },
+          value: {
+            ...resolveDesktopQaSettings(DEFAULT_TEAM_SETTINGS),
+            enabled: true,
+          },
+          deciderPolicy: {
+            ...resolveDesktopQaDeciderPolicy(DEFAULT_TEAM_SETTINGS),
+            fallbackEnabled: true,
+            fallbackProviders: ["openai:gpt-6-luna"],
+            authorizedProviders: [],
+          },
+          status: statusWithCallouts,
+          onPatch: () => {},
+          onRefreshStatus: () => {},
+        },
+      );
+
+      const policyToggle: VNode | undefined = collectNodesByPredicate(
+        view.tree,
+        (n) =>
+          n.type === "Pressable" &&
+          textContent(n).includes("settings.desktopQA.deciderPolicy.title"),
+      )[0];
+      assert.ok(policyToggle, "Expected deciderPolicy accordion toggle");
+      press(policyToggle);
+
+      const healthToggle: VNode | undefined = collectNodesByPredicate(
+        view.tree,
+        (n) =>
+          n.type === "Pressable" &&
+          textContent(n).includes("settings.desktopQA.healthAccordionTitle"),
+      )[0];
+      assert.ok(healthToggle, "Expected health accordion toggle");
+      press(healthToggle);
+
+      assertNoFlexInExplicitColumnContainers(
+        view.tree,
+        `DesktopQaSettingsSection/callouts(narrow=${narrow})`,
+      );
+
+      // 1. Default column providerGroup -> noAuthorizedOverlapHint must omit flex:1
+      const overlapMatch = findDirectChildOfColumn(
+        view.tree,
+        (child, parent) =>
+          child.type === "Text" &&
+          parent.type === "View" &&
+          textContent(child) ===
+            "settings.desktopQA.deciderPolicy.noAuthorizedOverlapHint",
+      );
+      assert.ok(
+        overlapMatch,
+        `Expected noAuthorizedOverlapHint inside providerGroup (narrow=${narrow})`,
+      );
+      assert.equal(
+        flattenStyle(overlapMatch.parent.props.style).flexDirection,
+        undefined,
+        `Expected providerGroup to be a default column container (narrow=${narrow})`,
+      );
+      assert.equal(
+        flattenStyle(overlapMatch.child.props.style).flex,
+        undefined,
+        `Expected noAuthorizedOverlapHint to omit flex:1 in column providerGroup (narrow=${narrow})`,
+      );
+
+      // 2. Row calloutBox -> upgradeReminder retains flex:1
+      const upgradeMatch = findDirectChildOfColumn(
+        view.tree,
+        (child, parent) =>
+          child.type === "Text" &&
+          parent.type === "View" &&
+          textContent(child) ===
+            "settings.desktopQA.statusPanel.upgradeReminder",
+      );
+      assert.ok(
+        upgradeMatch,
+        `Expected upgradeReminder inside calloutBox (narrow=${narrow})`,
+      );
+      assert.equal(
+        flattenStyle(upgradeMatch.parent.props.style).flexDirection,
+        "row",
+      );
+      assert.equal(flattenStyle(upgradeMatch.child.props.style).flex, 1);
+
+      // 3. Row calloutBox -> retryPausedNotice retains flex:1
+      const retryPausedMatch = findDirectChildOfColumn(
+        view.tree,
+        (child, parent) =>
+          child.type === "Text" &&
+          parent.type === "View" &&
+          textContent(child) ===
+            "settings.desktopQA.statusPanel.retryPausedNotice",
+      );
+      assert.ok(
+        retryPausedMatch,
+        `Expected retryPausedNotice inside calloutBox (narrow=${narrow})`,
+      );
+      assert.equal(
+        flattenStyle(retryPausedMatch.parent.props.style).flexDirection,
+        "row",
+      );
+      assert.equal(flattenStyle(retryPausedMatch.child.props.style).flex, 1);
+
+      view.unmount();
+    };
+
+    verify(true);
+    verify(false);
   });
 });
