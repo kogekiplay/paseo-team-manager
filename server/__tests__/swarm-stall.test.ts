@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { claimSwarmPoolTask } from "../../shared/swarm-assignment.ts";
 import { createSwarmBoard, registerSwarmTasks, type SwarmTask } from "../../shared/swarm-board.ts";
 import { buildSwarmBrief } from "../../shared/swarm-brief.ts";
 import { SwarmReservationSchema } from "../../shared/swarm-capacity.ts";
 import { SWARM_DOORBELL_LIMITS as limits } from "../../shared/swarm-routing.ts";
 import { initialSwarmDeliveryState, type SwarmDispatchJob } from "../../shared/swarm-runtime-state.ts";
+import { enqueueSwarmTasks } from "../../shared/swarm-task-pool.ts";
 import { swarmMemberDeliveryKey } from "../swarm-doorbell.ts";
 import { evaluateSwarmStall, isAllSwarmTasksTerminal, nextStallDeadlineMs, type SwarmStallInput } from "../swarm-stall.ts";
 
@@ -12,10 +14,11 @@ const scope = { serverId: "local", rootCommanderId: "root", runId: "run", genera
 const commander = { ...scope, agentId: "root", roleId: "commander", bound: true };
 const due = 2 + limits.stallAfterMs;
 
-function fixture(): SwarmStallInput {
+function fixture(pool = false): SwarmStallInput {
   const create = createSwarmBoard({ ...scope, nowMs: 1 });
   assert.ok(create.ok);
-  const plan = registerSwarmTasks(create.board, {
+  const register = pool ? enqueueSwarmTasks : registerSwarmTasks;
+  const plan = register(create.board, {
     actor: commander, nowMs: 2, operationId: "plan",
     tasks: [{ taskId: "T", roleId: "backend", title: "Review", goal: "Review work" }],
   });
@@ -97,7 +100,7 @@ test("4–5: active turns, queues and permissions on any member veto the reminde
   quiet({ ...input, activeTurnAgentIds: new Set(["worker"]) });
   for (const activity of [
     { status: "running" }, { status: "initializing" }, { isBusy: true }, { pendingPermissions: [{}] },
-    { nextTurnPending: true }, { activeTurn: {} }, { waitingOn: 1 },
+    { nextTurnPending: true }, { activeTurn: {} }, { waitingOn: 1 }, { localWaitingOn: 1 },
     { queue: { held: true, items: [] } }, { queue: { held: false, items: [{ id: "queued" }] } },
   ]) {
     for (const index of [0, 1]) {
@@ -111,6 +114,43 @@ test("4–5: active turns, queues and permissions on any member veto the reminde
   quiet({ ...input, members: [input.members[1]] });
   const foreign = { ...input.members[1], agentId: "foreign", generation: 2, status: "running" };
   assert.ok(evaluateSwarmStall({ ...input, members: [...input.members, foreign] }).actor);
+});
+
+test("only an unassigned resident's wait can be skipped when another actor needs a reminder", () => {
+  const input = fixture(true);
+  const actor = { ...scope, agentId: "resident", roleId: "backend", bound: true };
+  const binding = { ...scope, agentId: actor.agentId, roleId: actor.roleId, parentAgentId: "root",
+    provider: "codex", workspaceId: "main", workerId: "worker" };
+  const resident = { ...binding, workerEpoch: 1, roleKind: "worker" as const, status: "idle", bound: true,
+    queue: { held: false, items: [] } };
+  const worker = { ...binding, state: "idle" as const, assignment: null, model: "main", workerVersion: 1,
+    createdAtMs: 1, updatedAtMs: 1, idleSinceMs: 1 };
+  input.workerPool = { ...scope, poolVersion: 1, desiredByRole: { backend: 1 }, workers: [worker], leases: [] };
+  const root = input.members[0];
+  input.members = [root, resident];
+  assert.equal(evaluateSwarmStall(input).triggerScheduler, true);
+  for (const wait of [{ waitingOn: 1 }, { localWaitingOn: 1 }, { waitingOn: 1, localWaitingOn: 2 }]) {
+    const waiting = { ...resident, ...wait };
+    const result = evaluateSwarmStall({ ...input, members: [root, waiting] });
+    assert.equal(result.triggerScheduler, undefined);
+    assert.deepEqual(result.actor, { agentId: "root", reason: "dispatch_ready", taskId: "T" });
+    for (const activity of [
+      { status: "running" }, { isBusy: true }, { activeTurn: {} }, { nextTurnPending: true },
+      { queue: { held: true, items: [] } }, { queue: { held: false, items: [{ id: "queued" }] } },
+      { pendingPermissionsCount: 1 }, { backgroundWork: { count: 1 } },
+    ]) quiet({ ...input, members: [root, { ...waiting, ...activity }] });
+  }
+  const assigned = claimSwarmPoolTask(input.board, { actor, operationId: "take", nowMs: 3 }, { worker, workerEpoch: 1 });
+  assert.ok(assigned.ok && assigned.claim);
+  input.board = assigned.board;
+  input.nowMs++;
+  const assignment = { taskId: "T", attempt: 1 };
+  input.workerPool.workers[0] = { ...worker, state: "assigned", assignment, idleSinceMs: null };
+  const owner = { ...resident, ...assignment, claimId: assigned.claim.claimId };
+  input.members = [root, owner];
+  assert.equal(evaluateSwarmStall(input).actor?.agentId, owner.agentId);
+  quiet({ ...input, members: [root, { ...owner, waitingOn: 1 }] });
+  quiet({ ...input, members: [root, { ...owner, localWaitingOn: 1 }] });
 });
 
 test("6: merge windows, pending deliveries and frozen sends block even before host start", () => {

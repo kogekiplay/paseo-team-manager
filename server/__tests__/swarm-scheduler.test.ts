@@ -54,6 +54,7 @@ class Harness {
   cap = 8;
   agents: SwarmCapacityAgent[] = [];
   pendingWakeupAgentIds: string[] = [];
+  blockedWaiting = new Set<string>();
   journal: SwarmJournal = readSwarmJournal(null);
   log: string[] = [];
   sent: SwarmClaim[] = [];
@@ -129,7 +130,8 @@ class Harness {
     return {
       ...this.root(), workspaceIdentities: new Map(this.identities),
       evidence: new Map(this.pool.workers.map((w, i) => [w.workerId, {
-        actor: this.request(i, "read").actor, idle: w.state === "idle", verifiedWorktree: this.verifiedWorktree,
+        actor: this.request(i, "read").actor, idle: w.state === "idle" && !this.blockedWaiting.has(w.workerId),
+        blockedWaiting: this.blockedWaiting.has(w.workerId), verifiedWorktree: this.verifiedWorktree,
         verifiedTaskIds: new Set(this.board.tasks.filter(t => this.verify(w, t.taskId)).map(t => t.taskId)),
       }])),
     };
@@ -801,6 +803,105 @@ test("one timer merges roots, coalesces in-flight activity and fences late reads
   assert.equal(h.sent.length, 0);
 });
 
+test("a wait that clears during the idle grace period lets the same resident take the seat immediately", async () => {
+  const h = new Harness();
+  const resident = h.pool.workers[0];
+  h.blockedWaiting.add(resident.workerId);
+  h.enqueue(task("ready", { priority: 9 }));
+  const scheduler = h.scheduler({ onScaleUp() { assert.fail("Unexpected replacement"); } });
+  await scheduler.schedule("root");
+  assert.equal(h.sent.length, 0);
+  assert.deepEqual([...h.timers.values()].map(timer => timer.at), [resident.idleSinceMs! + 60_000]);
+  h.tick(30_000);
+  h.blockedWaiting.clear();
+  await scheduler.schedule("root");
+  assert.deepEqual(h.sent.map(c => c.workerId), [resident.workerId]);
+  assert.equal(h.timers.size, 0);
+  assert.deepEqual(h.errors, []);
+  scheduler.dispose();
+});
+
+test("the grace timer alone replaces a waiting resident for the matching collaborative seat", async () => {
+  const h = new Harness();
+  h.cap = 1;
+  h.blockedWaiting.add("worker-0");
+  h.enqueue(task("ready", { priority: 9, claimMode: "collaborative", slots: [{ roleId: "qa" }, { roleId: "backend" }] }));
+  const replacements: SwarmRotationSeat[] = [];
+  const scheduler = h.scheduler({
+    onScaleUp(_key, targets, replacement) {
+      h.unlocked();
+      assert.deepEqual(targets, [{ roleId: "backend", count: 1 }]);
+      assert.equal(h.pool.workers[0].state, "retired");
+      assert.ok(replacement);
+      replacements.push(replacement);
+      const fresh = worker(1);
+      h.epochs.set(fresh.workerId, 1);
+      h.pool = { ...h.pool, workers: [...h.pool.workers, fresh], poolVersion: h.pool.poolVersion + 1 };
+    },
+  });
+  await scheduler.schedule("root");
+  h.tick(h.pool.workers[0].idleSinceMs! + 59_999 - h.now);
+  await scheduler.flush();
+  assert.equal(h.reads, 1);
+  assert.equal(h.pool.workers[0].state, "idle");
+  assert.equal(h.sent.length, 0);
+  h.tick(1);
+  await scheduler.flush();
+  assert.deepEqual(h.errors, []);
+  assert.deepEqual(replacements.map(r => [r.taskId, r.slotId]), [["ready", "slot-2"]]);
+  assert.deepEqual(h.sent.map(c => [c.workerId, c.taskId, c.slotId]), [["worker-1", "ready", "slot-2"]]);
+  scheduler.dispose();
+});
+
+test("a waiting resident stays while another worker can serve the seat after a file lock clears", async () => {
+  const h = new Harness(2);
+  h.blockedWaiting.add("worker-0");
+  h.tick(60_000);
+  h.enqueue(task("ready", { writePaths: ["src/index.ts"] }));
+  h.external = [{
+    serverId: "local", rootRef: "other", workspaceId: "main", roleId: "qa", taskId: "held", path: "src", source: "static",
+  }];
+  const scheduler = h.scheduler({ onScaleUp() { assert.fail("Unexpected replacement"); } });
+  await scheduler.schedule("root");
+  assert.deepEqual(h.pool.workers.map(w => w.state), ["idle", "idle"]);
+  h.external = [];
+  await scheduler.schedule("root");
+  assert.deepEqual(h.sent.map(c => c.workerId), ["worker-1"]);
+  assert.deepEqual(h.errors, []);
+  scheduler.dispose();
+});
+
+test("waiting rotation requires a verified seat, matching parent, capacity and permission to scale", async () => {
+  const h = new Harness();
+  h.blockedWaiting.add("worker-0");
+  h.tick(60_000);
+  const scheduler = h.scheduler({ onScaleUp() { assert.fail("Unexpected replacement"); } });
+  const staysIdle = async () => {
+    await scheduler.schedule("root");
+    assert.equal(h.pool.workers[0].state, "idle");
+    assert.deepEqual(h.errors, []);
+  };
+  await staysIdle();
+  h.enqueue(task("ready", { priority: 9 }));
+  h.verify = () => false;
+  await staysIdle();
+  h.verify = () => true;
+  h.pool.workers[0].parentAgentId = "other";
+  await staysIdle();
+  h.pool.workers[0].parentAgentId = "root";
+  scheduler.recordScaleFailure("root", h.root(), "backend", "WORKSPACE_CREATE_UNAUTHORIZED");
+  await staysIdle();
+  scheduler.clearScaleFailures("root");
+  h.cap = 1;
+  h.agents = [running("direct")];
+  await staysIdle();
+  h.agents = [];
+  h.beforeRoot = () => { h.agents = [running("direct")]; };
+  await staysIdle();
+  assert.deepEqual(h.sent, []);
+  scheduler.dispose();
+});
+
 for (const reason of ["claim cap", "shared checkout"] as const) {
   test("a full single-worker pool replaces an idle worker blocked by " + reason, async () => {
     const h = new Harness();
@@ -933,6 +1034,19 @@ test("send_back rotates the only worker and requests a replacement for the retur
 });
 
 for (const state of ["provisioning", "opening"] as const) {
+  test("a waiting resident stays while its role has a worker " + state, async () => {
+    const h = new Harness(2);
+    h.blockedWaiting.add("worker-0");
+    h.pool.workers[1] = { ...worker(1), state, idleSinceMs: null };
+    h.tick(60_000);
+    h.enqueue(task("ready", { priority: 9 }));
+    const scheduler = h.scheduler({ onScaleUp() { assert.fail("Unexpected replacement"); } });
+    await scheduler.schedule("root");
+    assert.deepEqual(h.pool.workers.map(w => w.state), ["idle", state]);
+    assert.deepEqual(h.errors, []);
+    scheduler.dispose();
+  });
+
   test("send_back waits for a matching " + state + " worker before rotating again", async () => {
     const h = new Harness(2);
     h.pool.workers[1] = { ...worker(1), state, idleSinceMs: null };

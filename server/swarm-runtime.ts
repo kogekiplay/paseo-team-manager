@@ -5944,6 +5944,14 @@ export class SwarmRuntimeService {
     const evidence = new Map<string, SwarmWorkerEvidence>();
     const pull = this.pullScope.getStore();
     const members = routingContext(context, state).members;
+    let reloadRetryAtMs: number | undefined;
+    // A Lead may still be waiting for a Helper whose seat has not been filled yet.
+    const activeParents = new Set(workerPool.workers.filter(worker => worker.state !== "retired")
+      .map(worker => worker.parentAgentId));
+    const parentTaskIds = new Set(board.tasks.filter(activeTask).map(task => task.parentTaskId));
+    for (const task of board.tasks) {
+      if (task.ownerAgentId && parentTaskIds.has(task.taskId)) activeParents.add(task.ownerAgentId);
+    }
     // Shortened task slugs can coincide. Break ties among ready seats in dispatch order.
     const namedSeats = worktrees.size ? rankSwarmWorkerSeats(board, this.now()).filter(({ task }) =>
       task.isolation === "worktree" && !task.workspaceId && !task.branchName) : [];
@@ -5984,7 +5992,21 @@ export class SwarmRuntimeService {
         !state.deliveryState?.[swarmMemberDeliveryKey(member)]?.pausedReason;
       const desired = workerPool.desiredByRole[roleId] ?? 0;
       const needsBoard = this.options.needsWorkerBoard?.(agentId);
-      const idle = live.status === "idle" && !live.nextTurnPending && !live.pendingPermissionsCount && !!desired;
+      const work = live.snapshot.backgroundWork;
+      const backgroundBusy = (work?.runningCount ?? work?.count ?? 0) > 0;
+      const betweenTurns = live.status === "idle" && !live.nextTurnPending && !live.pendingPermissionsCount &&
+        !live.snapshot.activeTurn && !this.turns.has(agentId);
+      const idle = betweenTurns && !live.waitingOn && !backgroundBusy && !!desired;
+      const unassigned = worker.state === "idle" && !worker.assignment;
+      const blockedWaiting = unassigned && betweenTurns && live.waitingOn && !backgroundBusy &&
+        !!allowed && !!desired && !activeParents.has(agentId);
+      // Keep the reload retry even while background commands exclude this worker from placement.
+      if (reloadRetryAtMs === undefined && needsBoard && allowed && desired && unassigned && betweenTurns &&
+          backgroundBusy && rankSwarmPoolTasks(board, this.now(), roleId).length) {
+        reloadRetryAtMs = this.now() + 2_000;
+      }
+      // A welcome turn can pull its first claim while it is running.
+      const pulling = pull?.workerId === workerId && live.status === "running";
       const actor = { serverId, rootCommanderId: rootId, runId: board.runId, generation: board.generation,
         agentId, roleId, bound: true };
       const verifiedWorktree = worktrees.has(workspaceId);
@@ -5994,7 +6016,7 @@ export class SwarmRuntimeService {
         seat.roleId === roleId && seat.parentAgentId === worker.parentAgentId &&
         workerBranchName(seat.task.taskId, roleId, workerId) === job.branchName)?.task.taskId : undefined;
       evidence.set(workerId, {
-        actor, idle: worker.state === "idle" && (pull?.workerId === workerId || idle),
+        actor, idle: unassigned && (pulling || idle), blockedWaiting,
         ...((sleeping || (needsBoard && idle)) && allowed && desired && !pull && {
           reload: expected => queueCommanderWrite(agentId, hold => this.reloadWorker(paseo, context, expected, agentId, hold)),
         }),
@@ -6015,7 +6037,7 @@ export class SwarmRuntimeService {
     const pendingAlert = state.parentAlerts?.some(alert => alert.lastErrorCode === "UNRESOLVED_MODEL" &&
       (pendingParentAlert(alert) || alert.queuedReceiptPending));
     return {
-      ...root, evidence, workspaceIdentities, taskWorkspaces: taskWorkspaces(context, state),
+      ...root, evidence, workspaceIdentities, taskWorkspaces: taskWorkspaces(context, state), reloadRetryAtMs,
       ...(missing.length || pendingAlert ? {
         recoverMissingModels: () => this.recoverMissingModels(key, prepared, root, missing, pendingAlert),
       } : {}),

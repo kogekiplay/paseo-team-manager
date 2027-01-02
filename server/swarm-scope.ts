@@ -108,7 +108,8 @@ export function normalizeAgent(agent: HostAgent & {
     cwd: text(agent.cwd) ?? text(metadata?.cwd) ?? readLabelValue(labels, "paseo.cwd"),
     archived: agent.archived === true, archivedAt: agent.archivedAt ?? null, background: agent.background === true,
     provider: agent.provider ?? null, model: agent.model ?? null, title: agent.title ?? null, updatedAt: agent.updatedAt ?? null,
-    pendingPermission: pendingPermissionsCount > 0, pendingPermissionsCount, waitingOn: (agent.waitingOn ?? 0) > 0,
+    pendingPermission: pendingPermissionsCount > 0, pendingPermissionsCount,
+    waitingOn: (agent.waitingOn ?? 0) > 0 || (agent.localWaitingOn ?? 0) > 0,
     roleId: identity.roleSource === "title" ? null : identity.roleId,
     dispatchId: parseSwarmAgentMarkers(labels, metadata).dispatchId,
   };

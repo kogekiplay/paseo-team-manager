@@ -1634,6 +1634,72 @@ test("a closed resident resumes with a parent label across concurrent board writ
   assert.equal((await resume()).authorized, false);
 });
 
+for (const field of ["waitingOn", "localWaitingOn"] as const) {
+  test("the scheduler reuses the same resident when " + field + " clears during grace", async t => {
+    const f = await fixture(t);
+    await f.plan({ operationId: "start", pool: pool(1), tasks: [task("ready")] });
+    const agent = Object.assign(f.agent(), { status: "idle", [field]: 1 });
+    const scheduler = f.runtime["scheduler"](f.paseo, scope.serverId);
+    await scheduler.schedule(rootKey);
+    assert.equal(f.worker().state, "idle");
+    assert.equal(f.state().board.claims?.length, 0);
+    const request = { action: "claim_next", operationId: "pull", expectedVersion: f.worker().workerVersion };
+    assert.partialDeepStrictEqual(await f.board(request, agent), { ok: false, code: "WORKER_BUSY" });
+    Object.assign(agent, { [field]: 0 });
+    await scheduler.schedule(rootKey);
+    assert.equal(f.state().board.claims?.[0]?.agentId, agent.id);
+    assert.equal(f.state().workerPool?.workers.length, 1);
+  });
+}
+
+test("a persistent local wait releases just the pool seat and the replacement takes the ready task", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const f = await fixture(t);
+  await f.plan({ operationId: "start", pool: pool(1), tasks: [task("ready")] });
+  const agent = Object.assign(f.agent(), { status: "idle", localWaitingOn: 1 });
+  const scheduler = f.runtime["scheduler"](f.paseo, scope.serverId);
+  t.mock.timers.tick(59_999);
+  await scheduler.schedule(rootKey);
+  assert.equal(f.worker().state, "idle");
+  assert.equal(f.state().workerPool?.workers.length, 1);
+  t.mock.timers.tick(1);
+  await scheduler.schedule(rootKey);
+  assert.equal(f.worker().state, "retired");
+  assert.equal(f.rows.get(agent.id), agent);
+  assert.equal(agent.status, "idle");
+  assert.equal(agent.archivedAt, undefined);
+  assert.equal(f.state().workerDispatchJobs?.[1]?.phase, "queued");
+  const replacement = await f.pull(1);
+  assert.equal(replacement.taskId, "ready");
+  assert.notEqual(replacement.agentId, agent.id);
+});
+
+test("running commands, turns and permissions preclude assignment and wait rotation even after grace", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const f = await fixture(t);
+  await f.plan({ operationId: "start", pool: pool(1), tasks: [task("ready")] });
+  const agent = f.agent();
+  const scheduler = f.runtime["scheduler"](f.paseo, scope.serverId);
+  t.mock.timers.tick(60_000);
+  const idle = { ...agent, status: "idle" };
+  for (const activity of [
+    { backgroundWork: { count: 1 } }, { backgroundWork: { count: 2, runningCount: 1 } },
+    { waitingOn: 1, backgroundWork: { count: 1 } }, { localWaitingOn: 1, nextTurnPending: true },
+    { waitingOn: 1, pendingPermissions: [{}] }, { waitingOn: 1, activeTurn: { turnId: "busy" } },
+    { waitingOn: 1, status: "running" },
+  ]) {
+    f.rows.set(agent.id, { ...idle, ...activity });
+    await scheduler.schedule(rootKey);
+    assert.equal(f.worker().state, "idle", JSON.stringify(activity));
+    assert.equal(f.state().board.claims?.length, 0);
+    assert.equal(f.state().workerPool?.workers.length, 1);
+  }
+  Object.assign(idle, { backgroundWork: { count: 1, runningCount: 0, heartbeatCount: 1 } });
+  f.rows.set(agent.id, idle);
+  await scheduler.schedule(rootKey);
+  assert.equal(f.state().board.claims?.[0]?.agentId, agent.id);
+});
+
 test("an idle turn rotates a resident onto an existing read-only worktree without a file claim", async t => {
   const f = await fixture(t);
   const tree = join(f.root.cwd, "tree");
