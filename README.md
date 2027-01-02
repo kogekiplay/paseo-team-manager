@@ -1,6 +1,6 @@
 # Paseo Team Manager
 
-Paseo Team Manager v0.24.3 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The plugin pins the development SDK to `0.22.3` and declares zero third-party runtime dependencies. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
+Paseo Team Manager v0.24.4 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The plugin pins the development SDK to `0.22.3` and declares zero third-party runtime dependencies. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
 
 Starting in v0.22.1, collaboration text on the same Paseo host's Swarm board preserves web and API routes and local file paths. Swarm still redacts secrets such as keys, passwords, URLs with embedded credentials and internal tickets. Private fields remain outside shared projections, and board visibility still enforces strict isolation between Roots on the same host.
 
@@ -493,6 +493,8 @@ Call `team_swarm_plan` with an `operationId` and either `tasks` or `fanout` for 
 
 For the v0.22 worker-pool path, include `pool: [{ roleId, count }]` to set resident worker targets. The plan validates the task graph and constraints, then enqueues the batch. The scheduler reserves write paths as claims are granted.
 
+To select a model, set `candidate` on a task, a collaborative slot or the entire `fanout` batch. Use the numbers in the role’s live roster. The primary model is `1` and the first alternative is `2`. A slot inherits the task’s selection unless it specifies its own number. For example, on a collaborative Advisor task, `slots: [{ candidate: 1 }, { candidate: 2 }]` asks two different models to review the same work.
+
 Paseo runs workspace setup in the background. A verified workspace can accept a session while setup is running or even if a setup script failed. If setup is blocked because the source needs approval, approve it in Paseo before trying again. For `BASE_BRANCH_NOT_FOUND`, specify an existing `baseBranch` or omit it to use the default. For `UNKNOWN_BRANCH`, check both the requested branch and its base.
 
 Each task can carry up to 64 notes per field in `blueprintRefs`, `decisions`, `acceptance` and `forbidden`, with up to 1,500 characters per note. Private handoff notes accept absolute references and technical terms such as `nonce`. The planner trims each note and rejects blank entries, NUL, bidirectional text controls and credentials. Public summaries and events omit the notes. Authorized workers can read the original paths in their handoffs.
@@ -784,6 +786,12 @@ During an active Swarm run, the root Commander can accept or reject a blocker or
 - **Resident scheduling.** Swarm skips workers that Paseo reports as waiting (`waitingOn` or `localWaitingOn`) or running background commands (`backgroundWork`). If a wait flag is the only blocker for 60 consecutive seconds and a ready task has no other eligible worker, Swarm can replace the pool slot within capacity limits. The original session stays available.
 - **Manual turns and reminders.** Swarm rechecks for a new manual turn under the run lock before replacing a worker. A wait flag on an otherwise idle, unassigned worker no longer suppresses stall reminders for the team.
 - **Restart recovery.** After a Paseo restart or plugin reload, Swarm resumes pending wakeups for workers with active assignments while the top-level Commander stays asleep. Pauses on the Commander or worker still apply.
+
+## Swarm model selection and cancellation in v0.24.4
+
+- **Multi-model reviews.** The Commander can choose a roster candidate for each task, collaborative slot or fan-out batch. Direct dispatch also honors the selection. For an alternative model, the pool records the provider and model at enqueue time. The selection survives roster reordering, restarts and launch approval. If the model goes offline, its work waits while other ready tasks proceed.
+- **Worker matching.** Swarm matches claims to the selected model and fills uncovered slots as capacity becomes available. A full pool can rotate out an unassigned worker using an unavailable model or one whose only activity has been waiting for at least 60 seconds.
+- **Cooperative cancellation.** When the Commander cancels a pool task, Doorbell asks each online claimant to stop and return the claim, even with peer wakeups off. Returning a claim withdraws that worker’s queued notice and frees the worker for another task. A pending notice can still be delivered after a restart if its cancellation event has rolled out of the journal.
 
 ## Installation
 
