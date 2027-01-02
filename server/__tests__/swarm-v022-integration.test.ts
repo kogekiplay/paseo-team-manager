@@ -262,6 +262,84 @@ test("cancel_task replaces a queued assignment even when the commit also fails a
   assert.deepEqual([...f.queue.values()].map(item => item.text), [cancellationText]);
 });
 
+test("cancel_task deferred by a permission prompt survives 510 evidence posts and restart", async t => {
+  const f = await cancellationFixture(t);
+  const agent = f.agent();
+  success(await f.report("blocked"));
+  Object.assign(agent, { status: "idle", pendingPermission: true, pendingPermissions: [] });
+  await f.cancel();
+  const intent = f.state().pendingNotifications?.[0];
+  assert.ok(intent && !intent.needsResync && intent.wakeReason === "dependency" && intent.peerWakeRequired === false);
+  assert.equal(f.state().journal!.events.find(event => event.seq === intent.throughSeq)?.summary, "TASK_CANCELLED");
+  await f.plan({ operationId: "replace", tasks: [{ ...f.review, taskId: "review-v2" }] });
+  for (let i = 0; i < 510; i++) {
+    success(await f.board({ action: "post", messageKind: "evidence", operationId: "evidence-" + i, body: "result " + i }));
+  }
+  assert.ok(f.state().journal!.evictedThroughSeq >= intent.throughSeq);
+  assert.equal(f.workerMessages.length, 0);
+  assert.deepEqual(f.state().pendingNotifications, [intent]);
+  await f.restart();
+  Object.assign(agent, { pendingPermission: false });
+  assert.ok(await f.runtime["recoverStartupPermissions"](f.paseo));
+  assert.deepEqual(f.workerMessages.map(item => item.text), [cancellationText]);
+  const [wake] = f.workerMessages;
+  assert.match(wake.messageId, /^swarm-cancel-/);
+  assert.equal(f.queue.get(wake.messageId)?.recipient, agent.id);
+  success(await f.report("failed"));
+  assert.ok(f.withdrawals.includes(wake.messageId));
+  await f.runtime["scheduler"](f.paseo, scope.serverId).flush(rootKey);
+  assert.equal(f.claim().taskId, "review-v2");
+  assert.equal(f.claim().agentId, agent.id);
+});
+
+test("cancel_task retires an already evicted assignment before staging the cancellation for the same seat", async t => {
+  const f = await cancellationFixture(t);
+  const agent = f.agent();
+  Object.assign(agent, { status: "idle", pendingPermission: true });
+  const worker = f.worker();
+  const { claimId } = f.claim();
+  const explicitEvents = Array.from({ length: MAX_SWARM_EVENTS + 1 }, (_, i) =>
+    ({ kind: "task_updated" as const, taskId: i ? "other-" + i : "review", attempt: 1 }));
+  success(await f.runtime["store"].mutateRoot(scope.serverId, f.root.id, state => ({
+    ...f.runtime["assignmentNotification"](state, state.board, worker, claimId),
+    context: { explicitEvents },
+  })));
+  const ready = f.state().pendingNotifications![0];
+  assert.ok(!ready.needsResync && ready.throughSeq <= f.state().journal!.evictedThroughSeq);
+  await f.cancel();
+  const pending = f.state().pendingNotifications!;
+  assert.equal(pending.length, 1);
+  const [cancellation] = pending;
+  assert.ok(!cancellation.needsResync && cancellation.deliveryKey === ready.deliveryKey);
+  assert.ok(cancellation.fromSeq > ready.throughSeq);
+  assert.equal(f.state().journal!.events.find(event => event.seq === cancellation.throughSeq)?.summary, "TASK_CANCELLED");
+  Object.assign(agent, { pendingPermission: false });
+  await f.runtime["doorbell"](f.paseo, scope.serverId).flush(f.root.id, agent.id);
+  assert.deepEqual(f.workerMessages.map(item => item.text), [cancellationText]);
+});
+
+test("cancel_task never infers cancellation from a retained ordinary update for the same claim", async t => {
+  const f = await cancellationFixture(t);
+  const agent = f.agent();
+  Object.assign(agent, { status: "idle", pendingPermission: true });
+  await f.cancel();
+  const intent = f.state().pendingNotifications![0];
+  assert.ok(!intent.needsResync);
+  success(await f.runtime["store"].mutateRoot(scope.serverId, f.root.id, state => {
+    const seq = state.journal!.seq + 1;
+    return {
+      pendingNotifications: [{ ...intent, fromSeq: seq, throughSeq: seq }],
+      context: { actorAgentId: f.root.id, explicitEvents: [
+        { kind: "task_updated", taskId: intent.taskId, attempt: intent.attempt },
+      ] },
+    };
+  }));
+  Object.assign(agent, { pendingPermission: false });
+  await f.runtime["doorbell"](f.paseo, scope.serverId).flush(f.root.id, agent.id);
+  assert.deepEqual(f.workerMessages, []);
+  assert.deepEqual(f.state().pendingNotifications ?? [], []);
+});
+
 test("queued cancel_task survives journal eviction until the claim is released", async t => {
   const f = await cancellationFixture(t);
   await f.cancel();
