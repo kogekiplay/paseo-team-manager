@@ -11,6 +11,7 @@ import {
 } from "../../shared/swarm-mode.ts";
 import { enqueueSwarmTasks, reprioritizeSwarmTask } from "../../shared/swarm-task-pool.ts";
 import type { SwarmUpdatesEvent } from "../../shared/contracts.ts";
+import { MAX_SWARM_EVENTS } from "../../shared/swarm-events.ts";
 import { MAX_SWARM_MESSAGES, MAX_SWARM_RECENT_POOL_RECEIPTS, postSwarmMessage, SwarmFailureSchema, type SwarmClaim } from "../../shared/swarm-board.ts";
 import type { HostPaseoApi } from "../paseo-types.ts";
 import { resolveSwarmWorkerBinding } from "../hooks.ts";
@@ -72,6 +73,7 @@ async function fixture(t: TestContext, maxWorkerPosts = 16, renameWorkerTitle?: 
   let runtime = new SwarmRuntimeService({ ...options, store });
   const state = () => store.getState(serverId, root.id)!;
   const queue = new Map<string, { id: string; recipient: string; text: string }>();
+  const queuedWorkers = new Set<string>();
   const workerMessages: { agentId: string; messageId: string; text: string }[] = [];
   const afterCreate = t.mock.fn((_request: Parameters<SwarmRuntimeService["authorizeCreateBefore"]>[1]) => {});
   const withdrawals: string[] = [];
@@ -97,8 +99,8 @@ async function fixture(t: TestContext, maxWorkerPosts = 16, renameWorkerTitle?: 
       },
       async send(text: string, { messageId }: { messageId: string }) {
         assert.equal(store.isRootLockHeld(), false);
-        if (id === root.id) queue.set(messageId, { id: messageId, recipient: id, text });
-        else {
+        if (id === root.id || queuedWorkers.has(id)) queue.set(messageId, { id: messageId, recipient: id, text });
+        if (id !== root.id) {
           workerMessages.push({ agentId: id, messageId, text });
           if (runOnSend) rows.get(id)!.status = "running";
         }
@@ -174,7 +176,7 @@ async function fixture(t: TestContext, maxWorkerPosts = 16, renameWorkerTitle?: 
   }, rows.get(claim.agentId)!));
   return {
     state, plan, board, worker, agent, pull, done, rows, queue, withdrawals, root, settings, paseo, workspaces, catalog, setTitle, setMetadata,
-    workerMessages, afterCreate, get runtime() { return runtime; },
+    workerMessages, queuedWorkers, afterCreate, get runtime() { return runtime; },
     async restart() {
       await runtime.dispose();
       store = new SwarmStore(options);
@@ -182,6 +184,182 @@ async function fixture(t: TestContext, maxWorkerPosts = 16, renameWorkerTitle?: 
     },
   };
 }
+
+const cancellationText = '🔔 review 已取消。请停止当前任务，用 team_swarm_board(action:"update", status:"failed", blocker:"CANCELLED") 交回认领以释放工位。';
+
+async function cancellationFixture(t: TestContext, count = 1) {
+  const f = await fixture(t);
+  f.settings.swarmMode.peerWake = false;
+  const review = { ...task("review"), roleId: "reviewer" };
+  await f.plan({ operationId: "start", pool: [{ roleId: review.roleId, count }], tasks: [
+    { ...review, ...(count > 1 && { claimMode: "collaborative", maxParticipants: count }) },
+  ] });
+  for (let index = 0; index < count; index++) {
+    await f.pull(index);
+    f.queuedWorkers.add(f.agent(index).id);
+  }
+  f.workerMessages.length = 0;
+  const claim = (index = 0) => f.state().board.claims!.find(item => item.agentId === f.agent(index).id)!;
+  const report = (status: "blocked" | "failed", index = 0) => f.board({
+    action: "update", taskId: review.taskId, operationId: status + index, status,
+    blocker: status === "blocked" ? "waiting for review" : "CANCELLED",
+    claimId: claim(index).claimId, expectedVersion: claim(index).version,
+  }, f.agent(index));
+  const cancel = async (dashboard = false) => {
+    const target = { taskId: review.taskId, expectedVersion: f.state().board.tasks[0].version, operationId: "cancel" };
+    if (dashboard) success(await f.runtime.mutateSwarmPool(f.paseo, f.root, { ...scope, ...target, action: "cancel_task" }));
+    else success(await f.board({ ...target, action: "resolve", resolution: "cancel_task" }));
+  };
+  return { ...f, get runtime() { return f.runtime; }, review, claim, report, cancel };
+}
+
+for (const dashboard of [false, true]) {
+  test("cancel_task wakes a blocked idle reviewer with peer wakes off and releases the seat via " +
+    (dashboard ? "dashboard" : "MCP"), async t => {
+    const f = await cancellationFixture(t);
+    const agent = f.agent();
+    await f.runtime.onAgentTurnBefore(f.paseo, agent, "review");
+    success(await f.report("blocked"));
+    agent.status = "idle";
+    await f.runtime.onAgentTurnAfter(f.paseo, agent, "review", "completed");
+    assert.equal(f.worker().state, "blocked");
+    await f.cancel(dashboard);
+    assert.deepEqual(f.workerMessages.map(item => item.text), [cancellationText]);
+    const wake = f.workerMessages[0];
+    assert.equal(f.queue.get(wake.messageId)?.recipient, agent.id);
+    assert.equal(f.claim().status, "blocked");
+    await f.plan({ operationId: "replace", tasks: [{ ...f.review, taskId: "review-v2" }] });
+    assert.ok(f.queue.has(wake.messageId));
+    success(await f.report("failed"));
+    assert.ok(f.withdrawals.includes(wake.messageId));
+    assert.equal(f.state().board.tasks[0].participations?.[0].status, "revoked");
+    await f.runtime["scheduler"](f.paseo, scope.serverId).flush(rootKey);
+    assert.equal(f.claim().taskId, "review-v2");
+    assert.equal(f.claim().agentId, agent.id);
+    assert.equal(f.state().workerPool!.workers.length, 1);
+  });
+}
+
+test("cancel_task replaces a queued assignment even when the commit also fails a dependent", async t => {
+  const f = await fixture(t);
+  f.settings.swarmMode.peerWake = false;
+  await f.plan({ operationId: "start", pool: pool(1), tasks: [
+    task("review"), { ...task("publish"), dependsOn: ["review"] },
+  ] });
+  const agent = f.agent();
+  f.queuedWorkers.add(agent.id);
+  f.workerMessages.length = 0;
+  agent.status = "idle";
+  await f.runtime["scheduler"](f.paseo, scope.serverId).flush(rootKey);
+  await f.runtime["doorbell"](f.paseo, scope.serverId).flush(f.root.id, agent.id);
+  const [assignment] = f.workerMessages;
+  assert.match(assignment.text, /review 已就绪/);
+  assert.ok(f.queue.has(assignment.messageId));
+  success(await f.board({ action: "resolve", resolution: "cancel_task", taskId: "review",
+    expectedVersion: f.state().board.tasks[0].version, operationId: "stop" }));
+  assert.equal(f.state().board.tasks[1].status, "failed");
+  assert.deepEqual(f.withdrawals, [assignment.messageId]);
+  assert.deepEqual([...f.queue.values()].map(item => item.text), [cancellationText]);
+});
+
+test("queued cancel_task survives journal eviction until the claim is released", async t => {
+  const f = await cancellationFixture(t);
+  await f.cancel();
+  const [wake] = f.workerMessages;
+  const explicitEvents = Array.from({ length: MAX_SWARM_EVENTS }, (_, i) =>
+    ({ kind: "task_updated" as const, taskId: "other-" + i, attempt: 1 }));
+  success(await f.runtime["store"].mutateRoot(scope.serverId, f.root.id, () => ({ context: { explicitEvents } })));
+  assert.ok(f.state().journal!.events.every(event => event.summary !== "TASK_CANCELLED"));
+  await f.runtime["doorbell"](f.paseo, scope.serverId).withdrawStaleQueuedMessages(f.root.id);
+  assert.ok(f.queue.has(wake.messageId));
+  success(await f.report("failed"));
+  assert.deepEqual(f.withdrawals, [wake.messageId]);
+});
+
+test("cancel_task queues for each running collaborator and withdraws only the released claim", async t => {
+  const f = await cancellationFixture(t, 2);
+  await f.runtime.onAgentTurnBefore(f.paseo, f.agent(), "checking");
+  Object.assign(f.agent(), { isBusy: true, activeTurn: { turnId: "checking" } });
+  await f.cancel();
+  assert.deepEqual(f.workerMessages.map(item => item.text), [cancellationText, cancellationText]);
+  const ids = [0, 1].map(index => f.workerMessages.find(item => item.agentId === f.agent(index).id)!.messageId);
+  assert.equal(new Set(ids).size, 2);
+  assert.ok(ids.every(id => f.queue.has(id)));
+  await f.done(f.claim());
+  assert.deepEqual(f.withdrawals, [ids[0]]);
+  assert.ok(f.queue.has(ids[1]));
+  assert.equal(f.state().board.claims?.length, 1);
+  success(await f.report("failed", 1));
+  assert.deepEqual(f.withdrawals, ids);
+  assert.equal(f.state().board.claims?.length, 0);
+  assert.ok(f.state().board.tasks[0].dropped);
+});
+
+for (const compact of [false, true]) {
+  test("cancel_task recovers an unsent wake once after restart, compacted=" + compact, async t => {
+    const f = await cancellationFixture(t);
+    const agent = f.agent();
+    agent.status = "idle";
+    Object.assign(agent, { pendingPermissions: [] });
+    const protectedIds = new Set([agent.id]);
+    f.runtime["options"].getDesktopProtectedAgentIds = () => protectedIds;
+    await f.cancel();
+    assert.equal(f.workerMessages.length, 0);
+    const intent = f.state().pendingNotifications?.[0];
+    assert.ok(intent && !intent.needsResync && intent.peerWakeRequired === false);
+    if (compact) success(await f.runtime["store"].mutateRoot(scope.serverId, f.root.id, () => ({
+      pendingNotifications: [{ needsResync: true, fromSeq: intent.fromSeq, throughSeq: intent.throughSeq }],
+    })));
+    await f.restart();
+    protectedIds.clear();
+    assert.ok(await f.runtime["recoverStartupPermissions"](f.paseo));
+    await until(() => f.workerMessages.length);
+    assert.deepEqual(f.workerMessages.map(item => item.text), [cancellationText]);
+    assert.ok(f.queue.has(f.workerMessages[0].messageId));
+    success(await f.board({ action: "read", taskId: "review" }, agent));
+    assert.deepEqual(f.withdrawals, [f.workerMessages[0].messageId]);
+    await f.restart();
+    assert.ok(await f.runtime["recoverStartupPermissions"](f.paseo));
+    await f.runtime["doorbell"](f.paseo, scope.serverId).flush(f.root.id, agent.id);
+    assert.equal(f.workerMessages.length, 1);
+  });
+}
+
+test("a read across an earlier event gap retires only that collaborator's compacted cancel_task wake", async t => {
+  const f = await cancellationFixture(t, 2);
+  const protectedIds = new Set([f.agent().id, f.agent(1).id]);
+  f.runtime["options"].getDesktopProtectedAgentIds = () => protectedIds;
+  await f.cancel();
+  const intent = f.state().pendingNotifications![0];
+  assert.ok(intent && !intent.needsResync);
+  success(await f.runtime["store"].mutateRoot(scope.serverId, f.root.id, state => ({
+    deliveryState: Object.fromEntries(Object.entries(state.deliveryState!).map(([key, cursor]) =>
+      [key, { ...cursor, lastReadSeq: 0, lastNudgedSeq: 0 }])),
+    pendingNotifications: [{ needsResync: true, fromSeq: 1, throughSeq: intent.throughSeq }],
+  })));
+  success(await f.board({ action: "events", afterSeq: intent.fromSeq - 1, limit: 1 }, f.agent()));
+  protectedIds.clear();
+  const bell = f.runtime["doorbell"](f.paseo, scope.serverId);
+  await bell.flush(f.root.id, f.agent().id);
+  await bell.flush(f.root.id, f.agent(1).id);
+  assert.deepEqual(f.workerMessages.map(item => item.agentId), [f.agent(1).id]);
+  assert.equal(f.workerMessages[0].text, cancellationText);
+  assert.deepEqual(f.state().pendingNotifications ?? [], []);
+});
+
+test("cancel_task respects a user-canceled reviewer's delivery pause", async t => {
+  const { f, begin, finish, sent, pauses, bell, agent } = await turnFixture(t);
+  await begin("welcome");
+  const claim = await f.pull();
+  await finish("canceled");
+  assert.deepEqual(pauses(), ["user_canceled"]);
+  success(await f.board({ action: "resolve", resolution: "cancel_task", taskId: claim.taskId,
+    expectedVersion: f.state().board.tasks[0].version, operationId: "stop" }));
+  await bell().flush(f.root.id, agent.id);
+  assert.deepEqual(pauses(), ["user_canceled"]);
+  assert.deepEqual(sent, []);
+  assert.equal(f.state().board.claims![0].claimId, claim.claimId);
+});
 
 async function worktreeFixture(t: TestContext, initialStatus: "running" | "idle" = "idle") {
   const sessions: string[] = [];

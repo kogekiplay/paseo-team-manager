@@ -5,7 +5,7 @@ import {
 import { MAX_SWARM_SLOT_AUTO_RETRIES } from "./swarm-mode.ts";
 import type { SwarmWorkerPool } from "./swarm-worker-pool.ts";
 import type { SwarmReservationLedger } from "./swarm-capacity.ts";
-import { SwarmEventSchema, type SwarmEvent, type SwarmWakeReason } from "./swarm-events.ts";
+import { isSwarmCancellation, SwarmEventSchema, TASK_CANCELLED, type SwarmEvent, type SwarmWakeReason } from "./swarm-events.ts";
 import { isSafeSwarmPublicId, sanitizeSwarmPublicSummary, sanitizeSwarmReadableMessage, swarmUtf8ByteLength } from "./swarm-plan.ts";
 import { MAX_SWARM_WAKE_ATTEMPTS, swarmDeliveryKey, type SwarmDeliveryState, type SwarmParentAlertKind } from "./swarm-runtime-state.ts";
 import { isSwarmRunMember, matchesSwarmRunScope, type SwarmRunMember } from "./swarm-scope.ts";
@@ -60,7 +60,7 @@ export function swarmClaimTicket({ board, workerPool }: Pick<SwarmRoutingContext
   if (!claim || !workerPool || !matchesSwarmRunScope(board, workerPool) || !isActiveSwarmClaim(claim)) return;
   const worker = workerPool.workers.find(item => item.workerId === claim.workerId && item.agentId === claim.agentId);
   const task = board.tasks.find(item => item.taskId === claim.taskId);
-  if (!worker || !matchesSwarmRunScope(board, worker) || !task || !actionable(task) || task.attempt !== claim.taskAttempt ||
+  if (!worker || !matchesSwarmRunScope(board, worker) || !task || !canHoldClaim(task) || task.attempt !== claim.taskAttempt ||
       worker.roleId !== claim.roleId || worker.workspaceId !== claim.workspaceId ||
       worker.assignment?.taskId !== task.taskId || worker.assignment.attempt !== claim.taskAttempt) return;
   const { rootCommanderId, generation, runId, parentAgentId } = worker;
@@ -85,7 +85,7 @@ function verifiedMember(context: SwarmRoutingContext, member: SwarmRoutingMember
   }
   if (claim && (claim.taskId !== task?.taskId || claim.taskAttempt !== task.attempt ||
       member.attempt !== task.attempt || claim.workspaceId !== member.workspaceId || claim.roleId !== member.roleId ||
-      !actionable(task) || (member.claimId !== undefined && member.claimId !== claim.claimId) ||
+      !canHoldClaim(task) || (member.claimId !== undefined && member.claimId !== claim.claimId) ||
       (member.workerId !== undefined && member.workerId !== claim.workerId) ||
       (member.workerEpoch !== undefined && member.workerEpoch !== claim.workerEpoch) ||
       (member.slotAttempt !== undefined && member.slotAttempt !== claim.slotAttempt) ||
@@ -303,6 +303,7 @@ type WakeTrigger =
   })
   | { action: "update"; taskId: string; previousBoard: SwarmBoard }
   | { action: "resolve"; resolution: "unblock_task"; taskId: string; previousBoard: SwarmBoard }
+  | { action: "resolve"; resolution: "cancel_task"; taskId: string; previousBoard: SwarmBoard }
   | { action: "resolve"; resolution: "accept_contract"; contractKey: string; previousBoard: SwarmBoard }
   | { action: "send_back"; taskId: string; previousBoard: SwarmBoard }
   | {
@@ -389,8 +390,13 @@ export function isUnfinishedSwarmTask(task: SwarmTask) {
   return task.status !== "failed" && task.status !== "done" && !task.dropped;
 }
 
+// Cooperative cancellation keeps the seat addressable until the worker returns it.
+function canHoldClaim(task: SwarmTask) {
+  return isUnfinishedSwarmTask(task) && !task.awaitingRedispatch;
+}
+
 function actionable(task: SwarmTask) {
-  return isUnfinishedSwarmTask(task) && !task.awaitingRedispatch && !task.cancelRequested;
+  return canHoldClaim(task) && !task.cancelRequested;
 }
 
 export function swarmMemberDeliveryKey(member: SwarmRoutingMember) {
@@ -536,18 +542,32 @@ export function computeSwarmWakeRoutes(input: SwarmWakeInput): SwarmWakeResult {
   if (board.status === "draining") {
     if (input.action !== "update" && input.action !== "turn.after") return result;
   } else if (!input.swarmActive || board.status !== "active") return result;
+  function notifyAssignment(target: SwarmRoutingMember, summary?: string) {
+    if (target.agentId === actorAgentId || target.status === "error" || input.pausedAgentIds?.has(target.agentId)) return;
+    result.routes.push({
+      channel: "assignment", targetAgentId: target.agentId, targetRoleId: target.roleId,
+      deliveryKey: swarmMemberDeliveryKey(target), wakeReason: "dependency", peerWakeRequired: false,
+      workerEpoch: target.workerEpoch, claimId: target.claimId, slotAttempt: target.slotAttempt,
+      taskId: target.taskId, attempt: target.attempt, ...(summary && { summary }),
+    });
+  }
+  if (input.action === "resolve" && input.resolution === "cancel_task") {
+    if (!task || !previous || !manages(actor, task)) return unauthorized;
+    if (previous.attempt !== task.attempt || previous.cancelRequested || !task.cancelRequested || !canHoldClaim(task)) return result;
+    for (const claim of board.claims ?? []) {
+      if (claim.taskId !== task.taskId || claim.taskAttempt !== task.attempt || !isActiveSwarmClaim(claim)) continue;
+      const target = byId.get(claim.agentId);
+      if (target?.claimId === claim.claimId) notifyAssignment(target, TASK_CANCELLED);
+    }
+    return result;
+  }
   if (input.action === "assignment") {
     const target = [...byId.values()].find(member => member.workerId === input.workerId &&
       member.workerEpoch === input.workerEpoch && member.claimId === input.claimId);
     if (!target || target.parentAgentId !== actorAgentId || target.status === "error" ||
         !input.workerPool?.workers.some(worker => worker.agentId === target.agentId && worker.workerId === input.workerId) ||
         (actor.roleKind !== "commander" && actor.roleKind !== "lead")) return unauthorized;
-    if (!input.pausedAgentIds?.has(target.agentId)) result.routes.push({
-      channel: "assignment", targetAgentId: target.agentId, targetRoleId: target.roleId,
-      deliveryKey: swarmMemberDeliveryKey(target), wakeReason: "dependency", peerWakeRequired: false,
-      workerEpoch: target.workerEpoch, claimId: target.claimId, slotAttempt: target.slotAttempt,
-      taskId: target.taskId, attempt: target.attempt,
-    });
+    if (!target.taskId || !tasks.get(target.taskId)?.cancelRequested) notifyAssignment(target);
     return result;
   }
   const deferRoot = isSwarmTurnPaused(input.rootPauseReason);
@@ -600,6 +620,7 @@ export function computeSwarmWakeRoutes(input: SwarmWakeInput): SwarmWakeResult {
 
   if (input.action === "post") {
     if (input.taskId && !task) return unauthorized;
+    if (actor.taskId && tasks.get(actor.taskId)?.cancelRequested) return unauthorized;
     if (actor.roleKind !== "commander" && (!task || (task.ownerAgentId !== actorAgentId &&
         !(actor.claimId && task.taskId === actor.taskId) && !manages(actor, task)))) {
       return unauthorized;
@@ -611,6 +632,7 @@ export function computeSwarmWakeRoutes(input: SwarmWakeInput): SwarmWakeResult {
     }
     const addressed = explicitRecipients(input, actor, recipients, message);
     if (typeof addressed === "string") return { ok: false, code: addressed };
+    if (task?.cancelRequested) return result;
     result.toAgentIds = addressed.map(target => target.agentId);
     const bindings = addressed.flatMap(({ agentId, taskId, attempt, claimId, slotAttempt, workerEpoch }) =>
       taskId && attempt ? [{ agentId, taskId, attempt, ...(claimId && { claimId, slotAttempt, workerEpoch }) }] : []);
@@ -662,6 +684,7 @@ export function computeSwarmWakeRoutes(input: SwarmWakeInput): SwarmWakeResult {
   }
   if (input.action === "update") {
     if (!task || !previous) return unauthorized;
+    if (task.cancelRequested || previous.cancelRequested) return result;
     const priorClaim = resident && input.previousBoard.claims?.find(claim =>
       claim.taskId === task.taskId && claim.taskAttempt === task.attempt && claim.agentId === actorAgentId &&
       claim.workerId === actor.workerId && claim.workerEpoch === actor.workerEpoch && isActiveSwarmClaim(claim));
@@ -878,7 +901,7 @@ function wakeNotice(event: SwarmEvent, message: WakeMessage | undefined, preview
     case "worker_changed": return "的工人状态已变更。";
     case "participant_changed": return "的参与情况已变更。";
     case "pool_changed": return "的工人池已更新。";
-    case "task_updated": return "的任务信息已更新。";
+    case "task_updated": return isSwarmCancellation(event) ? "已取消，请停止并交回认领。" : "的任务信息已更新。";
   }
 }
 
@@ -891,6 +914,10 @@ export function formatDoorbellWakeMessage(input: DoorbellWakeInput): string {
 export function renderDoorbellWakeMessage(input: DoorbellWakeInput): { text: string; inline: boolean } {
   const { events, afterSeq } = input;
   const taskId = publicToken(input.taskId ?? events[0]?.taskId ?? events[0]?.toTaskId);
+  if (events.length === 1 && taskId && events[0].taskId === taskId && isSwarmCancellation(events[0]) &&
+      SwarmEventSchema.safeParse(events[0]).success) {
+    return { inline: true, text: '🔔 ' + taskId + ' 已取消。请停止当前任务，用 team_swarm_board(action:"update", status:"failed", blocker:"CANCELLED") 交回认领以释放工位。' };
+  }
   if (input.wakeReason === "dependency" && taskId && events.length <= 1) {
     return { inline: true, text: '🔔 ' + taskId + ' 已就绪。请用 team_swarm_board(action:"read") 核对认领和依赖后继续。' };
   }

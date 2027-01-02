@@ -74,7 +74,7 @@ import {
   projectVisibleSwarmMessages, SWARM_DOORBELL_LIMITS, swarmClaimTicket, type SwarmRoutingMember, type SwarmRoutingContext,
   type SwarmWakeResult,
 } from "../shared/swarm-routing.ts";
-import { deriveSwarmEvents, MAX_SWARM_EVENT_SUMMARY_CHARS, type SwarmEventDraft } from "../shared/swarm-events.ts";
+import { deriveSwarmEvents, isSwarmCancellation, MAX_SWARM_EVENT_SUMMARY_CHARS, TASK_CANCELLED, type SwarmEventDraft } from "../shared/swarm-events.ts";
 import {
   initialSwarmDeliveryState, isUnsettledAssignment, swarmDeliveryKey, SWARM_RUNTIME_PRIVATE_SOFT_LIMIT_BYTES,
   type SwarmRuntimePrivateState, type SwarmDispatchJob, type SwarmCapacityDeferral, type SwarmDeliveryState,
@@ -2655,6 +2655,8 @@ function notificationPatch(
   } else if (action === "resolve") {
     if (contractKey && (!input.resolution || input.resolution === "accept_contract")) {
       routes = computeSwarmWakeRoutes({ ...common, action, resolution: "accept_contract", contractKey });
+    } else if (taskId && input.resolution === "cancel_task") {
+      routes = computeSwarmWakeRoutes({ ...common, action, resolution: input.resolution, taskId });
     } else if (taskId && (input.resolution === "unblock_task" || (!input.resolution && !input.integrationStatus))) {
       routes = computeSwarmWakeRoutes({ ...common, action, resolution: "unblock_task", taskId });
     }
@@ -2705,11 +2707,12 @@ function notificationPatch(
       const target = routing.members.find(member => member.agentId === route.targetAgentId);
       if (!target || !deliveryReady(state, target)) continue;
       const { deliveryKey, wakeReason, taskId, attempt, peerWakeRequired } = route;
-      if (wakeReason === "completion") {
-        // A single commit can release a seat, finish a task and claim the next one.
-        // Reading the completed task alone must acknowledge this notification.
-        const index = next.findIndex(event => event.kind === "status_changed" && event.toStatus === "done" &&
-          event.taskId === taskId && event.attempt === attempt);
+      const cancellation = route.channel === "assignment" && route.summary === TASK_CANCELLED;
+      if (wakeReason === "completion" || cancellation) {
+        // A commit can affect multiple tasks and seats. A read of this task alone
+        // must acknowledge its notification.
+        const index = next.findIndex(event => event.taskId === taskId && event.attempt === attempt &&
+          (cancellation ? isSwarmCancellation(event) : event.kind === "status_changed" && event.toStatus === "done"));
         if (index >= 0) {
           const seq = fromSeq + index;
           remaining.push({ deliveryKey, wakeReason, taskId, attempt, peerWakeRequired, actorAgentId: actor.agentId,
@@ -3889,7 +3892,12 @@ export class SwarmRuntimeService {
         if (!current.criticalAlerts?.some(alert => alert.deliveryKey === deliveryKey) &&
             !current.pendingNotifications?.some(item => item.needsResync || item.deliveryKey === deliveryKey)) return;
       }
-      await bell.ring(rootCommanderId, member.agentId, { deliveryKey });
+      // Supersede a merge timer from the seat's previous assignment or peer notification.
+      if (member.claimId && current.board.tasks.some(task => task.taskId === member.taskId && task.cancelRequested)) {
+        await bell.flush(rootCommanderId, member.agentId, { deliveryKey });
+      } else {
+        await bell.ring(rootCommanderId, member.agentId, { deliveryKey });
+      }
     }));
   }
 

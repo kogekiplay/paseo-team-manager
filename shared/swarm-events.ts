@@ -133,6 +133,12 @@ export function readSwarmJournal(root: Pick<SwarmEventRoot, "journal"> | null): 
   return root?.journal ?? { seq: 0, evictedThroughSeq: 0, events: [] };
 }
 
+export const TASK_CANCELLED = "TASK_CANCELLED";
+
+export function isSwarmCancellation(event: SwarmEventDraft | undefined) {
+  return event?.kind === "task_updated" && event.summary === TASK_CANCELLED;
+}
+
 function taskEvent(previous: SwarmTask | undefined, task: SwarmTask): SwarmEventDraft | undefined {
   const fields = {
     taskId: task.taskId, attempt: task.attempt, taskVersion: task.version,
@@ -145,6 +151,9 @@ function taskEvent(previous: SwarmTask | undefined, task: SwarmTask): SwarmEvent
       fromStatus: previous.status, toStatus: task.status,
       ...(previous.ownerAgentId && { previousOwnerAgentId: previous.ownerAgentId }),
     };
+  }
+  if (!previous.cancelRequested && task.cancelRequested && !task.dropped) {
+    return { ...fields, kind: "task_updated", summary: TASK_CANCELLED };
   }
   if (task.status !== previous.status) {
     // Collaborative parents have no single owner. Each seat has its own event.
@@ -269,7 +278,7 @@ export function deriveSwarmEvents(
   const tasks = new Map(before?.tasks.map(task => [task.taskId, task]));
   for (const task of board.tasks) {
     const event = taskEvent(tasks.get(task.taskId), task);
-    if (event && (event.kind !== "task_updated" || !fileTasks.has(task.taskId))) drafts.push(event);
+    if (event && (event.kind !== "task_updated" || isSwarmCancellation(event) || !fileTasks.has(task.taskId))) drafts.push(event);
   }
   if (board.claims?.length || before?.claims?.length) drafts.push(...participantEvents(before, board));
   drafts.push(...poolEvents(sameRun ? previous : undefined, candidate));

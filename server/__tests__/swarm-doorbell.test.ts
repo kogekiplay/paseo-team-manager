@@ -578,6 +578,23 @@ for (const change of ["done", "failed", "cancel_task", "reassign_task", "drainin
   });
 }
 
+test("cancel_task retires pending ready, mention, blocker and exit notices before the worker returns", async t => {
+  const f = fixture();
+  t.after(() => f.bell.dispose());
+  f.intent();
+  f.intent("root", "w0", "blocked", "blocker");
+  const ready = f.append({ kind: "task_updated", taskId: "T0", attempt: 1, actorAgentId: "root" });
+  f.root.pendingNotifications!.push({ fromSeq: ready, throughSeq: ready, deliveryKey: f.key("w0"),
+    actorAgentId: "root", taskId: "T0", attempt: 1, wakeReason: "dependency", peerWakeRequired: false });
+  const ticket = f.root.reservations[0];
+  assert.ok(stageSwarmParentAlert(f.root, f.root, { ticket, kind: "agent_exited_unsubmitted" }, 10));
+  const board = structuredClone(f.root.board);
+  board.tasks[0].cancelRequested = true;
+  const patch = retireSwarmTaskWakes(f.root, board, []);
+  assert.deepEqual(patch.pendingNotifications, []);
+  assert.equal(patch.parentAlerts?.[0].status, "suppressed");
+});
+
 test("a failed withdrawal retries the same host ID, even with concurrent settlement", async t => {
   const f = fixture();
   t.after(() => f.bell.dispose());
