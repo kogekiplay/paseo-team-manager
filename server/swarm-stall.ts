@@ -281,8 +281,11 @@ export function evaluateSwarmStall(input: SwarmStallInput): SwarmStallResult {
     // A worker may be waiting on a test run. The commander's own monitor can outlive the entire run.
     const work = member.backgroundWork;
     if (member.roleKind !== "commander" && (work?.runningCount ?? work?.count)) return retry();
+    // A residual wait on an unassigned resident only disqualifies that worker.
+    const waitingResident = member.status === "idle" && member.workerId && !member.claimId &&
+      (member.waitingOn || member.localWaitingOn);
     if (input.desktopLockAgentIds?.has(agentId) || input.desktopQueueAgentIds?.has(agentId) ||
-        isSwarmAgentBusy(host)) return retry();
+        isSwarmAgentBusy(waitingResident ? { ...host, waitingOn: 0, localWaitingOn: 0 } : host)) return retry();
     const key = swarmMemberDeliveryKey(member);
     const cursor = input.deliveryState?.[key];
     if (cursor?.inFlightMessageId || input.parentAlerts?.some(alert => alert.recipientId === agentId &&
@@ -293,7 +296,8 @@ export function evaluateSwarmStall(input: SwarmStallInput): SwarmStallResult {
         input.criticalAlerts?.some(alert => alert.deliveryKey === key) ||
         input.pendingNotifications?.some(item => !item.needsResync && item.deliveryKey === key &&
           item.throughSeq > Math.max(cursor?.lastReadSeq ?? 0, cursor?.lastNudgedSeq ?? 0))) return retry();
-    if (member.status !== "idle" || input.pausedAgentIds?.has(agentId) || input.exitingOwners?.has(agentId)) continue;
+    if (waitingResident || member.status !== "idle" || input.pausedAgentIds?.has(agentId) ||
+        input.exitingOwners?.has(agentId)) continue;
     if (member.workerId && !member.claimId) {
       const worker = input.workerPool?.workers.find(item => item.workerId === member.workerId);
       if (worker && !input.assignmentOutbox?.some(record =>

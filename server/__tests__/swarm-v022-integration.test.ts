@@ -1634,6 +1634,106 @@ test("a closed resident resumes with a parent label across concurrent board writ
   assert.equal((await resume()).authorized, false);
 });
 
+for (const field of ["waitingOn", "localWaitingOn"] as const) {
+  test("the scheduler reuses the same resident when " + field + " clears during grace", async t => {
+    const f = await fixture(t);
+    await f.plan({ operationId: "start", pool: pool(1), tasks: [task("ready")] });
+    const agent = Object.assign(f.agent(), { status: "idle", [field]: 1 });
+    const scheduler = f.runtime["scheduler"](f.paseo, scope.serverId);
+    await scheduler.schedule(rootKey);
+    assert.equal(f.worker().state, "idle");
+    assert.equal(f.state().board.claims?.length, 0);
+    const request = { action: "claim_next", operationId: "pull", expectedVersion: f.worker().workerVersion };
+    assert.partialDeepStrictEqual(await f.board(request, agent), { ok: false, code: "WORKER_BUSY" });
+    Object.assign(agent, { [field]: 0 });
+    await scheduler.schedule(rootKey);
+    assert.equal(f.state().board.claims?.[0]?.agentId, agent.id);
+    assert.equal(f.state().workerPool?.workers.length, 1);
+  });
+}
+
+test("a persistent local wait releases just the pool seat and the replacement takes the ready task", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const f = await fixture(t);
+  await f.plan({ operationId: "start", pool: pool(1) });
+  const agent = Object.assign(f.agent(), { status: "idle", localWaitingOn: 0 });
+  t.mock.timers.tick(90_000);
+  agent.localWaitingOn = 1;
+  await f.plan({ operationId: "enqueue", pool: [], tasks: [task("ready")] });
+  const scheduler = f.runtime["scheduler"](f.paseo, scope.serverId);
+  await scheduler.schedule(rootKey);
+  assert.equal(f.worker().state, "idle");
+  t.mock.timers.tick(59_999);
+  await scheduler.schedule(rootKey);
+  assert.equal(f.worker().state, "idle");
+  assert.equal(f.state().workerPool?.workers.length, 1);
+  t.mock.timers.tick(1);
+  await scheduler.schedule(rootKey);
+  assert.equal(f.worker().state, "retired");
+  assert.equal(f.rows.get(agent.id), agent);
+  assert.equal(agent.status, "idle");
+  assert.equal(agent.archivedAt, undefined);
+  assert.equal(f.state().workerDispatchJobs?.[1]?.phase, "queued");
+  const replacement = await f.pull(1);
+  assert.equal(replacement.taskId, "ready");
+  assert.notEqual(replacement.agentId, agent.id);
+});
+
+test("a manual turn starting after the wait scan vetoes rotation under the Root lock", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const f = await fixture(t);
+  await f.plan({ operationId: "start", pool: pool(1), tasks: [task("ready")] });
+  const agent = Object.assign(f.agent(), { status: "idle", waitingOn: 1 });
+  const scheduler = f.runtime["scheduler"](f.paseo, scope.serverId);
+  await scheduler.schedule(rootKey);
+  t.mock.timers.tick(60_000);
+  const options = scheduler["options"];
+  const lock = options.withRootLock;
+  const beforeLock = t.mock.method(options, "withRootLock", async (...args: Parameters<typeof lock>) => {
+    agent.status = "running";
+    agent.waitingOn = 0;
+    await f.runtime.onAgentTurnBefore(f.paseo, agent, "manual");
+    return lock(...args);
+  }, { times: 1 });
+  await scheduler.schedule(rootKey);
+  assert.equal(beforeLock.mock.callCount(), 1);
+  assert.ok(f.runtime["turns"].has(agent.id));
+  assert.equal(f.worker().state, "idle");
+  assert.equal(f.state().workerPool?.workers.length, 1);
+  assert.equal(f.state().board.claims?.length, 0);
+  agent.status = "idle";
+  await f.runtime.onAgentTurnAfter(f.paseo, agent, "manual", "completed");
+  await scheduler.flush(rootKey);
+  assert.equal(f.state().board.claims?.[0]?.agentId, agent.id);
+});
+
+test("running commands, turns and permissions preclude assignment and wait rotation even after grace", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const f = await fixture(t);
+  await f.plan({ operationId: "start", pool: pool(1), tasks: [task("ready")] });
+  const agent = f.agent();
+  const scheduler = f.runtime["scheduler"](f.paseo, scope.serverId);
+  const idle = { ...agent, status: "idle" };
+  for (const activity of [
+    { backgroundWork: { count: 1 } }, { backgroundWork: { count: 2, runningCount: 1 } },
+    { waitingOn: 1, backgroundWork: { count: 1 } }, { localWaitingOn: 1, nextTurnPending: true },
+    { waitingOn: 1, pendingPermissions: [{}] }, { waitingOn: 1, activeTurn: { turnId: "busy" } },
+    { waitingOn: 1, status: "running" },
+  ]) {
+    f.rows.set(agent.id, { ...idle, ...activity });
+    await scheduler.schedule(rootKey);
+    t.mock.timers.tick(60_000);
+    await scheduler.schedule(rootKey);
+    assert.equal(f.worker().state, "idle", JSON.stringify(activity));
+    assert.equal(f.state().board.claims?.length, 0);
+    assert.equal(f.state().workerPool?.workers.length, 1);
+  }
+  Object.assign(idle, { backgroundWork: { count: 1, runningCount: 0, heartbeatCount: 1 } });
+  f.rows.set(agent.id, idle);
+  await scheduler.schedule(rootKey);
+  assert.equal(f.state().board.claims?.[0]?.agentId, agent.id);
+});
+
 test("an idle turn rotates a resident onto an existing read-only worktree without a file claim", async t => {
   const f = await fixture(t);
   const tree = join(f.root.cwd, "tree");
@@ -2360,6 +2460,53 @@ test("late turn.after cannot pause a resident's next claim and zero desired drai
   const stopped = await f.done(result.next, true);
   assert.ok("next" in stopped && stopped.next === null);
   assert.equal(f.state().board.tasks[2].status, "pending");
+});
+
+test("Watchdog refreshes stale resident background work before reminding the Commander about another role", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const f = await fixture(t);
+  await f.plan({ operationId: "start", pool: pool(1), tasks: [{ ...task("review"), roleId: "reviewer", priority: 9 }] });
+  const agent = Object.assign(f.agent(), { status: "idle", backgroundWork: { count: 1, runningCount: 1 } });
+  success(await f.board({ action: "read" }));
+  await f.runtime["scheduler"](f.paseo, scope.serverId).flush(rootKey);
+  await f.runtime.flush();
+  assert.equal(f.worker().assignment, null);
+  const cached = f.runtime["views"].get(rootKey)!.context.agentsById.get(agent.id)!.snapshot;
+  const ref = f.paseo.agents.ref.bind(f.paseo.agents);
+  const resident = ref(agent.id);
+  const refresh = t.mock.method(resident, "refresh");
+  t.mock.method(f.paseo.agents, "ref", (id: string) => id === agent.id ? resident : ref(id));
+
+  // The command exits without a turn or another directory scan.
+  agent.backgroundWork = { count: 0, runningCount: 0 };
+  assert.equal(cached.backgroundWork?.runningCount, 1);
+  t.mock.timers.tick(180_000);
+  await f.runtime.flush();
+  assert.ok(refresh.mock.callCount() > 0);
+  assert.equal(f.state().stallState?.reminderCount, 1);
+  assert.ok(f.state().journal?.events.some(event => event.kind === "peer_wake" && event.wakeReason === "stall" &&
+    event.targetAgentId === f.root.id && event.taskId === "review" && event.summary === "dispatch_ready"));
+});
+
+test("Stall reminds the Commander when both residents are waiting after the limit drops to one", async t => {
+  const f = await fixture(t);
+  f.settings.swarmMode.targetConcurrency = 2;
+  await f.plan({ operationId: "start", pool: pool(2), tasks: [task("ready")] });
+  Object.assign(f.agent(0), { status: "idle", waitingOn: 1 });
+  Object.assign(f.agent(1), { status: "idle", localWaitingOn: 1 });
+  f.settings.swarmMode.targetConcurrency = 1;
+  success(await f.board({ action: "read" }));
+  const scheduler = f.runtime["scheduler"](f.paseo, scope.serverId);
+  await scheduler.schedule(rootKey);
+  const view = f.runtime["views"].get(rootKey)!;
+  assert.equal(view.totalCap, 1);
+  assert.deepEqual(f.state().workerPool?.workers.map(worker => worker.state), ["idle", "idle"]);
+  const dirty = t.mock.method(scheduler, "markDirty");
+  await f.runtime["evaluateStall"](f.state(), view, Date.now() + 600_000);
+  assert.equal(dirty.mock.callCount(), 0);
+  assert.equal(f.state().stallState?.reminderCount, 1);
+  assert.ok(f.state().journal?.events.some(event => event.kind === "peer_wake" && event.wakeReason === "stall" &&
+    event.targetAgentId === f.root.id && event.taskId === "ready" && event.summary === "dispatch_ready"));
 });
 
 test("fanout + pool and Stall trigger scheduling before a Commander reminder", async t => {
