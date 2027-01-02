@@ -42,7 +42,7 @@ import {
 import {
   hasSwarmBatchConflict, buildSwarmNativeDispatchSpec, containsPrivateDiagnostic, detectSensitiveSwarmUrlUserinfo,
   effectiveSwarmSeatCandidate, expandSwarmPlanInput, findResolvedPoolCandidateIndex, isSwarmMemberDispatchable,
-  redactSwarmReadableText, resolveSwarmCandidate,
+  matchesSwarmSeatCandidate, redactSwarmReadableText, resolveSwarmCandidate, resolveSwarmSeatCandidate,
   SWARM_TICKET_LABEL_KEY, type SwarmDispatchResultItem, type SwarmPlanTaskSpec, type SwarmPoolTarget,
   isSafeSwarmPublicId, isSensitiveSwarmIssue, sanitizeSwarmHint, sanitizeSwarmPublicSummary, sanitizeSwarmReadableMessage,
   sanitizeSwarmReadableSummary, sensitiveSwarmTextReason,
@@ -1599,12 +1599,23 @@ function planCandidate(root: PreparedRoot, roleId: string, candidate?: number) {
   return resolveSwarmCandidate(member, candidate, root.catalog.providers, root.context.swarm);
 }
 
+function candidateModelResolver(root: PreparedRoot) {
+  return (roleId: string, candidate: number) => root.members.get(roleId)?.resolvedPool[candidate - 1];
+}
+
 function validateTaskCandidates(root: PreparedRoot, task: SwarmPlanTaskSpec, parent?: SwarmTask) {
   const candidate = task.candidate ?? (parent?.roleId === task.roleId ? parent.candidate : undefined);
-  const selected = planCandidate(root, task.roleId, candidate);
-  if (!selected.ok) return fail(selected.code);
+  // A same-role split inherits the original identity, even if its ordinal has disappeared.
+  const inheritsModel = task.candidate === undefined && parent?.roleId === task.roleId && !!parent.candidateModel;
+  if (!root.members.has(task.roleId)) return fail("ROLE_MISMATCH");
+  if (!inheritsModel) {
+    const selected = planCandidate(root, task.roleId, candidate);
+    if (!selected.ok) return fail(selected.code);
+  }
   for (const slot of task.slots ?? []) {
-    const seat = planCandidate(root, slot.roleId ?? task.roleId, slot.candidate ?? candidate);
+    const roleId = slot.roleId ?? task.roleId;
+    if (inheritsModel && roleId === task.roleId && slot.candidate === undefined) continue;
+    const seat = planCandidate(root, roleId, slot.candidate ?? candidate);
     if (!seat.ok) return fail(seat.code);
   }
 }
@@ -1673,7 +1684,7 @@ function stagePoolPlan(root: PreparedRoot, state: SwarmRootRuntimeState, actor: 
     }
   }
   const write = { actor, operationId: input.operationId, nowMs };
-  const result = tasks.length ? enqueueSwarmTasks(board, { ...write, tasks }, policy)
+  const result = tasks.length ? enqueueSwarmTasks(board, { ...write, tasks }, policy, candidateModelResolver(root))
     : writeSwarmPool(board, "scale_pool", resizeInput, write, () => ({ ok: true, patch: {} }));
   if (!result.ok) return result;
   // The plan identity covers resize targets, CAS and Brief as well as the expanded tasks.
@@ -2362,7 +2373,8 @@ function readBoard(root: PreparedRoot, state: SwarmRootRuntimeState, actor: Swar
         // A pool task keeps its notes when it is sent back. Other runs replan it with new ones.
         ...state.handoffs?.find(entry => entry.taskId === task.taskId && (task.claimMode || entry.attempt === task.attempt)),
         ...(task.candidate && { candidate: task.candidate }),
-        ...(task.claimMode && { claimMode: task.claimMode, priority: task.priority, slots: task.slots,
+        ...(task.claimMode && { claimMode: task.claimMode, priority: task.priority,
+          slots: task.slots?.map(({ candidateModel, ...slot }) => slot),
           quorum: task.quorum, maxParticipants: task.maxParticipants, settlement: task.settlement,
           approvalState: task.approvalState, cancelRequested: task.cancelRequested,
           ...(commander && {
@@ -2528,7 +2540,7 @@ function boardWrite(
               if (invalid) return invalid;
             }
           }
-          return splitSwarmTask(board, { ...poolTarget, tasks: input.tasks }, policy);
+          return splitSwarmTask(board, { ...poolTarget, tasks: input.tasks }, policy, candidateModelResolver(root));
         case "settle_task": {
           const settledClaimIds = input.claimId ? [input.claimId] :
             currentSwarmSubmissions(task!).map(item => item.claimId);
@@ -6088,10 +6100,10 @@ export class SwarmRuntimeService {
         .some(candidate => ticketHash(candidate) === job.checkoutDigest)) return;
       const workerCandidate = workerCandidates.get(workerId);
       const capabilities = this.options.getAgentCapabilities?.(agentId);
+      const samePreset = job.presetId === prepared.context.team.presetId;
+      const desktopProtected = this.options.getDesktopProtectedAgentIds?.().has(agentId);
       const allowed = (!capabilities || (capabilities.tools && !capabilities.disabledTools.includes("team_swarm_board"))) &&
-        workerCandidate !== undefined &&
-        job.presetId === prepared.context.team.presetId &&
-        !this.options.getDesktopProtectedAgentIds?.().has(agentId) && !this.bells.get(serverId)?.isStopped(agentId) &&
+        workerCandidate !== undefined && samePreset && !desktopProtected && !this.bells.get(serverId)?.isStopped(agentId) &&
         !state.deliveryState?.[swarmMemberDeliveryKey(member)]?.pausedReason;
       const desired = workerPool.desiredByRole[roleId] ?? 0;
       const needsBoard = this.options.needsWorkerBoard?.(agentId);
@@ -6101,8 +6113,10 @@ export class SwarmRuntimeService {
         !live.snapshot.activeTurn && !this.turns.has(agentId);
       const idle = betweenTurns && !live.waitingOn && !backgroundBusy && !!desired;
       const unassigned = worker.state === "idle" && !worker.assignment;
-      const blockedWaiting = unassigned && betweenTurns && live.waitingOn && !backgroundBusy &&
-        !!allowed && !!desired && !activeParents.has(agentId);
+      const canYield = unassigned && !!desired && !backgroundBusy && !activeParents.has(agentId) && !desktopProtected;
+      const obsoleteModel = workerCandidate === undefined && samePreset && canYield;
+      const available = workerCandidate === undefined ? obsoleteModel && (sleeping || idle) : idle;
+      const blockedWaiting = canYield && betweenTurns && live.waitingOn && (allowed || obsoleteModel);
       // Keep the reload retry even while background commands exclude this worker from placement.
       if (reloadRetryAtMs === undefined && needsBoard && allowed && desired && unassigned && betweenTurns &&
           backgroundBusy && rankSwarmPoolTasks(board, this.now(), roleId).length) {
@@ -6116,11 +6130,12 @@ export class SwarmRuntimeService {
       const firstWorktreeClaim = verifiedWorktree && job.branchName && worker.state === "idle" &&
         !reachedSwarmClaimLimit(board, workerId, job.workerEpoch, 1);
       const preferredTaskId = firstWorktreeClaim ? namedSeats.find(seat =>
-        seat.roleId === roleId && effectiveSwarmSeatCandidate(seat.task, seat.slot) === workerCandidate &&
+        seat.roleId === roleId && matchesSwarmSeatCandidate(seat.slot ?? seat.task, worker, workerCandidate) &&
         seat.parentAgentId === worker.parentAgentId &&
         workerBranchName(seat.task.taskId, roleId, workerId) === job.branchName)?.task.taskId : undefined;
       evidence.set(workerId, {
-        actor, workerCandidate, idle: unassigned && (pulling || idle), blockedWaiting,
+        actor, workerCandidate, obsoleteModel, blockedWaiting,
+        idle: unassigned && (pulling || available),
         ...((sleeping || (needsBoard && idle)) && allowed && desired && !pull && {
           reload: expected => queueCommanderWrite(agentId, hold => this.reloadWorker(paseo, context, expected, agentId, hold)),
         }),
@@ -6142,7 +6157,11 @@ export class SwarmRuntimeService {
       (pendingParentAlert(alert) || alert.queuedReceiptPending));
     return {
       ...root, evidence, workerCandidates, workspaceIdentities, taskWorkspaces: taskWorkspaces(context, state), reloadRetryAtMs,
-      canProvisionCandidate: (roleId, candidate) => planCandidate(prepared, roleId, candidate).ok,
+      canProvisionSeat: ({ task, slot }) => {
+        const seat = slot ?? task;
+        const resolved = prepared.members.get(seat.roleId);
+        return !!resolved && resolveSwarmSeatCandidate(resolved, seat, prepared.catalog.providers, context.swarm).ok;
+      },
       ...(missing.length || pendingAlert ? {
         recoverMissingModels: () => this.recoverMissingModels(key, prepared, root, missing, pendingAlert),
       } : {}),
@@ -6358,18 +6377,16 @@ export class SwarmRuntimeService {
         const active = stage.workerPool.workers.filter(row => row.roleId === roleId && row.state !== "retired");
         const needed = (stage.workerPool.desiredByRole[roleId] ?? 0) - active.length;
         const amount = Math.min(count, needed, available, capacity.byRole[roleId]?.available ?? 0);
-        const pendingByCandidate = new Map<number, number>();
-        for (const worker of pending) {
-          if (worker.roleId !== roleId || worker.parentAgentId !== rootId) continue;
-          const index = findResolvedPoolCandidateIndex(member, worker.provider, worker.model, view.catalog.providers, view.context.swarm);
-          if (index !== null) pendingByCandidate.set(index, (pendingByCandidate.get(index) ?? 0) + 1);
-        }
+        const pendingWorkers = pending.filter(worker => worker.roleId === roleId && worker.parentAgentId === rootId)
+          .map(worker => ({
+            worker, index: findResolvedPoolCandidateIndex(member, worker.provider, worker.model, view.catalog.providers, view.context.swarm),
+          }));
         const seats = ready.filter(seat => {
           if (seat.roleId !== roleId || seat.parentAgentId !== rootId) return false;
-          const candidate = effectiveSwarmSeatCandidate(seat.task, seat.slot);
-          const covered = pendingByCandidate.get(candidate) ?? 0;
-          if (!covered) return true;
-          pendingByCandidate.set(candidate, covered - 1);
+          const covered = pendingWorkers.findIndex(({ worker, index }) =>
+            index !== null && matchesSwarmSeatCandidate(seat.slot ?? seat.task, worker, index));
+          if (covered < 0) return true;
+          pendingWorkers.splice(covered, 1);
           return false;
         });
         // Skip unavailable models without starving other ready seats. Only
@@ -6377,8 +6394,7 @@ export class SwarmRuntimeService {
         let remaining = amount;
         for (let index = 0; remaining > 0 && index < Math.max(amount, seats.length); index++) {
           const seat = seats[index];
-          const neededCandidate = seat ? effectiveSwarmSeatCandidate(seat.task, seat.slot) : 1;
-          const selected = resolveSwarmCandidate(member, neededCandidate, view.catalog.providers, view.context.swarm);
+          const selected = resolveSwarmSeatCandidate(member, seat?.slot ?? seat?.task ?? {}, view.catalog.providers, view.context.swarm);
           if (!selected.ok) continue;
           const workerId = randomUUID();
           const task = seat?.task;

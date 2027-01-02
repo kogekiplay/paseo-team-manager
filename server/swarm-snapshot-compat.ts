@@ -25,7 +25,7 @@ const receiptExtensions = [
 ];
 const poolBoardFields = ["poolProtocol", "claims", "poolOperationDigests"];
 const poolTaskFields = [
-  "candidate", "claimMode", "priority", "enqueueSeq", "maxParticipants", "settlement", "quorum", "slots",
+  "candidate", "candidateModel", "claimMode", "priority", "enqueueSeq", "maxParticipants", "settlement", "quorum", "slots",
   "originTaskId", "originClaimId", "postedByAgentId", "postedByWorkerId", "postingDepth", "approvalState",
   "cancelRequested", "settlementSummary", "settledClaimIds", "participations",
 ];

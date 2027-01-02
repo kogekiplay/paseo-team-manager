@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { MemberModelSpecSchema } from "./settings.ts";
 import {
   detectSensitiveSwarmSecret, hasSwarmBatchConflict, isSafeSwarmPublicId, isSafeSwarmPublicText, isSensitiveSwarmIssue,
   MAX_MEMBER_MODEL_POOL, MAX_SWARM_CONTRACT_CHARS, MAX_SWARM_PLAN_BATCH, MAX_SWARM_SNAPSHOT_BYTES,
@@ -191,8 +192,13 @@ export function isActiveSwarmClaim(claim: SwarmClaim) {
   return claim.status === "claimed" || claim.status === "in_progress" || claim.status === "blocked";
 }
 
+// Set by the host after plan validation, never by an MCP caller.
+const candidateModel = z.strictObject({
+  provider: MemberModelSpecSchema.shape.provider, model: MemberModelSpecSchema.shape.model,
+}).optional();
 export const SwarmSlotSchema = z.strictObject({
   candidate: candidateIndex,
+  candidateModel,
   slotId: id, slotAttempt: positive, roleId: id, goal: contractBody.optional(), writePaths: taskFields.writePaths.optional(),
   priority, retries: nonnegative.max(MAX_SWARM_SLOT_AUTO_RETRIES), claimId: id.nullable(), feedback: SwarmFeedbackSchema.optional(),
 });
@@ -207,6 +213,7 @@ export type SwarmParticipation = z.infer<typeof SwarmParticipationSchema>;
 
 const poolTaskFields = {
   candidate: candidateIndex,
+  candidateModel,
   claimMode: SwarmTaskClaimModeSchema.optional(), priority: priority.optional(), enqueueSeq: positive.optional(),
   maxParticipants: participantCount.optional(), settlement: SwarmTaskSettlementSchema.optional(),
   quorum: positive.max(DEFAULT_SWARM_MAX_PARTICIPANTS).optional(),

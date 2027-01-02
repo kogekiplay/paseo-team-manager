@@ -15,7 +15,7 @@ import {
 } from "../shared/swarm-capacity.ts";
 import type { SwarmCommitContext } from "../shared/swarm-events.ts";
 import { MAX_SWARM_TASK_PRIORITY, type ResolvedSwarmPoolPolicy } from "../shared/swarm-mode.ts";
-import { effectiveSwarmSeatCandidate, type SwarmPoolTarget } from "../shared/swarm-plan.ts";
+import { matchesSwarmSeatCandidate, type SwarmPoolTarget } from "../shared/swarm-plan.ts";
 import { matchesSwarmRunScope } from "../shared/swarm-scope.ts";
 import { rankSwarmPoolTasks, SWARM_AGING_INTERVAL_MS, type SwarmPoolCandidate } from "../shared/swarm-task-pool.ts";
 import {
@@ -39,6 +39,8 @@ export interface SwarmSchedulerRoot extends Pick<WorkspaceClaimRoot, "workspaceI
 export interface SwarmWorkerEvidence {
   actor: SwarmActor;
   workerCandidate?: number;
+  /** The host verified retirement eligibility only. This resident cannot take new work. */
+  obsoleteModel?: boolean;
   idle: boolean;
   /** An unassigned resident whose only obstacle is a host wait with no active children. */
   blockedWaiting?: boolean;
@@ -55,7 +57,7 @@ export interface SwarmSchedulerHost extends SwarmSchedulerRoot {
   evidence: ReadonlyMap<string, SwarmWorkerEvidence>;
   /** Includes workers still provisioning or opening, which have no live evidence yet. */
   workerCandidates?: ReadonlyMap<string, number>;
-  canProvisionCandidate?(roleId: string, candidate: number): boolean;
+  canProvisionSeat?(candidate: Pick<SwarmPoolCandidate, "task" | "slot">): boolean;
   /** All relevant checkouts and aliases, using coordinator physical keys. */
   workspaceIdentities: ReadonlyMap<string, string>;
   taskWorkspaces?: ReadonlyMap<string, string>;
@@ -173,8 +175,7 @@ function waitingReason(board: SwarmBoard, worker: PoolWorker, candidate: number)
     const slots = task.slots?.filter(slot => !slot.claimId);
     if (slots ? !slots.length : task.status !== "pending") continue;
     if (reason === "EMPTY") reason = "NO_MATCH";
-    if (slots ? !slots.some(slot => slot.roleId === worker.roleId && effectiveSwarmSeatCandidate(task, slot) === candidate)
-      : task.roleId !== worker.roleId || effectiveSwarmSeatCandidate(task) !== candidate) continue;
+    if (!(slots ?? [task]).some(seat => seat.roleId === worker.roleId && matchesSwarmSeatCandidate(seat, worker, candidate))) continue;
     if (task.returnedBy === worker.agentId) continue;
     if (task.approvalState !== "approved") {
       if (reason === "NO_MATCH") reason = "WAITING_APPROVAL";
@@ -267,6 +268,7 @@ function planRotation(
   let deadline = Infinity;
   const capped = new Set<PoolWorker>();
   for (const worker of idle) {
+    if (host.evidence.get(worker.workerId)?.obsoleteModel) continue;
     const epoch = workerEpochs.get(worker.workerId);
     if (!epoch || !reachedSwarmClaimLimit(board, worker.workerId, epoch, policy.maxConsecutiveClaims)) continue;
     if (nowMs - worker.idleSinceMs! >= policy.idleRetireMs) return { rotation: { worker, spent: true }, deadline };
@@ -280,13 +282,16 @@ function planRotation(
   }
   for (const candidate of ready) {
     const { task, roleId, parentAgentId } = candidate;
-    const needed = effectiveSwarmSeatCandidate(task, candidate.slot);
-    if (host.canProvisionCandidate?.(roleId, needed) === false) continue;
-    const sameCandidate = (worker: PoolWorker) => workerCandidate(host, worker) === needed;
-    const matches = (worker: PoolWorker) => worker.roleId === roleId && worker.parentAgentId === parentAgentId
-      && host.evidence.get(worker.workerId)?.verifiedTaskIds.has(task.taskId);
-    const verified = idle.filter(matches);
-    if (!verified.length && !blockedWaiting.length) continue;
+    if (host.canProvisionSeat?.(candidate) === false) continue;
+    const sameCandidate = (worker: PoolWorker) =>
+      matchesSwarmSeatCandidate(candidate.slot ?? task, worker, workerCandidate(host, worker));
+    const samePool = (worker: PoolWorker) => worker.roleId === roleId && worker.parentAgentId === parentAgentId;
+    if (pending.some(worker => samePool(worker) && sameCandidate(worker))) continue;
+    const desired = host.workerPool.desiredByRole[roleId] ?? 0;
+    const full = desired > 0 && (residents.get(roleId) ?? 0) >= desired;
+    const obsolete = full ? idle.find(worker => samePool(worker) && host.evidence.get(worker.workerId)?.obsoleteModel) : undefined;
+    const verified = idle.filter(worker => samePool(worker) && host.evidence.get(worker.workerId)?.verifiedTaskIds.has(task.taskId));
+    if (!obsolete && !verified.length && !blockedWaiting.length) continue;
     const matching = verified.filter(sameCandidate);
     const submissions = currentSwarmSubmissions(task);
     const excludedFromCandidate = (worker: PoolWorker) => task.returnedBy === worker.agentId ||
@@ -300,11 +305,9 @@ function planRotation(
       // An unresolved checkout may still belong to an eligible worker.
       continue;
     }
-    if (pending.some(worker => worker.roleId === roleId && worker.parentAgentId === parentAgentId && sameCandidate(worker))) continue;
     const fits = fitsSwarmCapacity(capacity, roleId, 0);
-    const desired = host.workerPool.desiredByRole[roleId] ?? 0;
-    if (fits && desired > 0 && (residents.get(roleId) ?? 0) >= desired) {
-      const excess = verified.find(worker => !sameCandidate(worker));
+    if (fits && full) {
+      const excess = obsolete ?? verified.find(worker => !sameCandidate(worker));
       if (excess) return { rotation: { worker: excess, candidate, spent: capped.has(excess) }, deadline };
     }
     const replaceable = fits ? matching : matching.filter(worker => capped.has(worker));
@@ -312,7 +315,10 @@ function planRotation(
     if (worker) return { rotation: { worker, candidate, spent: capped.has(worker) }, deadline };
     if (!blockedWaiting.length || pending.some(worker => worker.roleId === roleId && sameCandidate(worker))) continue;
     for (const { worker: resident, sinceMs } of blockedWaiting) {
-      if (!matches(resident) || !sameCandidate(resident)) continue;
+      if (!samePool(resident)) continue;
+      const proof = host.evidence.get(resident.workerId);
+      if (!full && !sameCandidate(resident)) continue;
+      if (!proof?.verifiedTaskIds.has(task.taskId) && !(full && proof?.obsoleteModel)) continue;
       const due = sinceMs + STUCK_WAITING_ROTATE_GRACE_MS;
       if (nowMs < due) deadline = Math.min(deadline, due);
       else if (fits) return { rotation: { worker: resident, candidate, spent: false }, deadline };
@@ -357,7 +363,8 @@ function prepare(
     ...locked,
     workerCandidate: workerCandidate(host, worker),
     preferredTaskId: proof.preferredTaskId,
-    requiresVerification: task => !proof.verifiedTaskIds.has(task.taskId)
+    requiresVerification: (task, slot) => !proof.verifiedTaskIds.has(task.taskId)
+      || (!!(slot ?? task).candidateModel && host.canProvisionSeat?.({ task, slot }) === false)
       || !sameTarget(target?.task ?? host.board.tasks.find(t => t.taskId === task.taskId), task),
   };
   const command = { actor, nowMs, operationId };
@@ -396,7 +403,7 @@ function prepare(
   const reason = waitingReason(board, worker, candidate);
   if (reason === "WAITING_RESOURCE") {
     const ready = rankSwarmPoolTasks(board, nowMs, worker.roleId).filter(({ task, slot }) =>
-      task.returnedBy !== worker.agentId && effectiveSwarmSeatCandidate(task, slot) === candidate);
+      task.returnedBy !== worker.agentId && matchesSwarmSeatCandidate(slot ?? task, worker, candidate));
     // Missing host verification is transient. A durable wait would mask a later grant on retry.
     if (ready.length && ready.every(({ task }) => !proof.verifiedTaskIds.has(task.taskId))) {
       return failure("VERIFICATION_REQUIRED");
@@ -597,7 +604,7 @@ export class SwarmPoolScheduler {
       const target = { ...candidate, task, slot };
       for (const worker of idle) {
         if ((slot?.roleId ?? task.roleId) !== worker.roleId) continue;
-        if (workerCandidate(host, worker) !== effectiveSwarmSeatCandidate(task, slot)) continue;
+        if (!matchesSwarmSeatCandidate(slot ?? task, worker, workerCandidate(host, worker))) continue;
         const proof = host.evidence.get(worker.workerId)!;
         if ((proof.preferredTaskId === task.taskId) !== preferredOnly) continue;
         const workerEpoch = host.workerEpochs.get(worker.workerId);

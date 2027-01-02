@@ -12,7 +12,7 @@ import {
   resolveSwarmPoolPolicy, type ResolvedSwarmPoolPolicy,
 } from "./swarm-mode.ts";
 import {
-  effectiveSwarmSeatCandidate, hasSwarmBatchConflict, rejectSensitiveSwarmText, sanitizeSwarmReadableMessage,
+  hasSwarmBatchConflict, matchesSwarmSeatCandidate, rejectSensitiveSwarmText, sanitizeSwarmReadableMessage,
   swarmWritePathsConflict, type SwarmConflictTask,
 } from "./swarm-plan.ts";
 import { matchesSwarmRunScope } from "./swarm-scope.ts";
@@ -66,7 +66,7 @@ export interface SwarmAssignmentContext extends Omit<SwarmClaimContext, "workspa
   verifiedWorktree?: boolean;
   preferredTaskId?: string;
   allowHandoff?: boolean;
-  requiresVerification?: (task: SwarmTask) => boolean;
+  requiresVerification?: (task: SwarmTask, slot?: SwarmPoolCandidate["slot"]) => boolean;
 }
 
 type WorkerKey = z.output<typeof takeInput>;
@@ -124,7 +124,7 @@ function eligibility(board: SwarmBoard, candidate: SwarmPoolCandidate, context: 
   const { worker } = context;
   const { task, slot } = candidate;
   if ((slot?.roleId ?? task.roleId) !== worker.roleId ||
-      (context.workerCandidate ?? 1) !== effectiveSwarmSeatCandidate(task, slot)) return { ok: false, code: "ROLE_MISMATCH" };
+      !matchesSwarmSeatCandidate(slot ?? task, worker, context.workerCandidate)) return { ok: false, code: "ROLE_MISMATCH" };
   const parent = task.parentTaskId && board.tasks.find(t => t.taskId === task.parentTaskId);
   if (parent ? !parent.allowLeadSpawn || parent.parentTaskId || parent.cancelRequested ||
       parent.ownerAgentId !== worker.parentAgentId || parent.status === "failed" || parent.status === "done"
@@ -138,7 +138,7 @@ function eligibility(board: SwarmBoard, candidate: SwarmPoolCandidate, context: 
     return { ok: false, code: "WORKER_BUSY", hint: "你已参与该任务，请等待其他成员提交，或领取其他任务。" };
   }
   try {
-    if (!canUseSwarmWorkspace(board, candidate, context) || context.requiresVerification?.(task)) {
+    if (!canUseSwarmWorkspace(board, candidate, context) || context.requiresVerification?.(task, slot)) {
       return { ok: false, code: "VERIFICATION_REQUIRED" };
     }
     if (context.indexAvailable === false && (slot?.writePaths ?? task.writePaths).length) {

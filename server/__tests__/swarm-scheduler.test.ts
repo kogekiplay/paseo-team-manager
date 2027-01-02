@@ -310,6 +310,31 @@ for (const state of ["opening", "provisioning"] as const) {
   });
 }
 
+test("a full pool retires an obsolete worker first and only for a provisionable seat", async () => {
+  const h = new Harness(2);
+  h.enqueue(task("other", { candidate: 2 }));
+  h.verify = worker => worker.workerId !== "worker-1";
+  let available = false;
+  const replacements: (SwarmRotationSeat | undefined)[] = [];
+  const scheduler = h.scheduler({
+    async readHost() {
+      const host = h.host();
+      host.evidence.get("worker-1")!.obsoleteModel = true;
+      return { ...host, canProvisionSeat: () => available };
+    },
+    onScaleUp(_key, _targets, replacement) { replacements.push(replacement); },
+  });
+  await scheduler.schedule("root");
+  assert.deepEqual(h.pool.workers.map(worker => worker.state), ["idle", "idle"]);
+  available = true;
+  await scheduler.schedule("root");
+  assert.deepEqual(h.pool.workers.map(worker => worker.state), ["idle", "retired"]);
+  assert.deepEqual(replacements.map(seat => seat?.taskId), ["other"]);
+  assert.deepEqual(h.sent, []);
+  assert.deepEqual(h.errors, []);
+  scheduler.dispose();
+});
+
 test("a role below its limit keeps working while another role is full", async () => {
   const h = new Harness(5);
   h.pool.desiredByRole = { qa: 4, backend: 1 };

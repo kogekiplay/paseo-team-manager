@@ -42,6 +42,7 @@ type PoolTaskInput = SwarmPlanTaskSpec & { parentTaskId?: string | null; workspa
 type WithTasks<T> = Omit<T, "tasks"> & { tasks: readonly PoolTaskInput[] };
 type Batch = z.output<typeof enqueueInput>;
 type Policy = ResolvedSwarmPoolPolicy;
+type CandidateModelResolver = (roleId: string, candidate: number) => SwarmTask["candidateModel"];
 
 export const SWARM_AGING_INTERVAL_MS = 60_000;
 
@@ -129,7 +130,10 @@ function withinQuotas(board: SwarmBoard, incoming: SwarmTask[], { origin, claim 
     && (origin.postingDepth ?? 0) + 1 <= Math.min(policy.maxPostingDepth, DEFAULT_SWARM_MAX_POSTING_DEPTH);
 }
 
-function admittedBatch(board: SwarmBoard, data: Batch, policy: Policy, posting?: Posting, split?: SwarmTask) {
+function admittedBatch(board: SwarmBoard, data: Batch, policy: Policy, options: {
+  posting?: Posting; split?: SwarmTask; resolveCandidateModel?: CandidateModelResolver;
+}) {
+  const { posting, split, resolveCandidateModel } = options;
   const { actor, nowMs } = data;
   if (board.status !== "active") return { ok: false, code: "RUN_DRAINING" } as const;
   if (!policy.poolEnabled) return { ok: false, code: "UNAUTHORIZED" } as const;
@@ -153,6 +157,18 @@ function admittedBatch(board: SwarmBoard, data: Batch, policy: Policy, posting?:
       ok: false, code: "INVALID_TRANSITION",
       hint: `请核对 tasks 第 ${i + 1} 项的工作区和协作配置，参与人数上限为 ${policy.maxParticipants}。`,
     } as const;
+    for (const [index, seat] of (task.slots ?? [task]).entries()) {
+      if (!seat.candidate || seat.candidate === 1) continue;
+      const inherited = split?.roleId === seat.roleId && data.tasks[i].candidate === undefined &&
+        spec.slots?.[index]?.candidate === undefined;
+      if (inherited && split.candidateModel) {
+        seat.candidateModel = split.candidateModel;
+      } else if (resolveCandidateModel) {
+        const model = resolveCandidateModel(seat.roleId, seat.candidate);
+        if (!model) return { ok: false, code: "INVALID_TRANSITION" } as const;
+        seat.candidateModel = { provider: model.provider, model: model.model };
+      }
+    }
     if (!withinSwarmBriefScope(board.brief, task)
       || task.slots?.some(slot => !withinSwarmBriefScope(board.brief, slot))) {
       return { ok: false, code: "BRIEF_SCOPE_VIOLATION" } as const;
@@ -202,8 +218,10 @@ function admittedBatch(board: SwarmBoard, data: Batch, policy: Policy, posting?:
   };
 }
 
-export function enqueueSwarmTasks(board: SwarmBoard, input: WithTasks<z.input<typeof enqueueInput>>, policy = resolveSwarmPoolPolicy()) {
-  return writeSwarmPool(board, "enqueue", enqueueInput, input, data => admittedBatch(board, data, policy));
+export function enqueueSwarmTasks(board: SwarmBoard, input: WithTasks<z.input<typeof enqueueInput>>,
+  policy = resolveSwarmPoolPolicy(), resolveCandidateModel?: CandidateModelResolver) {
+  return writeSwarmPool(board, "enqueue", enqueueInput, input,
+    data => admittedBatch(board, data, policy, { resolveCandidateModel }));
 }
 
 function post(board: SwarmBoard, input: WithTasks<z.input<typeof postInput>>, policy: Policy, propose: boolean) {
@@ -213,9 +231,8 @@ function post(board: SwarmBoard, input: WithTasks<z.input<typeof postInput>>, po
     if (!claim || !origin || origin.cancelRequested || claim.agentId !== data.actor.agentId
       || claim.roleId !== data.actor.roleId || policy.workerPosting === "off") return { ok: false, code: "UNAUTHORIZED" };
     if (claim.version !== data.claimVersion) return swarmVersionConflict("claimVersion", claim.version, claim.status);
-    return admittedBatch(board, data, policy, {
-      origin, claim, propose: propose || policy.workerPosting === "propose", wait: !!data.waitForTasks,
-    });
+    const posting = { origin, claim, propose: propose || policy.workerPosting === "propose", wait: !!data.waitForTasks };
+    return admittedBatch(board, data, policy, { posting });
   });
 }
 
@@ -240,7 +257,8 @@ export function managedPoolTask(
   return { ok: true, task };
 }
 
-export function splitSwarmTask(board: SwarmBoard, input: WithTasks<z.input<typeof splitInput>>, policy = resolveSwarmPoolPolicy()) {
+export function splitSwarmTask(board: SwarmBoard, input: WithTasks<z.input<typeof splitInput>>,
+  policy = resolveSwarmPoolPolicy(), resolveCandidateModel?: CandidateModelResolver) {
   return writeSwarmPool(board, "split_task", splitInput, input, data => {
     const managed = managedPoolTask(board, data);
     if (!managed.ok) return managed;
@@ -248,7 +266,7 @@ export function splitSwarmTask(board: SwarmBoard, input: WithTasks<z.input<typeo
     if (task.status !== "pending" || task.approvalState !== "approved" || task.participations?.length || task.attempt > 1) {
       return { ok: false, code: "INVALID_TRANSITION", hint: "仅可拆分已批准、首次排队且无人参与的 pending 任务。" };
     }
-    return admittedBatch(board, data, policy, undefined, task);
+    return admittedBatch(board, data, policy, { split: task, resolveCandidateModel });
   });
 }
 

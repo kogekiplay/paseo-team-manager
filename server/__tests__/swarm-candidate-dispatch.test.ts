@@ -3,10 +3,12 @@ import { test, type TestContext } from "node:test";
 import { resolveTeamMember } from "../../shared/catalog-defaults.ts";
 import type { ProviderCatalogEntry } from "../../shared/contracts.ts";
 import { DEFAULT_TEAM_SETTINGS, type TeamSettingsValues } from "../../shared/settings.ts";
+import type { SwarmClaim } from "../../shared/swarm-board.ts";
 import {
   effectiveSwarmSeatCandidate, expandSwarmPlanInput, findResolvedPoolCandidateIndex, resolveSwarmCandidate,
 } from "../../shared/swarm-plan.ts";
 import { createdModel, success, swarmHost } from "./helpers/swarm-host.ts";
+import { swarmBoardInputSchema, swarmPlanInputSchema } from "../swarm-tools.ts";
 
 const roleId = "advisor";
 const task = { roleId, title: "Review", goal: "Check the design" };
@@ -15,12 +17,16 @@ const pool = (count: number) => [{ roleId, count }];
 const secondary = { provider: "codex", model: "second", modeId: "", thinkingOptionId: "", features: {} };
 const rootKey = JSON.stringify(["local", "root"]);
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, includeThird = false) {
   const models = ["main", "second"];
   const host = await swarmHost(t, { cached: models, concurrency: 4 });
   const settings: TeamSettingsValues = host.settings;
   const advisor = settings.presets[0].members.find(member => member.roleId === roleId)!;
   advisor.additionalModels = [{ ...secondary }];
+  if (includeThird) {
+    models.push("third");
+    advisor.additionalModels.push({ ...secondary, model: "third" });
+  }
   const workers = () => host.state().workerPool!.workers.filter(worker => worker.state !== "retired");
   const schedule = () => host.runtime["scheduler"](host.paseo, "local").schedule(rootKey);
   const pull = async (model: string) => {
@@ -31,7 +37,15 @@ async function fixture(t: TestContext) {
     assert.ok("claim" in result && result.claim, JSON.stringify(result));
     return result.claim;
   };
-  return { host, advisor, models, workers, schedule, pull };
+  const finish = async (claim: SwarmClaim) => {
+    const actor = host.rows.get(claim.agentId)!;
+    success(await host.board({
+      action: "update", operationId: "done-" + claim.claimId, taskId: claim.taskId, claimId: claim.claimId,
+      expectedVersion: claim.version, status: "done", evidence: "reviewed",
+    }, actor));
+    actor.status = "idle";
+  };
+  return { host, advisor, models, workers, schedule, pull, finish };
 }
 
 test("primary IDs remain stable while explicit alternatives distinguish otherwise identical tasks", () => {
@@ -80,8 +94,26 @@ test("two advisors pull their own seats in reverse order and retain candidate se
   const { saved } = await host.snapshot();
   const [stored] = saved.board.tasks;
   assert.deepEqual(stored.slots?.map(slot => slot.candidate), [undefined, 2]);
+  assert.deepEqual(stored.slots?.map(slot => slot.candidateModel), [undefined, { provider: "codex", model: "second" }]);
+  const details = success(await host.board({ action: "read", taskId: joint.taskId }));
+  assert.doesNotMatch(JSON.stringify(details), /candidateModel/);
   assert.equal(Object.hasOwn(stored, "candidate"), false);
   assert.deepEqual(saved.workerPool?.desiredByRole, { advisor: 2 });
+});
+
+test("only the host can supply a candidate model identity", () => {
+  const candidateModel = { provider: "codex", model: "second" };
+  const forged = { ...task, candidate: 2, candidateModel };
+  for (const input of [
+    { tasks: [forged] },
+    { tasks: [{ ...joint, slots: [{}, { candidate: 2, candidateModel }] }] },
+    { fanout: { roleId, titlePrefix: "Review", goalTemplate: "{scope}", targets: ["a"], count: 1, candidateModel } },
+  ]) {
+    assert.equal(swarmPlanInputSchema.safeParse({ operationId: "forged", ...input }).success, false);
+  }
+  const split = { action: "resolve", resolution: "split_task", taskId: "parent", operationId: "split", expectedVersion: 1 };
+  assert.ok(swarmBoardInputSchema.safeParse({ ...split, tasks: [task, { ...task, title: "other" }] }).success);
+  assert.equal(swarmBoardInputSchema.safeParse({ ...split, tasks: [task, { ...task, title: "other", candidateModel }] }).success, false);
 });
 
 test("a staggered resize skips the seat covered by a provisioning advisor", async t => {
@@ -105,7 +137,7 @@ test("a resize during the first welcome turn launches the uncovered candidate", 
 });
 
 test("idle primary workers rotate for a mixed consultation and later return to default work", async t => {
-  const { host, workers, schedule, pull } = await fixture(t);
+  const { host, workers, schedule, pull, finish } = await fixture(t);
   success(await host.submit({ operationId: "warm", pool: pool(2) }));
   for (const worker of workers()) host.rows.get(worker.agentId!)!.status = "idle";
   success(await host.submit({ operationId: "mix", tasks: [joint] }));
@@ -115,14 +147,8 @@ test("idle primary workers rotate for a mixed consultation and later return to d
   assert.equal(primary.slotId, "slot-1");
   const other = await pull("second");
   assert.equal(other.slotId, "slot-2");
-  for (const claim of [primary, other]) {
-    const actor = host.rows.get(claim.agentId)!;
-    success(await host.board({
-      action: "update", operationId: "done-" + claim.claimId, taskId: claim.taskId, claimId: claim.claimId,
-      expectedVersion: claim.version, status: "done", evidence: "reviewed",
-    }, actor));
-    actor.status = "idle";
-  }
+  await finish(primary);
+  await finish(other);
   success(await host.submit({ operationId: "default", tasks: [{ ...task, taskId: "a" }, { ...task, taskId: "b" }] }));
   await schedule();
   assert.deepEqual(workers().map(worker => worker.model), ["main", "main"]);
@@ -148,6 +174,8 @@ test("explicit primary slots override task defaults and same-role splits inherit
     tasks: [{ ...task, title: "same" }, { ...task, roleId: "backend", title: "different" }],
   }));
   assert.deepEqual(host.state().board.tasks.slice(-2).map(item => item.candidate), [2, undefined]);
+  assert.deepEqual(host.state().board.tasks.slice(-2).map(item => item.candidateModel),
+    [{ provider: "codex", model: "second" }, undefined]);
 });
 
 test("invalid and missing candidates reject the entire batch before any workers launch", async t => {
@@ -194,6 +222,107 @@ test("a missing candidate leaves its seat pending while another ready task can s
   assert.equal((await pull("main")).taskId, "primary");
   assert.equal(host.state().board.tasks[0].status, "pending");
 });
+
+test("a pinned task survives restart without launching the third model in place of a missing second", async t => {
+  const { host, models, schedule, pull } = await fixture(t, true);
+  success(await host.submit({ operationId: "queue", pool: [], tasks: [{ ...task, taskId: "pinned", candidate: 2 }] }));
+  models.splice(1, 1);
+  await host.reload();
+  success(await host.submit({ operationId: "grow", pool: pool(1) }));
+  await schedule();
+  assert.deepEqual(host.creates.map(createdModel), []);
+  assert.equal(host.state().board.tasks[0].status, "pending");
+  models.push("second");
+  await schedule();
+  assert.deepEqual(host.creates.map(createdModel), ["second"]);
+  assert.equal((await pull("second")).taskId, "pinned");
+});
+
+test("the third resident cannot claim a pinned second slot after catalog compaction", async t => {
+  const { host, models, workers, schedule, pull, finish } = await fixture(t, true);
+  success(await host.submit({ operationId: "warm", tasks: [{ ...task, taskId: "warm", candidate: 3 }], pool: pool(1) }));
+  await finish(await pull("third"));
+  host.agent().status = "running";
+  success(await host.submit({ operationId: "queue", pool: [], tasks: [{ ...joint, candidate: 2 }] }));
+  models.splice(1, 1);
+  const result = success(await host.board({
+    action: "claim_next", operationId: "retry", expectedVersion: workers()[0].workerVersion,
+  }, host.agent()));
+  assert.partialDeepStrictEqual(result, { claim: null });
+  host.agent().status = "idle";
+  await schedule();
+  assert.equal(host.state().board.claims?.length, 0);
+  assert.deepEqual(host.creates.map(createdModel), ["third"]);
+  models.push("second");
+  await schedule();
+  assert.deepEqual(workers().map(worker => worker.model), ["second"]);
+  assert.equal((await pull("second")).slotId, "slot-1");
+});
+
+test("a pinned third model still serves its seat after moving up to second", async t => {
+  const { host, models, pull } = await fixture(t, true);
+  success(await host.submit({ operationId: "queue", pool: [], tasks: [{ ...task, taskId: "parent", candidate: 3 }] }));
+  models.splice(1, 1);
+  success(await host.board({
+    action: "resolve", resolution: "split_task", taskId: "parent", operationId: "split", expectedVersion: 1,
+    tasks: [{ ...task, title: "one" }, { ...task, title: "two" }],
+  }));
+  for (const item of host.state().board.tasks) {
+    assert.equal(item.candidate, 3);
+    assert.deepEqual(item.candidateModel, { provider: "codex", model: "third" });
+  }
+  success(await host.submit({ operationId: "grow", pool: pool(1) }));
+  assert.deepEqual(host.creates.map(createdModel), ["third"]);
+  assert.equal((await pull("third")).taskId, host.state().board.tasks[1].taskId);
+});
+
+test("a waiting primary makes room for a different candidate only after 60 seconds", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const { host, workers, schedule, pull } = await fixture(t);
+  success(await host.submit({ operationId: "warm", pool: pool(1) }));
+  Object.assign(host.agent(), { status: "idle", localWaitingOn: 1 });
+  success(await host.submit({ operationId: "queue", tasks: [{ ...task, taskId: "alternate", candidate: 2 }] }));
+  await schedule();
+  t.mock.timers.tick(59_999);
+  await schedule();
+  assert.deepEqual(host.creates.map(createdModel), ["main"]);
+  t.mock.timers.tick(1);
+  await schedule();
+  assert.deepEqual(workers().map(worker => worker.model), ["second"]);
+  assert.equal((await pull("second")).taskId, "alternate");
+});
+
+for (const state of ["idle", "closed", "waiting", "protected", "background"] as const) {
+  test("an obsolete " + state + " resident yields to default work only when safe", async t => {
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    const { host, models, workers, schedule, pull, finish } = await fixture(t);
+    success(await host.submit({ operationId: "warm", tasks: [{ ...task, taskId: "warm", candidate: 2 }], pool: pool(1) }));
+    await finish(await pull("second"));
+    const agent = host.agent();
+    const protectedIds = new Set<string>();
+    host.runtime["options"].getDesktopProtectedAgentIds = () => protectedIds;
+    if (state === "protected") protectedIds.add(agent.id);
+    if (state === "waiting") Object.assign(agent, { localWaitingOn: 1 });
+    if (state === "background") Object.assign(agent, { backgroundWork: { count: 1, runningCount: 1 } });
+    if (state === "closed") await host.close(agent);
+    models.pop();
+    success(await host.submit({ operationId: "queue", tasks: [{ ...task, taskId: "default" }] }));
+    await schedule();
+    if (state === "protected" || state === "background" || state === "waiting") {
+      t.mock.timers.tick(state === "waiting" ? 59_999 : 65_000);
+      await schedule();
+      assert.deepEqual(workers().map(worker => worker.model), ["second"]);
+      assert.equal(host.state().board.claims?.length, 0);
+      protectedIds.clear();
+      if (state === "background") Object.assign(agent, { backgroundWork: { count: 0, runningCount: 0 } });
+      t.mock.timers.tick(1);
+      await schedule();
+    }
+    assert.deepEqual(workers().map(worker => worker.model), ["main"]);
+    assert.equal(host.opens.length, 0);
+    assert.equal((await pull("main")).taskId, "default");
+  });
+}
 
 test("non-pool auto dispatch preflights each candidate and revalidates both models during open", async t => {
   const { host } = await fixture(t);

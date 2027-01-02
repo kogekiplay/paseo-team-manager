@@ -2,7 +2,7 @@ import { z } from "zod";
 import { hasConcreteProviderModel, isCatalogModelVerified, resolveMemberModelId, type ResolvedTeamMember } from "./catalog-defaults.ts";
 import type { ProviderCatalogEntry } from "./contracts.ts";
 import { buildMemberCreateAgentParams, resolveFreefallRoleTier } from "./prompt-builder.ts";
-import { LABEL_KEYS, MAX_MEMBER_CONCURRENCY, TeamMemberSchema } from "./settings.ts";
+import { LABEL_KEYS, MAX_MEMBER_CONCURRENCY, TeamMemberSchema, type MemberModelSpec } from "./settings.ts";
 import { refineSwarmId } from "./swarm-capacity.ts";
 import {
   DEFAULT_SWARM_MAX_PARTICIPANTS, MAX_SWARM_PLAN_BATCH, MAX_SWARM_TASK_PRIORITY, MIN_SWARM_TASK_PRIORITY,
@@ -1098,6 +1098,27 @@ export function effectiveSwarmSeatCandidate(task: { candidate?: number }, slot?:
 }
 
 type CandidateScope = Pick<ResolvedSwarmModeState, "active" | "providers">;
+type CandidateModel = Pick<MemberModelSpec, "provider" | "model">;
+type SeatSelection = { candidate?: number; candidateModel?: CandidateModel };
+
+export function matchesSwarmSeatCandidate(seat: SeatSelection, worker: CandidateModel, workerCandidate = 1) {
+  const pinned = seat.candidateModel;
+  return pinned ? pinned.provider === worker.provider && pinned.model === worker.model
+    : effectiveSwarmSeatCandidate(seat) === workerCandidate;
+}
+
+// Catalog refreshes can remove or reorder entries between enqueue and dispatch.
+// A pinned seat follows the selected model even when its current index changes.
+export function resolveSwarmSeatCandidate(
+  resolved: ResolvedTeamMember, seat: SeatSelection, providers: readonly ProviderCatalogEntry[], swarmMode: CandidateScope,
+) {
+  if (!seat.candidateModel) return resolveSwarmCandidate(resolved, effectiveSwarmSeatCandidate(seat), providers, swarmMode);
+  const index = resolved.resolvedPool.findIndex(spec => matchesSwarmSeatCandidate(seat, spec));
+  if (index < 0 || !isCatalogModelVerified(resolved.resolvedPool[index], providers)) {
+    return { ok: false, code: "UNRESOLVED_MODEL" } as const;
+  }
+  return resolveSwarmCandidate(resolved, index + 1, providers, swarmMode);
+}
 
 export function resolveSwarmCandidate(
   resolved: ResolvedTeamMember, candidate = 1, providers: readonly ProviderCatalogEntry[], swarmMode: CandidateScope,
