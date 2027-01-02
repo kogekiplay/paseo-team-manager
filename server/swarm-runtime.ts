@@ -5325,12 +5325,17 @@ export class SwarmRuntimeService {
       exitingOwners,
       activeTurnAgentIds: bell?.getActiveTurnAgentIds(rootCommanderId) ?? new Set<string>(),
       desktopLockAgentIds: this.options.getDesktopProtectedAgentIds?.(),
-      members: directory.members.map(member => ({ ...member, status: member.status ?? "idle",
-        queue: { held: false, items: [] } })),
     };
-    // Compute the deadline locally. A reminder always requires a fresh queue and status for every member.
-    const forecast = evaluateSwarmStall({ ...input, busyCapacity: busyCapacity(), pendingWakeupAgentIds: new Set(),
-      members: input.members.map(member => ({ ...member, status: "idle" })) });
+    // Use cached waits to rule out idle seats. Owners and the Commander still
+    // get a fresh status and queue check before deciding on a reminder.
+    const forecast = evaluateSwarmStall({
+      ...input, busyCapacity: busyCapacity(), pendingWakeupAgentIds: new Set(),
+      members: directory.members.map(member => {
+        const live = member.workerId && !member.claimId ? view.context.agentsById.get(member.agentId) : undefined;
+        return { ...member, status: "idle", waitingOn: live?.waitingOn, backgroundWork: live?.snapshot.backgroundWork,
+          queue: { held: false, items: [] } };
+      }),
+    });
     if (forecast.triggerScheduler) {
       this.scheduler(view.paseo, serverId).markDirty(rootKey(serverId, rootCommanderId));
       view.stallDeadlineMs = forecast.nextDeadlineMs;
@@ -6125,10 +6130,14 @@ export class SwarmRuntimeService {
   private scheduler(paseo: HostPaseoApi, serverId: string) {
     const existing = this.schedulers.get(serverId);
     if (existing) return existing;
+    const canRotateWorker = (rootId: string, agentId: string) => !this.turns.has(agentId) &&
+      !this.bells.get(serverId)?.getActiveTurnAgentIds(rootId).has(agentId) &&
+      !this.options.getDesktopProtectedAgentIds?.().has(agentId);
     const scheduler = new SwarmPoolScheduler({
       now: this.now, coordinator: this.coordinator(paseo, serverId),
       setTimeoutFn: (callback, ms) => this.pullScope.exit(() => setTimeout(callback, ms)),
       readHost: key => this.schedulerHost(paseo, key),
+      canRotateWorker,
       withRootLock: (key, operation) => {
         const [, rootId] = JSON.parse(key) as [string, string];
         return this.store.withRootLock(serverId, rootId, async () => {
@@ -6169,7 +6178,8 @@ export class SwarmRuntimeService {
               ...patch, ...notification,
               shouldCommit: () => !this.disposed && !pull?.signal?.aborted &&
                 (retiringSleeper || !this.isClosed(serverId, actorAgentId)) &&
-                (patch.context.action === "retire_worker" || !this.options.needsWorkerBoard?.(actorAgentId)) &&
+                (patch.context.action === "retire_worker" ? canRotateWorker(rootId, actorAgentId)
+                  : !this.options.needsWorkerBoard?.(actorAgentId)) &&
                 root.authorizationVersion === this.schedulerRoot(state, view).authorizationVersion,
             });
             return saved.ok ? { ok: true } : saved;

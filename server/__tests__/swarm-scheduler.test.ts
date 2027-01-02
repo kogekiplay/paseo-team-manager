@@ -803,7 +803,7 @@ test("one timer merges roots, coalesces in-flight activity and fences late reads
   assert.equal(h.sent.length, 0);
 });
 
-test("a wait that clears during the idle grace period lets the same resident take the seat immediately", async () => {
+test("a wait that clears during grace lets the same resident take the seat immediately", async () => {
   const h = new Harness();
   const resident = h.pool.workers[0];
   h.blockedWaiting.add(resident.workerId);
@@ -811,7 +811,7 @@ test("a wait that clears during the idle grace period lets the same resident tak
   const scheduler = h.scheduler({ onScaleUp() { assert.fail("Unexpected replacement"); } });
   await scheduler.schedule("root");
   assert.equal(h.sent.length, 0);
-  assert.deepEqual([...h.timers.values()].map(timer => timer.at), [resident.idleSinceMs! + 60_000]);
+  assert.deepEqual([...h.timers.values()].map(timer => timer.at), [h.now + 60_000]);
   h.tick(30_000);
   h.blockedWaiting.clear();
   await scheduler.schedule("root");
@@ -821,9 +821,10 @@ test("a wait that clears during the idle grace period lets the same resident tak
   scheduler.dispose();
 });
 
-test("the grace timer alone replaces a waiting resident for the matching collaborative seat", async () => {
+test("a long-idle resident gets a full minute from the first observed wait before replacement", async () => {
   const h = new Harness();
   h.cap = 1;
+  h.tick(90_000);
   h.blockedWaiting.add("worker-0");
   h.enqueue(task("ready", { priority: 9, claimMode: "collaborative", slots: [{ roleId: "qa" }, { roleId: "backend" }] }));
   const replacements: SwarmRotationSeat[] = [];
@@ -840,7 +841,9 @@ test("the grace timer alone replaces a waiting resident for the matching collabo
     },
   });
   await scheduler.schedule("root");
-  h.tick(h.pool.workers[0].idleSinceMs! + 59_999 - h.now);
+  assert.equal(h.pool.workers[0].state, "idle");
+  assert.deepEqual([...h.timers.values()].map(timer => timer.at), [h.now + 60_000]);
+  h.tick(59_999);
   await scheduler.flush();
   assert.equal(h.reads, 1);
   assert.equal(h.pool.workers[0].state, "idle");
@@ -853,15 +856,36 @@ test("the grace timer alone replaces a waiting resident for the matching collabo
   scheduler.dispose();
 });
 
+test("a cleared wait and a new worker epoch each restart the grace period", async () => {
+  const h = new Harness();
+  const scheduler = h.scheduler({ onScaleUp() { assert.fail("Unexpected replacement"); } });
+  h.blockedWaiting.add("worker-0");
+  await scheduler.schedule("root");
+  h.tick(60_000);
+  h.blockedWaiting.clear();
+  await scheduler.schedule("root");
+  h.blockedWaiting.add("worker-0");
+  h.enqueue(task("ready", { priority: 9 }));
+  await scheduler.schedule("root");
+  assert.deepEqual([...h.timers.values()].map(timer => timer.at), [h.now + 60_000]);
+  h.tick(45_000);
+  h.epochs.set("worker-0", 2);
+  await scheduler.schedule("root");
+  assert.deepEqual([...h.timers.values()].map(timer => timer.at), [h.now + 60_000]);
+  assert.deepEqual(h.errors, []);
+  scheduler.dispose();
+});
+
 test("a waiting resident stays while another worker can serve the seat after a file lock clears", async () => {
   const h = new Harness(2);
   h.blockedWaiting.add("worker-0");
-  h.tick(60_000);
   h.enqueue(task("ready", { writePaths: ["src/index.ts"] }));
   h.external = [{
     serverId: "local", rootRef: "other", workspaceId: "main", roleId: "qa", taskId: "held", path: "src", source: "static",
   }];
   const scheduler = h.scheduler({ onScaleUp() { assert.fail("Unexpected replacement"); } });
+  await scheduler.schedule("root");
+  h.tick(60_000);
   await scheduler.schedule("root");
   assert.deepEqual(h.pool.workers.map(w => w.state), ["idle", "idle"]);
   h.external = [];
@@ -874,7 +898,6 @@ test("a waiting resident stays while another worker can serve the seat after a f
 test("waiting rotation requires a verified seat, matching parent, capacity and permission to scale", async () => {
   const h = new Harness();
   h.blockedWaiting.add("worker-0");
-  h.tick(60_000);
   const scheduler = h.scheduler({ onScaleUp() { assert.fail("Unexpected replacement"); } });
   const staysIdle = async () => {
     await scheduler.schedule("root");
@@ -882,6 +905,7 @@ test("waiting rotation requires a verified seat, matching parent, capacity and p
     assert.deepEqual(h.errors, []);
   };
   await staysIdle();
+  h.tick(60_000);
   h.enqueue(task("ready", { priority: 9 }));
   h.verify = () => false;
   await staysIdle();
@@ -898,6 +922,7 @@ test("waiting rotation requires a verified seat, matching parent, capacity and p
   h.agents = [];
   h.beforeRoot = () => { h.agents = [running("direct")]; };
   await staysIdle();
+  assert.equal(h.beforeRoot, undefined);
   assert.deepEqual(h.sent, []);
   scheduler.dispose();
 });
@@ -1038,9 +1063,10 @@ for (const state of ["provisioning", "opening"] as const) {
     const h = new Harness(2);
     h.blockedWaiting.add("worker-0");
     h.pool.workers[1] = { ...worker(1), state, idleSinceMs: null };
-    h.tick(60_000);
     h.enqueue(task("ready", { priority: 9 }));
     const scheduler = h.scheduler({ onScaleUp() { assert.fail("Unexpected replacement"); } });
+    await scheduler.schedule("root");
+    h.tick(60_000);
     await scheduler.schedule("root");
     assert.deepEqual(h.pool.workers.map(w => w.state), ["idle", state]);
     assert.deepEqual(h.errors, []);
