@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { LABEL_KEYS, PARENT_AGENT_ID_LABEL } from "../../shared/settings.ts";
+import { swarmDeliveryKey } from "../../shared/swarm-runtime-state.ts";
 import { createSwarmBoardTool } from "../swarm-tools.ts";
 import { success, swarmHost } from "./helpers/swarm-host.ts";
 import { commanderSnapshot, notifications } from "./test-helpers.ts";
@@ -21,6 +22,173 @@ function finish({ taskId, claimId, version }: Claim, patch: { operationId?: stri
 
 async function settle(host: Host) {
   for (let i = 0; i < 20; i++) await host.advance(500);
+}
+
+async function pendingAssignment(host: Host) {
+  success(await host.submit({ operationId: "pool", pool: [{ roleId: "backend", count: 1 }] }));
+  const worker = host.agent();
+  await host.complete(worker);
+  success(await host.enqueue(0, 1));
+  await host.flushScheduler();
+  // Stop before the Doorbell merge window expires. No turn has started for this assignment.
+  const claim = host.state().board.claims?.[0];
+  assert.ok(claim && claim.agentId === worker.id);
+  assert.ok(host.state().pendingNotifications?.some(item => !item.needsResync &&
+    item.taskId === claim.taskId && item.wakeReason === "dependency" && !item.peerWakeRequired));
+  return { worker, claim };
+}
+
+test("startup delivers a pending assignment once while its commander sleeps until the worker reads", async t => {
+  const host = await swarmHost(t, { timers: t.mock.timers });
+  const { worker, claim } = await pendingAssignment(host);
+  await host.close(worker);
+  await host.close(host.root);
+  const prior = host.notifications.length;
+  host.settings.swarmMode.peerWake = false;
+  await host.restart(true);
+  await settle(host);
+  assert.deepEqual(host.opens, [{ id: worker.id, trigger: "message" }]);
+  assert.equal(host.root.status, "closed");
+  assert.deepEqual(host.notifications.slice(prior).map(item => item.recipient), [worker.id]);
+  assert.ok(host.state().journal?.events.some(event => event.kind === "peer_wake" &&
+    event.targetAgentId === worker.id && event.deliveryStatus === "queued" && event.taskId === claim.taskId));
+  assert.deepEqual(host.state().pendingNotifications, []);
+  assert.equal(host.runtime["views"].size, 0);
+  const snapshot = await host.runtime.getWorkspaceBoardSnapshot(host.paseo, host.root.id, {
+    workspaceId: host.root.workspaceId, dashboardVersion: 1, allowClosedRootRead: true,
+  });
+  assert.equal(snapshot?.state?.board.claims?.[0].claimId, claim.claimId);
+  assert.equal(host.root.status, "closed");
+
+  await host.before(worker, "assignment", true);
+  assert.equal(host.root.status, "closed");
+  const tool = createSwarmBoardTool(host.runtime);
+  const agent = { ...commanderSnapshot(worker.id, worker.cwd, worker.workspaceId), parentAgentId: host.root.id,
+    labels: worker.labels ?? {}, metadata: host.creates[0].metadata ?? {} };
+  const context = { agent, paseo: host.paseo, signal: new AbortController().signal, notifications };
+  const read = await tool.execute({ action: "read" }, context);
+  assert.partialDeepStrictEqual(read.structuredContent, { ok: true, claimId: claim.claimId });
+  const done = await tool.execute(finish(claim) as Parameters<typeof tool.execute>[0], context);
+  assert.partialDeepStrictEqual(done.structuredContent, { ok: true });
+  await host.after(worker, "assignment", "completed");
+  await settle(host);
+  assert.deepEqual(host.opens, [{ id: worker.id, trigger: "message" }, { id: host.root.id, trigger: "reload" }]);
+  assert.equal(host.notifications.slice(prior).filter(item => item.recipient === worker.id).length, 1);
+  assert.equal(host.sent.length, 1);
+  assert.match(host.sent[0], /job-0 已完成/);
+});
+
+test("startup retries a frozen worker message with its original ID after the backoff", async t => {
+  const host = await swarmHost(t, { timers: t.mock.timers });
+  const { worker, claim } = await pendingAssignment(host);
+  const { serverId, board } = host.state();
+  const key = swarmDeliveryKey({ ...board, agentId: worker.id, dispatchId: claim.claimId, attempt: claim.workerEpoch });
+  host.timeoutNext("agents.send");
+  await host.runtime["bells"].get(serverId)!.flush(host.root.id, worker.id);
+  const cursor = host.state().deliveryState?.[key];
+  assert.ok(cursor?.inFlightMessageId && cursor.nextRetryAtMs);
+  // Only the frozen payload survived compaction.
+  success(await host.runtime["store"].mutateRoot(serverId, host.root.id, () => ({ pendingNotifications: [] })));
+  await host.close(worker);
+  await host.close(host.root);
+  const prior = host.notifications.length;
+  await host.reload();
+  host.runtime.observePaseo(host.paseo);
+  await host.runtime.flush();
+  assert.deepEqual(host.opens, []);
+  await settle(host);
+  assert.deepEqual(host.opens, [{ id: worker.id, trigger: "message" }]);
+  assert.deepEqual(host.notifications.slice(prior), [{ id: cursor.inFlightMessageId, recipient: worker.id }]);
+  assert.equal(host.state().deliveryState?.[key].inFlightMessageId, null);
+  await host.reload();
+  await settle(host);
+  assert.equal(host.notifications.length, prior + 1);
+});
+
+test("startup rechecks the sleeping commander after the worker queue probe", async t => {
+  const host = await swarmHost(t, { timers: t.mock.timers });
+  const { worker } = await pendingAssignment(host);
+  await host.close(worker);
+  await host.close(host.root);
+  const { ref } = host.paseo.agents;
+  let archived = false;
+  t.mock.method(host.paseo.agents, "ref", (id: string) => {
+    const agent = ref(id);
+    if (id !== worker.id) return agent;
+    return { ...agent, queue: { ...agent.queue, async list() {
+      const queue = await agent.queue.list();
+      Object.assign(host.root, { archivedAt: new Date().toISOString() });
+      archived = true;
+      return queue;
+    } } };
+  });
+  const prior = host.notifications.length;
+  await host.reload();
+  assert.ok(archived);
+  assert.deepEqual(host.opens, []);
+  assert.equal(host.notifications.length, prior);
+});
+
+for (const peerWake of [true, false]) {
+  test("startup preserves commander alerts alongside a worker mention, peerWake=" + peerWake, async t => {
+    const host = await swarmHost(t, { timers: t.mock.timers });
+    const [owner, other] = await host.start(2);
+    await host.complete(host.agent());
+    await host.complete(host.agent(1));
+    success(await host.board({ action: "post", operationId: "follow-up", messageKind: "mention",
+      toTaskId: owner.taskId, body: "Continue review" }));
+    success(await host.board({ action: "post", operationId: "blocked", messageKind: "blocker",
+      taskId: other.taskId, body: "Missing input" }, host.agent(1)));
+    await host.close(host.agent());
+    await host.close(host.agent(1));
+    await host.close(host.root);
+    const { board, pendingNotifications, criticalAlerts, parentAlerts, deliveryState } = host.state();
+    const rootKey = swarmDeliveryKey(board);
+    const forRoot = pendingNotifications?.filter(item => !item.needsResync && item.deliveryKey === rootKey);
+    assert.ok(forRoot?.length && criticalAlerts?.length && parentAlerts?.length);
+    assert.ok(pendingNotifications?.some(item => !item.needsResync && item.wakeReason === "mention"));
+    const prior = host.notifications.length;
+    host.settings.swarmMode.peerWake = peerWake;
+    await host.reload();
+    await settle(host);
+    assert.deepEqual(host.opens, peerWake ? [{ id: owner.agentId, trigger: "message" }] : []);
+    assert.deepEqual(host.notifications.slice(prior).map(item => item.recipient), peerWake ? [owner.agentId] : []);
+    assert.deepEqual(host.state().pendingNotifications, peerWake ? forRoot : pendingNotifications);
+    assert.deepEqual(host.state().deliveryState?.[rootKey], deliveryState?.[rootKey]);
+    assert.deepEqual(host.state().criticalAlerts, criticalAlerts);
+    assert.deepEqual(host.state().parentAlerts, parentAlerts);
+    await host.reload();
+    await settle(host);
+    assert.equal(host.root.status, "closed");
+    assert.deepEqual(host.sent, []);
+  });
+}
+
+for (const reason of ["canceled", "failed", "commander canceled", "commander failed",
+  "archived", "disabled", "excluded", "unbound", "swarm off"] as const) {
+  test("startup leaves the assignment asleep when " + reason, async t => {
+    const host = await swarmHost(t, { timers: t.mock.timers });
+    const { worker } = await pendingAssignment(host);
+    if (reason === "canceled" || reason === "failed") await host.pause(worker, "stop", reason);
+    if (reason === "commander canceled") await host.pause(host.root, "stop", "canceled");
+    if (reason === "commander failed") await host.pause(host.root, "stop", "failed");
+    await host.close(worker);
+    await host.close(host.root);
+    if (reason === "archived") Object.assign(host.root, { archivedAt: new Date().toISOString() });
+    if (reason === "disabled") host.settings.enabled = false;
+    if (reason === "swarm off") host.settings.swarmMode.enabled = false;
+    if (reason === "excluded") host.settings.excludedDirectories = [host.root.cwd];
+    if (reason === "unbound") worker.model = "other";
+    const prior = host.notifications.length;
+    assert.ok(host.state().pendingNotifications?.length);
+    await host.reload();
+    await settle(host);
+    assert.deepEqual(host.opens, []);
+    assert.equal(host.notifications.length, prior);
+    if (reason === "canceled" || reason === "failed") {
+      assert.ok(host.pauses().includes(reason === "failed" ? "turn_failed" : "user_canceled"));
+    }
+  });
 }
 
 test("a worker reopened by the user delivers to a sleeping commander once and takes the next task", async t => {

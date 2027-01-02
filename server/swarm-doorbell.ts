@@ -52,6 +52,7 @@ export interface SwarmDoorbellAgentState {
 
 export interface SwarmDoorbellRoot extends SwarmRoutingContext, SwarmRuntimePrivateState {
   journal?: SwarmJournal;
+  sleepingCommander?: boolean;
   resumingOwners?: ReadonlySet<string>;
   isLiveOwner?: (agentId: string) => boolean;
   swarmActive: boolean;
@@ -105,6 +106,9 @@ export interface SwarmDoorbellRingOptions {
   turnEnded?: boolean;
   deliveryKey?: string;
 }
+
+type DeliverySource = Pick<SwarmDoorbellDependencies,
+  "readRootState" | "currentRootState" | "inspectAgentState" | "refreshCapacity" | "restoreWorkerBoard">;
 
 export interface SwarmDoorbellTurn {
   claimId?: string;
@@ -925,7 +929,7 @@ function overflowSummary(
 
 function refillParentAlerts(root: SwarmDoorbellRoot, patch: ParentAlertPatch, now: number, retiredRecipient?: string) {
   const recipients = new Set<string>();
-  if (root.board.status === "completed") return recipients;
+  if (root.sleepingCommander || root.board.status === "completed") return recipients;
   const { rootCommanderId, generation, runId, serverId } = root.board;
   const retired: string[] = [];
   const records = patch.parentAlerts ?? root.parentAlerts ?? [];
@@ -1830,6 +1834,41 @@ export class SwarmDoorbell {
     return this.enqueue(rootId, recipientAgentId, options, true);
   }
 
+  // Use the same lanes as live delivery, but keep the read-only directory local
+  // to this flush. A retry must discover the sleeping commander again.
+  async recoverWorkers(
+    readRootState: () => SwarmDoorbellRoot | null, inspectAgentState: SwarmDoorbellDependencies["inspectAgentState"],
+  ) {
+    const pendingWorkers = () => {
+      const root = readRootState();
+      if (!root?.sleepingCommander || !root.swarmActive || root.board.status !== "active") return [];
+      const keys = new Set(root.criticalAlerts?.map(item => item.deliveryKey));
+      let resync = false;
+      for (const item of root.pendingNotifications ?? []) {
+        if (item.needsResync) resync = true;
+        else keys.add(item.deliveryKey);
+      }
+      const targets: Target[] = [];
+      for (const member of root.members) {
+        const { agentId, workerId } = member;
+        if (!workerId || agentId === root.board.rootCommanderId || member.status === "error" ||
+            root.resumingOwners?.has(agentId) || this.isStopped(agentId)) continue;
+        const key = swarmMemberDeliveryKey(member);
+        if (!resync && !keys.has(key) && !root.deliveryState?.[key]?.inFlightMessageId) continue;
+        const target = targetFor(root, agentId, key);
+        if (!target || target.cursor.pausedReason) continue;
+        // collect resolves compacted ranges, sequence cursors and peer-wake grants.
+        if (target.cursor.inFlightMessageId || collect(target, []).batch) targets.push(target);
+      }
+      return targets;
+    };
+    const source = { readRootState, currentRootState: readRootState, inspectAgentState };
+    const results = await Promise.allSettled(pendingWorkers().map(({ root, member, key }) =>
+      this.serial(root.board.rootCommanderId, member.agentId, lane =>
+        this.deliverNext(lane, { deliveryKey: key }, true, source))));
+    return results.every(item => item.status === "fulfilled") && !pendingWorkers().length;
+  }
+
   private enqueue(rootId: string, agentId: string, options: SwarmDoorbellRingOptions, flush: boolean) {
     // Hooks may arrive before the first directed message has established a lane.
     const stop = this.unscopedStops.get(agentId);
@@ -2305,9 +2344,9 @@ export class SwarmDoorbell {
     }
   }
 
-  private async inspect(agentId: string, missing: "permanent" | "ambiguous" = "permanent") {
+  private async inspect(agentId: string, missing: "permanent" | "ambiguous" = "permanent", source: DeliverySource = this.deps) {
     try {
-      const host = await this.deps.inspectAgentState(agentId);
+      const host = await source.inspectAgentState(agentId);
       if (!host) return missing;
       if (host.id !== undefined && host.id !== agentId) return "ambiguous";
       if (host.archived || host.archivedAt || host.background ||
@@ -2387,23 +2426,24 @@ export class SwarmDoorbell {
     }
   }
 
-  private async deliverNext(lane: Lane, options: SwarmDoorbellRingOptions, flush: boolean) {
+  private async deliverNext(lane: Lane, options: SwarmDoorbellRingOptions, flush: boolean, source: DeliverySource = this.deps) {
     const { rootId, agentId } = lane;
     const changed = options.deliveryKey && lane.key && options.deliveryKey !== lane.key;
     // A new alert, mention or final result can lift a completion-only deadline.
     if (!changed && !flush && !options.turnEnded && lane.timer && lane.timer.at > this.now() &&
         !lane.timer.waitingForCompletion && !(agentId === rootId && lane.awaitingStart)) return;
-    if (agentId !== rootId) await this.deps.refreshCapacity?.(rootId);
-    const snapshot = this.deps.currentRootState ? this.deps.currentRootState(rootId)
-      : await this.deps.withRootLock(rootId, async () => this.deps.readRootState(rootId));
+    if (agentId !== rootId) await source.refreshCapacity?.(rootId);
+    const snapshot = source.currentRootState ? source.currentRootState(rootId)
+      : await this.deps.withRootLock(rootId, async () => source.readRootState(rootId));
     // Reopening re-enters the plugin. Do it outside the Root lock, before
     // inspecting the live queue and rechecking the delivery gates.
     if (snapshot?.swarmActive && snapshot.board.status === "active" && targetFor(snapshot, agentId, options.deliveryKey)?.member.workerId) {
-      await this.deps.restoreWorkerBoard?.(rootId, agentId);
+      await source.restoreWorkerBoard?.(rootId, agentId);
     }
-    const alerts = snapshot?.parentAlerts?.filter(item => item.recipientId === agentId && pendingParentAlert(item));
+    const alerts = snapshot?.sleepingCommander ? undefined :
+      snapshot?.parentAlerts?.filter(item => item.recipientId === agentId && pendingParentAlert(item));
     const missing = alerts?.length && !targetFor(snapshot, agentId);
-    const host = missing ? "permanent" : await this.inspect(agentId);
+    const host = missing ? "permanent" : await this.inspect(agentId, "permanent", source);
     // A missing Lead may still have accepted a send before it closed. Unsent
     // freezes do not require a queue lookup on the retired recipient.
     const receipts = typeof host !== "string" ? new Set(host.queue.items.map(item => item.id))
@@ -2411,18 +2451,18 @@ export class SwarmDoorbell {
         ? await this.receiptIds(agentId) : undefined;
     if (this.disposed || lane.canceled) return;
     const flight = await this.deps.withRootLock(rootId, async () => {
-      let root = await this.deps.readRootState(rootId);
+      let root = await source.readRootState(rootId);
       // A fresh list can retire the prior receipt before preparing another send on this lane.
       const previous = lane.awaitingStart && this.queued.get(lane.awaitingStart);
       if (root && previous && receipts && !receipts.has(previous.messageId)) {
         await this.clearReceipt(root, previous);
         this.forgetQueued(previous);
         this.clear(lane);
-        root = await this.deps.readRootState(rootId);
+        root = await source.readRootState(rootId);
       }
       const target = targetFor(root, agentId, options.deliveryKey);
-      const pending = root?.parentAlerts?.filter(item => item.recipientId === agentId && pendingParentAlert(item) &&
-        !(residentExit(item) && root?.resumingOwners?.has(item.sourceAgentId)));
+      const pending = root?.sleepingCommander ? undefined : root?.parentAlerts?.filter(item =>
+        item.recipientId === agentId && pendingParentAlert(item) && !(residentExit(item) && root?.resumingOwners?.has(item.sourceAgentId)));
       const alert = pending?.find(item => item.status === "queued" || receipts?.has(item.messageId)) ??
         pending?.find(item => root && !peerGateClosed(root, item)) ?? pending?.[0];
       if (root?.board.status === "draining" && (target?.cursor.inFlightMessageId ||
@@ -2469,10 +2509,10 @@ export class SwarmDoorbell {
     let probeUnavailable = false;
     // The disk write can outlast a host transition. Inspect outside the lock,
     // then check local gates synchronously, immediately before invoking send.
-    const fresh = await this.inspect(agentId);
+    const fresh = await this.inspect(agentId, "permanent", source);
     if (this.disposed || lane.canceled) return;
-    const latest = this.deps.currentRootState ? this.deps.currentRootState(rootId)
-      : await this.deps.withRootLock(rootId, async () => this.deps.readRootState(rootId));
+    const latest = source.currentRootState ? source.currentRootState(rootId)
+      : await this.deps.withRootLock(rootId, async () => source.readRootState(rootId));
     if (this.disposed || lane.canceled) return;
     const current = targetFor(latest, agentId, flight.key);
     const revoked = !current || !current.root.swarmActive ||
@@ -2482,6 +2522,7 @@ export class SwarmDoorbell {
     const full = !accepted && !revoked && latest?.canAdmitWake?.(agentId) === false;
     const intercepted = !accepted && (revoked || full || typeof fresh === "string" || isSwarmAgentBusy(fresh) ||
       (agentId === rootId && isSwarmTurnPaused(current?.cursor.pausedReason)) ||
+      (latest?.sleepingCommander && !!current?.cursor.pausedReason) ||
       this.active.has(agentId) || this.isStopped(agentId) || latest?.canWakeAgent?.(agentId) === false);
     const scopes = current && this.deps.withdrawAgentMessage && this.batchTasks(current, flight.batch);
     // A close hook can run inside send. It can mark the ID stale, but withdrawal waits for settlement.
@@ -2496,7 +2537,7 @@ export class SwarmDoorbell {
       } catch (error) {
         failure = failureKind(error);
         if (failure === "ambiguous") {
-          const observed = await this.inspect(agentId);
+          const observed = await this.inspect(agentId, "permanent", source);
           if (observed === "permanent") failure = "permanent";
           else if (typeof observed === "string") probeUnavailable = true;
           else if (observed.queue.items.some(i => i.id === flight.messageId)) failure = undefined;
@@ -2506,7 +2547,7 @@ export class SwarmDoorbell {
     const rejected = failure && this.queued.get(flight.messageId);
     if (rejected) this.forgetQueued(rejected);
     await this.deps.withRootLock(rootId, async () => {
-      const root = await this.deps.readRootState(rootId);
+      const root = await source.readRootState(rootId);
       if (root?.board.status === "draining" && failure &&
           (failure !== "retryable" || snapshot?.board.status !== "draining")) {
         return this.commitDrainingReceipt(root, flight.key, agentId, flight.messageId,
@@ -2530,13 +2571,13 @@ export class SwarmDoorbell {
         if (!accepted) {
           if (lane.canceled || this.isStopped(agentId)) return;
           if (full) {
-            const updated = targetFor(await this.deps.readRootState(rootId), agentId, flight.key);
+            const updated = targetFor(await source.readRootState(rootId), agentId, flight.key);
             if (updated) await this.deferCapacity(lane, updated);
             return;
           }
           return this.deferBusy(lane);
         }
-        const updated = targetFor(await this.deps.readRootState(rootId), agentId, flight.key);
+        const updated = targetFor(await source.readRootState(rootId), agentId, flight.key);
         if (updated) await this.settle(lane, updated, flight.batch, undefined, flight.messageId);
         return;
       }
