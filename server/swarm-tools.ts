@@ -202,7 +202,7 @@ export function createSwarmPlanTool(runtime: SwarmRuntimeService, isReady = () =
   const tool = defineAgentTool({
     name: "team_swarm_plan",
     title: "蜂群批量派发计划",
-    description: `提交 tasks 或 fanout（targets 为范围字符串，模板用 {scope}/{index}），每批 1–${MAX_SWARM_PLAN_BATCH} 项。pool 按角色指定目标工人数，空数组仅追加，单独传 pool 可调容，count=0 缩容，expectedVersion 填 poolVersion。原样重试沿用 operationId。claimScopes 指定按需认领范围。brief 指定运行目标，required 须先 set_brief 等待确认。worktree 可用 existingWorkspaceId。autoDispatch:false 本批手动。服务端直派勿重复创建或订阅，仅执行非空 dispatches。`,
+    description: `提交 tasks 或 fanout（targets 为范围字符串，模板用 {scope}/{index}），每批 1–${MAX_SWARM_PLAN_BATCH} 项。tasks/slots/fanout 可传 candidate（1主模型，2起为花名册候选）。pool 按角色指定目标工人数，空数组仅追加，单独传 pool 可调容，count=0 缩容，expectedVersion 填 poolVersion。原样重试沿用 operationId。claimScopes 指定按需认领范围。brief 指定运行目标，required 须先 set_brief 等待确认。worktree 可用 existingWorkspaceId。autoDispatch:false 本批手动。服务端直派勿重复创建或订阅，仅执行非空 dispatches。`,
     input: swarmPlanInputSchema,
     async execute(input, { agent, paseo, signal }) {
       try {

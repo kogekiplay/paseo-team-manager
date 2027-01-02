@@ -1,7 +1,7 @@
 import { z } from "zod";
 import {
   detectSensitiveSwarmSecret, hasSwarmBatchConflict, isSafeSwarmPublicId, isSafeSwarmPublicText, isSensitiveSwarmIssue,
-  MAX_SWARM_CONTRACT_CHARS, MAX_SWARM_PLAN_BATCH, MAX_SWARM_SNAPSHOT_BYTES,
+  MAX_MEMBER_MODEL_POOL, MAX_SWARM_CONTRACT_CHARS, MAX_SWARM_PLAN_BATCH, MAX_SWARM_SNAPSHOT_BYTES,
   normalizeSwarmClaimPath, normalizeSwarmWritePath, sanitizeSwarmHint, sanitizeSwarmReadableMessage, sanitizeSwarmReadableSummary,
   sanitizeSwarmText, swarmMessageText, swarmUtf8ByteLength, swarmWritePathsConflict,
   validateSwarmTaskDag, validSwarmWorkspaceTargets, type ExpandedSwarmTask,
@@ -131,7 +131,9 @@ export const swarmHandoffFields = {
 };
 // Only new registrations need dispatch-safe IDs. Legacy board records retain their original decoder.
 export const SwarmDispatchIdentifierSchema = id.refine(isSafeSwarmPublicId);
+const candidateIndex = z.int().min(1).max(MAX_MEMBER_MODEL_POOL).optional();
 export const SwarmTaskInputSchema = z.strictObject({
+  candidate: candidateIndex,
   existingWorkspaceId: SwarmDispatchIdentifierSchema.optional(),
   ...taskFields, taskId: SwarmDispatchIdentifierSchema, roleId: SwarmDispatchIdentifierSchema,
   branchName: SwarmDispatchIdentifierSchema.optional(),
@@ -190,6 +192,7 @@ export function isActiveSwarmClaim(claim: SwarmClaim) {
 }
 
 export const SwarmSlotSchema = z.strictObject({
+  candidate: candidateIndex,
   slotId: id, slotAttempt: positive, roleId: id, goal: contractBody.optional(), writePaths: taskFields.writePaths.optional(),
   priority, retries: nonnegative.max(MAX_SWARM_SLOT_AUTO_RETRIES), claimId: id.nullable(), feedback: SwarmFeedbackSchema.optional(),
 });
@@ -203,6 +206,7 @@ export const SwarmParticipationSchema = z.strictObject({
 export type SwarmParticipation = z.infer<typeof SwarmParticipationSchema>;
 
 const poolTaskFields = {
+  candidate: candidateIndex,
   claimMode: SwarmTaskClaimModeSchema.optional(), priority: priority.optional(), enqueueSeq: positive.optional(),
   maxParticipants: participantCount.optional(), settlement: SwarmTaskSettlementSchema.optional(),
   quorum: positive.max(DEFAULT_SWARM_MAX_PARTICIPANTS).optional(),
@@ -982,12 +986,13 @@ export function decideSwarmBrief(board: SwarmBoard, input: z.input<typeof briefD
 export function buildPendingSwarmTask(
   board: SwarmBoard, input: z.output<typeof SwarmTaskInputSchema>, nowMs: number, previous?: SwarmTask, replan = false,
 ): SwarmTask {
-  const { blueprintRefs, decisions, acceptance, forbidden, existingWorkspaceId, ...spec } = input;
+  const { blueprintRefs, decisions, acceptance, forbidden, existingWorkspaceId, candidate = 1, ...spec } = input;
   if (existingWorkspaceId) spec.workspaceId = existingWorkspaceId;
   // Explicit reassign already advanced the attempt. An expired unused dispatch advances here.
   const attempt = previous ? previous.attempt + Number(replan) : 1;
   return {
     ...spec, ownerAgentId: null, attempt, status: "pending", integrationStatus: "none",
+    ...(candidate > 1 && { candidate }),
     version: (previous?.version ?? 0) + 1, createdAtMs: previous?.createdAtMs ?? nowMs,
     previousOwnerAgentIds: previous && replan ? [...previous.previousOwnerAgentIds, null] : previous?.previousOwnerAgentIds ?? [],
     lateProposals: previous?.lateProposals ?? [],

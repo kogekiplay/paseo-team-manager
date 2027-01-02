@@ -15,7 +15,7 @@ import {
 } from "../shared/swarm-capacity.ts";
 import type { SwarmCommitContext } from "../shared/swarm-events.ts";
 import { MAX_SWARM_TASK_PRIORITY, type ResolvedSwarmPoolPolicy } from "../shared/swarm-mode.ts";
-import type { SwarmPoolTarget } from "../shared/swarm-plan.ts";
+import { effectiveSwarmSeatCandidate, type SwarmPoolTarget } from "../shared/swarm-plan.ts";
 import { matchesSwarmRunScope } from "../shared/swarm-scope.ts";
 import { rankSwarmPoolTasks, SWARM_AGING_INTERVAL_MS, type SwarmPoolCandidate } from "../shared/swarm-task-pool.ts";
 import {
@@ -38,6 +38,7 @@ export interface SwarmSchedulerRoot extends Pick<WorkspaceClaimRoot, "workspaceI
 
 export interface SwarmWorkerEvidence {
   actor: SwarmActor;
+  workerCandidate?: number;
   idle: boolean;
   /** An unassigned resident whose only obstacle is a host wait with no active children. */
   blockedWaiting?: boolean;
@@ -52,6 +53,9 @@ export interface SwarmSchedulerHost extends SwarmSchedulerRoot {
   /** Recheck missing models after serving the other roles. Returns the next catalog retry deadline. */
   recoverMissingModels?: () => Promise<number>;
   evidence: ReadonlyMap<string, SwarmWorkerEvidence>;
+  /** Includes workers still provisioning or opening, which have no live evidence yet. */
+  workerCandidates?: ReadonlyMap<string, number>;
+  canProvisionCandidate?(roleId: string, candidate: number): boolean;
   /** All relevant checkouts and aliases, using coordinator physical keys. */
   workspaceIdentities: ReadonlyMap<string, string>;
   taskWorkspaces?: ReadonlyMap<string, string>;
@@ -158,14 +162,19 @@ function canAssign({ board, policy }: SwarmSchedulerRoot) {
   return board.status === "active" && policy.poolEnabled && checkSwarmBriefPlan(board.brief, board).ok;
 }
 
-function waitingReason(board: SwarmBoard, worker: PoolWorker): Waiting {
+function workerCandidate(host: SwarmSchedulerHost, worker: PoolWorker) {
+  return host.evidence.get(worker.workerId)?.workerCandidate ?? host.workerCandidates?.get(worker.workerId) ?? 1;
+}
+
+function waitingReason(board: SwarmBoard, worker: PoolWorker, candidate: number): Waiting {
   let reason: Waiting = "EMPTY";
   for (const task of board.tasks) {
     if (!task.claimMode || task.cancelRequested || task.status === "done" || task.status === "failed") continue;
     const slots = task.slots?.filter(slot => !slot.claimId);
     if (slots ? !slots.length : task.status !== "pending") continue;
     if (reason === "EMPTY") reason = "NO_MATCH";
-    if (slots ? !slots.some(slot => slot.roleId === worker.roleId) : task.roleId !== worker.roleId) continue;
+    if (slots ? !slots.some(slot => slot.roleId === worker.roleId && effectiveSwarmSeatCandidate(task, slot) === candidate)
+      : task.roleId !== worker.roleId || effectiveSwarmSeatCandidate(task) !== candidate) continue;
     if (task.returnedBy === worker.agentId) continue;
     if (task.approvalState !== "approved") {
       if (reason === "NO_MATCH") reason = "WAITING_APPROVAL";
@@ -239,6 +248,15 @@ interface Rotation {
   spent?: boolean;
 }
 
+// Dispatch marks the worker idle when its welcome is queued. During that
+// first turn it can still pull a seat before the next scheduler pass.
+export function pendingSwarmWorkers(board: SwarmBoard, workers: readonly PoolWorker[], agents: SwarmCapacityInput["agents"]) {
+  const running = new Set(agents.filter(agent => agent.status === "running").map(agent => agent.agentId));
+  const participated = new Set(board.tasks.flatMap(task => task.participations?.map(item => item.workerId) ?? []));
+  return workers.filter(worker => isPendingPoolWorker(worker) ||
+    (worker.state === "idle" && worker.agentId && running.has(worker.agentId) && !participated.has(worker.workerId)));
+}
+
 // Assignment already tried every idle worker. A file lock can clear without
 // rotation, so only replace a worker when none can serve the seat once unlocked.
 function planRotation(
@@ -254,13 +272,22 @@ function planRotation(
     if (nowMs - worker.idleSinceMs! >= policy.idleRetireMs) return { rotation: { worker, spent: true }, deadline };
     capped.add(worker);
   }
-  const pending = host.workerPool.workers.filter(worker => isPendingPoolWorker(worker));
+  const pending = pendingSwarmWorkers(board, host.workerPool.workers, host.capacityInput.agents);
+  const residents = new Map<string, number>();
+  for (const worker of host.workerPool.workers) {
+    if (worker.state === "retired" || worker.state === "retiring") continue;
+    residents.set(worker.roleId, (residents.get(worker.roleId) ?? 0) + 1);
+  }
   for (const candidate of ready) {
     const { task, roleId, parentAgentId } = candidate;
+    const needed = effectiveSwarmSeatCandidate(task, candidate.slot);
+    if (host.canProvisionCandidate?.(roleId, needed) === false) continue;
+    const sameCandidate = (worker: PoolWorker) => workerCandidate(host, worker) === needed;
     const matches = (worker: PoolWorker) => worker.roleId === roleId && worker.parentAgentId === parentAgentId
       && host.evidence.get(worker.workerId)?.verifiedTaskIds.has(task.taskId);
-    const matching = idle.filter(matches);
-    if (!matching.length && !blockedWaiting.length) continue;
+    const verified = idle.filter(matches);
+    if (!verified.length && !blockedWaiting.length) continue;
+    const matching = verified.filter(sameCandidate);
     const submissions = currentSwarmSubmissions(task);
     const excludedFromCandidate = (worker: PoolWorker) => task.returnedBy === worker.agentId ||
       task.participations?.some(p => p.status === "revoked" && p.slotId === candidate.slot?.slotId &&
@@ -273,14 +300,19 @@ function planRotation(
       // An unresolved checkout may still belong to an eligible worker.
       continue;
     }
-    if (pending.some(worker => worker.roleId === roleId && worker.parentAgentId === parentAgentId)) continue;
+    if (pending.some(worker => worker.roleId === roleId && worker.parentAgentId === parentAgentId && sameCandidate(worker))) continue;
     const fits = fitsSwarmCapacity(capacity, roleId, 0);
+    const desired = host.workerPool.desiredByRole[roleId] ?? 0;
+    if (fits && desired > 0 && (residents.get(roleId) ?? 0) >= desired) {
+      const excess = verified.find(worker => !sameCandidate(worker));
+      if (excess) return { rotation: { worker: excess, candidate, spent: capped.has(excess) }, deadline };
+    }
     const replaceable = fits ? matching : matching.filter(worker => capped.has(worker));
     const worker = replaceable.find(excludedFromCandidate) ?? replaceable[0];
     if (worker) return { rotation: { worker, candidate, spent: capped.has(worker) }, deadline };
-    if (!blockedWaiting.length || pending.some(worker => worker.roleId === roleId)) continue;
+    if (!blockedWaiting.length || pending.some(worker => worker.roleId === roleId && sameCandidate(worker))) continue;
     for (const { worker: resident, sinceMs } of blockedWaiting) {
-      if (!matches(resident)) continue;
+      if (!matches(resident) || !sameCandidate(resident)) continue;
       const due = sinceMs + STUCK_WAITING_ROTATE_GRACE_MS;
       if (nowMs < due) deadline = Math.min(deadline, due);
       else if (fits) return { rotation: { worker: resident, candidate, spent: false }, deadline };
@@ -323,6 +355,7 @@ function prepare(
   const context: SwarmAssignmentContext = {
     ...workerWorkspace(host, worker), workerEpoch, policy, caseInsensitive: host.caseInsensitive,
     ...locked,
+    workerCandidate: workerCandidate(host, worker),
     preferredTaskId: proof.preferredTaskId,
     requiresVerification: task => !proof.verifiedTaskIds.has(task.taskId)
       || !sameTarget(target?.task ?? host.board.tasks.find(t => t.taskId === task.taskId), task),
@@ -359,9 +392,11 @@ function prepare(
   }, context);
   if (result.ok) return { ...result, status: "CLAIMED" };
   if (target || result.code !== "NO_READY_TASK") return result;
-  const reason = waitingReason(board, worker);
+  const candidate = workerCandidate(host, worker);
+  const reason = waitingReason(board, worker, candidate);
   if (reason === "WAITING_RESOURCE") {
-    const ready = rankSwarmPoolTasks(board, nowMs, worker.roleId).filter(({ task }) => task.returnedBy !== worker.agentId);
+    const ready = rankSwarmPoolTasks(board, nowMs, worker.roleId).filter(({ task, slot }) =>
+      task.returnedBy !== worker.agentId && effectiveSwarmSeatCandidate(task, slot) === candidate);
     // Missing host verification is transient. A durable wait would mask a later grant on retry.
     if (ready.length && ready.every(({ task }) => !proof.verifiedTaskIds.has(task.taskId))) {
       return failure("VERIFICATION_REQUIRED");
@@ -562,6 +597,7 @@ export class SwarmPoolScheduler {
       const target = { ...candidate, task, slot };
       for (const worker of idle) {
         if ((slot?.roleId ?? task.roleId) !== worker.roleId) continue;
+        if (workerCandidate(host, worker) !== effectiveSwarmSeatCandidate(task, slot)) continue;
         const proof = host.evidence.get(worker.workerId)!;
         if ((proof.preferredTaskId === task.taskId) !== preferredOnly) continue;
         const workerEpoch = host.workerEpochs.get(worker.workerId);

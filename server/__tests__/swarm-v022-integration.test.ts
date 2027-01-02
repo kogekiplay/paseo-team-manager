@@ -2769,6 +2769,38 @@ test("only the commander sees outstanding approvals and shrinking clears the set
   assert.ok(!("pendingAuthorizations" in await read(f.root)));
 });
 
+test("approval keeps the queued candidate through catalog loss and recovery", async t => {
+  const f = await fixture(t);
+  const settings: TeamSettingsValues = f.settings;
+  const member = settings.presets[0].members.find(item => item.roleId === roleId)!;
+  member.additionalModels = [{ provider: "codex", model: "alternate", modeId: "", thinkingOptionId: "", features: {} }];
+  const alternate = { id: "alternate", label: "Alternate", isDefault: false, thinkingOptions: [] };
+  f.catalog.models.push(alternate);
+  const controls = t.mock.method(f.paseo.providers, "listControls", async () => { throw new Error("offline"); });
+  await f.plan({ operationId: "wait", tasks: [{ ...task("review"), candidate: 2 }], pool: pool(1) });
+  controls.mock.restore();
+  const job = f.state().workerDispatchJobs![0];
+  assert.partialDeepStrictEqual(job, { phase: "awaiting_authorization", model: "alternate" });
+  const approve = () => f.runtime.decideSwarmPool(f.paseo, f.root, {
+    ...scope, decision: "approve_authorization", authorizationId: job.workerId,
+    operationId: "approve", expectedVersion: f.state().workerPool!.poolVersion,
+  });
+  f.catalog.models.pop();
+  assert.equal((await approve()).code, "UNRESOLVED_MODEL");
+  assert.deepEqual(f.state().workerDispatchJobs![0], job);
+  assert.equal(f.rows.size, 1);
+  const candidates = member.additionalModels;
+  member.additionalModels = [];
+  assert.equal((await approve()).code, "UNRESOLVED_MODEL");
+  assert.deepEqual(f.state().workerDispatchJobs![0], job);
+  member.additionalModels = candidates;
+  f.catalog.models.push(alternate);
+  success(await approve());
+  assert.partialDeepStrictEqual(f.state().workerDispatchJobs![0], { phase: "queued", model: "alternate" });
+  assert.equal(f.agent().model, "alternate");
+  assert.equal((await f.pull()).taskId, "review");
+});
+
 test("approval after reload uses the latest preset and model exactly once", async t => {
   const f = await fixture(t);
   await f.plan({ operationId: "enqueue", pool: [], tasks: [task("review")] });

@@ -70,9 +70,9 @@ export function rankSwarmPoolTasks(board: SwarmBoard, nowMs: number, roleId?: st
 function makeTask(board: SwarmBoard, spec: ExpandedSwarmTask, input: Batch["tasks"][number],
   nowMs: number, enqueueSeq: number, policy: Policy): SwarmTask | undefined {
   const { priority = DEFAULT_SWARM_TASK_PRIORITY, claimMode = "exclusive",
-    maxParticipants, slots, settlement, quorum, ...fields } = spec;
+    maxParticipants, slots, settlement, quorum, candidate, ...fields } = spec;
   const parsed = SwarmTaskInputSchema.safeParse({
-    ...fields, workspaceId: input.workspaceId, parentTaskId: input.parentTaskId,
+    ...fields, ...(claimMode === "exclusive" && { candidate }), workspaceId: input.workspaceId, parentTaskId: input.parentTaskId,
   });
   if (!parsed.success || (spec.existingWorkspaceId && input.workspaceId && input.workspaceId !== spec.existingWorkspaceId)) return;
   const task: SwarmTask = {
@@ -87,8 +87,10 @@ function makeTask(board: SwarmBoard, spec: ExpandedSwarmTask, input: Batch["task
     if (quorum !== undefined) task.quorum = quorum;
     task.slots = Array.from({ length: count }, (_, index) => {
       const slot = slots?.[index];
+      const slotCandidate = slot?.candidate ?? candidate ?? 1;
       return {
         slotId: "slot-" + (index + 1), slotAttempt: 1, roleId: slot?.roleId ?? task.roleId, retries: 0,
+        ...(slotCandidate > 1 && { candidate: slotCandidate }),
         priority, claimId: null, ...(slot?.goal && { goal: slot.goal }),
         ...(slot?.writePaths && { writePaths: [...slot.writePaths] }),
       };
@@ -136,7 +138,10 @@ function admittedBatch(board: SwarmBoard, data: Batch, policy: Policy, posting?:
   if (board.tasks.length + data.tasks.length > MAX_SWARM_TASKS) return { ok: false, code: "TASK_LIMIT_EXCEEDED" } as const;
   let expanded: ExpandedSwarmTask[];
   try {
-    expanded = expandSwarmPlanInput({ tasks: data.tasks.map(spec => ({ ...spec, baseRef: spec.baseRef ?? spec.baseBranch })) });
+    expanded = expandSwarmPlanInput({ tasks: data.tasks.map(spec => ({
+      ...spec, baseRef: spec.baseRef ?? spec.baseBranch,
+      candidate: spec.candidate ?? (split?.roleId === spec.roleId ? split.candidate : undefined),
+    })) });
   } catch {
     return { ok: false, code: "INVALID_TRANSITION", hint: "请核对 tasks 内任务是否重复，并检查写入范围和协作配置。" } as const;
   }

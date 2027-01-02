@@ -48,6 +48,7 @@ class Harness {
   board: SwarmBoard = success(createSwarmBoard({ ...scope, nowMs: 1 })).board;
   pool: SwarmWorkerPool;
   epochs = new Map<string, number>();
+  workerCandidates = new Map<string, number>();
   identities = new Map([["main", "physical"]]);
   policy = resolveSwarmPoolPolicy();
   authorizationVersion = "v1";
@@ -128,7 +129,7 @@ class Harness {
 
   host(): SwarmSchedulerHost {
     return {
-      ...this.root(), workspaceIdentities: new Map(this.identities),
+      ...this.root(), workspaceIdentities: new Map(this.identities), workerCandidates: this.workerCandidates,
       evidence: new Map(this.pool.workers.map((w, i) => [w.workerId, {
         actor: this.request(i, "read").actor, idle: w.state === "idle" && !this.blockedWaiting.has(w.workerId),
         blockedWaiting: this.blockedWaiting.has(w.workerId), verifiedWorktree: this.verifiedWorktree,
@@ -274,6 +275,36 @@ for (const cap of [8, 15, 20]) {
     }
     assert.ok(h.board.tasks.every(t => t.status === "done"));
     assert.equal(new Set(h.sent.map(c => c.taskId)).size, 20);
+    assert.deepEqual(h.errors, []);
+    scheduler.dispose();
+  });
+}
+
+test("candidate matching covers scheduling, explicit pulls and atomic done-next", async () => {
+  const h = new Harness(2);
+  h.workerCandidates.set("worker-0", 2);
+  const scheduler = h.scheduler();
+  h.enqueue(task("first"), task("second", { candidate: 2 }), task("third"));
+  await scheduler.schedule("root");
+  assert.deepEqual(h.sent.map(c => [c.taskId, c.workerId]), [["first", "worker-1"], ["second", "worker-0"]]);
+  assert.equal(success(await scheduler.doneAndClaimNext("root", h.done(h.sent[1]))).claim, null);
+  assert.equal(success(await scheduler.claimNextForWorker("root", h.request(0, "pull"))).status, "NO_MATCH");
+  assert.equal(success(await scheduler.doneAndClaimNext("root", h.done(h.sent[0]))).claim?.taskId, "third");
+  assert.deepEqual(h.errors, []);
+  scheduler.dispose();
+});
+
+for (const state of ["opening", "provisioning"] as const) {
+  test("a candidate already " + state + " prevents rotation only for its own seat", async () => {
+    const h = new Harness(2);
+    h.pool.workers[1] = { ...worker(1), state, idleSinceMs: null };
+    h.workerCandidates.set("worker-1", 2);
+    h.enqueue(task("joint", { claimMode: "collaborative", slots: [{ candidate: 2 }, { candidate: 3 }] }));
+    const replacements: (SwarmRotationSeat | undefined)[] = [];
+    const scheduler = h.scheduler({ onScaleUp(_key, _targets, replacement) { replacements.push(replacement); } });
+    await scheduler.schedule("root");
+    assert.deepEqual(h.pool.workers.map(w => w.state), ["retired", state]);
+    assert.deepEqual(replacements.map(seat => seat?.slotId), ["slot-2"]);
     assert.deepEqual(h.errors, []);
     scheduler.dispose();
   });

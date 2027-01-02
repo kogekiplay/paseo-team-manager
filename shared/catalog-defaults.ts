@@ -508,7 +508,7 @@ export function hasConcreteProviderModel(spec: Pick<ResolvedModelSpec, "provider
   return model.toLowerCase() !== AUTO_PROVIDER || modelVerified === true;
 }
 
-function isCatalogModelVerified(spec: ResolvedModelSpec | undefined, providers: readonly ProviderCatalogEntry[]): boolean {
+export function isCatalogModelVerified(spec: ResolvedModelSpec | undefined, providers: readonly ProviderCatalogEntry[]): boolean {
   if (!spec) return false;
   const provider = canonicalProvider(spec.provider);
   return providers.some(entry => isReady(entry) && canonicalProvider(entry.provider) === provider &&

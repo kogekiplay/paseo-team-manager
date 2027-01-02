@@ -1249,7 +1249,7 @@ test("MCP inputs and shared contracts keep Unicode and control checks out of JSO
     ["team_rename_session", [190, 190], [195, 195]],
     ["team_desktop_qa_lock", [15944, 15944], [15949, 15949]],
     ["team_swarm_board", [3826, 3826], [3831, 3831]],
-    ["team_swarm_plan", [3994, 3994], [3999, 3999]],
+    ["team_swarm_plan", [4084, 4084], [4089, 4089]],
   ]);
   for (const [name, schema] of Object.entries({ ...contracts, BusinessProgressRecordSchema, SwarmReservationTicketSchema })) {
     if (schema instanceof z.ZodType) check(name, schema);
@@ -1392,6 +1392,7 @@ test("desktop QA and Swarm preserve native Zod regex messages and issues in zhCN
 test("flat strict JSON schemas expose all fields directly without references or unbounded task batches", async t => {
   const { boardTool, planTool } = await setup(t);
   assert.equal(planTool.name, "team_swarm_plan");
+  assert.match(planTool.description, /tasks\/slots\/fanout 可传 candidate.*1主模型.*2起为花名册候选/);
   assert.equal(boardTool.name, "team_swarm_board");
   for (const tool of [boardTool, planTool]) {
     assert.equal(tool.input, tool.inputSchema);
@@ -1406,9 +1407,11 @@ test("flat strict JSON schemas expose all fields directly without references or 
     t.diagnostic(tool.name + " " + Buffer.byteLength(text) + " bytes");
   }
   const fields = z.toJSONSchema(planTool.inputSchema).properties;
+  const candidate = { type: "number" };
   assert.partialDeepStrictEqual(fields, {
-    tasks: { type: "array", maxItems: 32, items: { type: "object", additionalProperties: false } },
-    fanout: { type: "object", additionalProperties: false },
+    tasks: { type: "array", maxItems: 32, items: { type: "object", additionalProperties: false,
+      properties: { candidate, slots: { items: { properties: { candidate } } } } } },
+    fanout: { type: "object", additionalProperties: false, properties: { candidate } },
   });
 });
 

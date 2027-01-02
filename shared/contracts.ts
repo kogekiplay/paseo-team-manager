@@ -230,7 +230,7 @@ const runTarget = { runId: mcpId.optional(), generation: z.int().positive().opti
 const planAndBoardFields = { ...runTarget, ...SwarmBriefFieldsSchema.partial().shape };
 export const swarmPlanExtensionFields = { ...planAndBoardFields, autoDispatch: z.boolean().optional() };
 // Expand only into the tasks[] object. The fanout shape shares all other plan fields.
-export const swarmPlanTaskExtensionFields = { existingWorkspaceId: mcpId.optional() };
+export const swarmPlanTaskExtensionFields = { existingWorkspaceId: SwarmPlanTaskSchema.shape.existingWorkspaceId };
 export const swarmBoardExtensionFields = {
   ...planAndBoardFields, paths: SwarmClaimPathsInputSchema.optional(), feedback: SwarmFeedbackSchema.optional(),
   toTaskId: mcpId.optional(),
@@ -264,7 +264,7 @@ export const swarmPlanV022ExtensionFields = {
   ...swarmPlanExtensionFields, pool: SwarmPlanRequestSchema.shape.pool, expectedVersion: SwarmPlanRequestSchema.shape.expectedVersion,
 };
 export const swarmPlanTaskV022ExtensionFields = {
-  ...swarmPlanTaskExtensionFields, priority: planTask.priority, claimMode: planTask.claimMode,
+  ...swarmPlanTaskExtensionFields, candidate: planTask.candidate, priority: planTask.priority, claimMode: planTask.claimMode,
   maxParticipants: planTask.maxParticipants, quorum: planTask.quorum, settlement: planTask.settlement, slots: planTask.slots,
 };
 export const swarmPlanV022InputSchema = SwarmPlanRequestSchema;

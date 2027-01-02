@@ -1,17 +1,19 @@
 import { z } from "zod";
-import { hasConcreteProviderModel, type ResolvedTeamMember } from "./catalog-defaults.ts";
+import { hasConcreteProviderModel, isCatalogModelVerified, resolveMemberModelId, type ResolvedTeamMember } from "./catalog-defaults.ts";
+import type { ProviderCatalogEntry } from "./contracts.ts";
 import { buildMemberCreateAgentParams, resolveFreefallRoleTier } from "./prompt-builder.ts";
 import { LABEL_KEYS, MAX_MEMBER_CONCURRENCY, TeamMemberSchema } from "./settings.ts";
 import { refineSwarmId } from "./swarm-capacity.ts";
 import {
   DEFAULT_SWARM_MAX_PARTICIPANTS, MAX_SWARM_PLAN_BATCH, MAX_SWARM_TASK_PRIORITY, MIN_SWARM_TASK_PRIORITY,
-  SwarmTaskClaimModeSchema, SwarmTaskSettlementSchema,
+  isProviderIncludedInSwarm, SwarmTaskClaimModeSchema, SwarmTaskSettlementSchema, type ResolvedSwarmModeState,
 } from "./swarm-mode.ts";
 import { SWARM_LABEL_KEYS } from "./swarm-scope.ts";
 
 export { DEFAULT_LEAD_MAX_HELPERS, MAX_SWARM_PLAN_BATCH } from "./swarm-mode.ts";
 export const MAX_SWARM_SNAPSHOT_BYTES = 2 * 1024 * 1024;
 export const MAX_SWARM_CONTRACT_CHARS = 4096;
+export const MAX_MEMBER_MODEL_POOL = 6;
 const MAX_BRANCH_CHARS = 256;
 const MAX_PLAN_WRITE_PATHS = 64;
 export const SWARM_HANDOFF_MAX_CHARS = 1500;
@@ -325,8 +327,16 @@ const planWritePath = z.codec(planLabel(1024), z.string(), {
   encode: path => path,
 });
 
+// The plan tool has a 4 KiB wire budget. Keep the bounds in the runtime decoder.
+const planCandidate = z.number().superRefine((value, ctx) => {
+  if (!Number.isInteger(value) || value < 1 || value > MAX_MEMBER_MODEL_POOL) {
+    ctx.addIssue({ code: "custom", message: `candidate 必须是 1–${MAX_MEMBER_MODEL_POOL} 的整数。` });
+  }
+}).optional();
+
 export const SwarmCollaborativeSlotInputSchema = z.strictObject({
   roleId: planRole.optional(),
+  candidate: planCandidate,
   goal: planGoal.optional(),
   writePaths: z.array(planWritePath).max(MAX_PLAN_WRITE_PATHS).optional(),
 });
@@ -343,6 +353,7 @@ const taskOptions = z.object({
 type TaskOptions = z.infer<typeof taskOptions>;
 
 export interface SwarmPlanTaskSpec extends Omit<TaskOptions, "slots"> {
+  candidate?: number;
   slots?: readonly (Omit<SwarmCollaborativeSlotInput, "writePaths"> & { writePaths?: readonly string[] })[];
   taskId?: string;
   roleId: string;
@@ -397,7 +408,7 @@ export type SwarmPlanInput = SwarmPlanExtensions & (
   | { pool: readonly SwarmPoolTarget[]; tasks?: never; fanout?: never }
 );
 
-type OptionalTaskFields = "baseRef" | "branchName" | "claimScopes" | "existingWorkspaceId" | keyof TaskOptions;
+type OptionalTaskFields = "candidate" | "baseRef" | "branchName" | "claimScopes" | "existingWorkspaceId" | keyof TaskOptions;
 export type ExpandedSwarmTask = Required<Omit<SwarmPlanTaskSpec, OptionalTaskFields>>
   & Pick<SwarmPlanTaskSpec, OptionalTaskFields>;
 
@@ -449,6 +460,7 @@ export const swarmContractKeyInput = planId.refine(isSafeSwarmPublicId, {
 });
 const commonPlanFields = {
   roleId: planRole,
+  candidate: planCandidate,
   parentTaskId: planId.optional(),
   isolation: z.enum(["inherit", "worktree"]).optional(),
   branchName: planId.optional(),
@@ -639,8 +651,15 @@ function stableHash(content: string) {
 }
 
 // Stable across retries and batch reordering. Collisions are rejected like explicit duplicate IDs.
-function defaultTaskId(roleId: string, title: string, goal: string, paths: string[], resources: string[], scopes?: string[]) {
-  const content = JSON.stringify([roleId, title, goal, paths, resources, ...(scopes ? [scopes] : [])]);
+function defaultTaskId(roleId: string, title: string, goal: string, paths: string[], resources: string[],
+  scopes?: string[], candidate = 1, slots?: SwarmPlanTaskSpec["slots"]) {
+  const identity: (string | string[] | number | number[])[] = [roleId, title, goal, paths, resources];
+  if (scopes) identity.push(scopes);
+  if (candidate > 1) identity.push(candidate);
+  if (slots?.some(slot => (slot.candidate ?? candidate) !== candidate)) {
+    identity.push(slots.map(slot => slot.candidate ?? candidate));
+  }
+  const content = JSON.stringify(identity);
   return `${roleId}-${stableHash(content)}`;
 }
 
@@ -678,6 +697,7 @@ export function expandSwarmPlanInput(input: SwarmPlanInput): ExpandedSwarmTask[]
   const ids = new Set<string>();
   return Array.from(tasks, (spec: SwarmPlanTaskSpec) => {
     const options = taskOptions.parse(spec);
+    const candidate = planCandidate.parse(spec.candidate);
     const message = collaborationError(spec);
     if (message) throw new TypeError(message);
     const roleId = TeamMemberSchema.shape.roleId.parse(spec.roleId);
@@ -688,7 +708,7 @@ export function expandSwarmPlanInput(input: SwarmPlanInput): ExpandedSwarmTask[]
       ? undefined : normalizeSwarmClaimScopes(spec.claimScopes);
     const resources = list(spec.resources, "resources");
     const taskId = spec.taskId === undefined
-      ? defaultTaskId(roleId, title, goal, writePaths, resources, claimScopes)
+      ? defaultTaskId(roleId, title, goal, writePaths, resources, claimScopes, candidate, options.slots)
       : markerId(spec.taskId, "taskId");
     if (ids.has(taskId)) throw new TypeError(`Duplicate taskId: ${taskId}`);
     ids.add(taskId);
@@ -697,6 +717,7 @@ export function expandSwarmPlanInput(input: SwarmPlanInput): ExpandedSwarmTask[]
     if (typeof allowLeadSpawn !== "boolean") throw new TypeError("allowLeadSpawn must be boolean");
     return {
       taskId, roleId, title, goal: goalPrefix + goal, writePaths, resources, isolation, allowLeadSpawn,
+      ...(candidate !== undefined && { candidate }),
       ...options,
       ...(spec.existingWorkspaceId && { existingWorkspaceId: spec.existingWorkspaceId.trim() }),
       ...(claimScopes && { claimScopes }),
@@ -1070,6 +1091,48 @@ function checkSwarmDispatchMember(resolvedMember: SwarmNativeDispatchInput["reso
 
 export function isSwarmMemberDispatchable(resolvedMember: ResolvedTeamMember | null | undefined): boolean {
   return checkSwarmDispatchMember(resolvedMember).ok;
+}
+
+export function effectiveSwarmSeatCandidate(task: { candidate?: number }, slot?: { candidate?: number }): number {
+  return (slot ? slot.candidate : task.candidate) ?? 1;
+}
+
+type CandidateScope = Pick<ResolvedSwarmModeState, "active" | "providers">;
+
+export function resolveSwarmCandidate(
+  resolved: ResolvedTeamMember, candidate = 1, providers: readonly ProviderCatalogEntry[], swarmMode: CandidateScope,
+) {
+  if (!Number.isInteger(candidate) || candidate < 1 || candidate > MAX_MEMBER_MODEL_POOL) {
+    return { ok: false, code: "INVALID_INPUT" } as const;
+  }
+  const spec = resolved.resolvedPool[candidate - 1];
+  // The roster numbers the resolved pool. A missing configured entry can explain
+  // a shorter pool, but must never be used as a launch target.
+  const configured = candidate === 1 ? resolved.configured : resolved.configured.additionalModels?.[candidate - 2];
+  if (!spec && !configured) return { ok: false, code: "INVALID_INPUT" } as const;
+  if (!isSwarmMemberDispatchable(resolved)) return { ok: false, code: "UNRESOLVED_MODEL" } as const;
+  if (swarmMode.active && !isProviderIncludedInSwarm(spec?.provider ?? configured?.provider, swarmMode)) {
+    return { ok: false, code: "PROVIDER_SCOPE" } as const;
+  }
+  if (!spec) return { ok: false, code: "UNRESOLVED_MODEL" } as const;
+  // Older hosts can dispatch the configured primary without publishing a model catalog.
+  if (candidate === 1) return { ok: true, resolved, spec } as const;
+  if (!isCatalogModelVerified(spec, providers)) return { ok: false, code: "UNRESOLVED_MODEL" } as const;
+  const selected = {
+    ...resolved, member: { ...resolved.member, ...spec }, catalogVerifiedModel: true, catalogVerifiedProvider: spec.provider,
+  };
+  if (!isSwarmMemberDispatchable(selected)) return { ok: false, code: "UNRESOLVED_MODEL" } as const;
+  return { ok: true, resolved: selected, spec } as const;
+}
+
+export function findResolvedPoolCandidateIndex(
+  resolved: ResolvedTeamMember, provider: string, model: string,
+  providers: readonly ProviderCatalogEntry[], swarmMode: CandidateScope,
+): number | null {
+  const canonical = resolveMemberModelId(resolved, provider, model);
+  const index = resolved.resolvedPool.findIndex(spec => spec.provider === provider && spec.model === canonical);
+  if (index < 0 || !resolveSwarmCandidate(resolved, index + 1, providers, swarmMode).ok) return null;
+  return index + 1;
 }
 
 export function buildSwarmNativeDispatchSpec(input: SwarmNativeDispatchInput) {

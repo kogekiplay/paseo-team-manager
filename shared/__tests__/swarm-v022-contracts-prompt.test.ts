@@ -40,7 +40,7 @@ for (const [name, schema] of Object.entries({
           assert.equal(draft.additionalProperties, false);
           assert.equal(draft.anyOf, undefined);
           assert.equal(draft.oneOf, undefined);
-          assert.doesNotMatch(json, /\$ref|\$defs|\\[pP]\{/);
+          assert.doesNotMatch(json, /\$ref|\$defs|\\[pP]\{|\\u[\da-fA-F]{4}/);
         }
       }
     });
@@ -59,7 +59,7 @@ test("v0.22 extensions retain the old shapes and use the same fields as the asse
   for (const [old, current, added] of [
     [swarmPlanExtensionFields, swarmPlanV022ExtensionFields, ["pool", "expectedVersion"]],
     [swarmPlanTaskExtensionFields, swarmPlanTaskV022ExtensionFields,
-      ["priority", "claimMode", "maxParticipants", "quorum", "settlement", "slots"]],
+      ["candidate", "priority", "claimMode", "maxParticipants", "quorum", "settlement", "slots"]],
     [swarmBoardExtensionFields, swarmBoardV022ExtensionFields, ["claimId", "priority", "next", "tasks"]],
   ] as const) {
     assert.deepEqual(Object.keys(current), [...Object.keys(old), ...added]);
@@ -77,6 +77,19 @@ test("v0.22 extensions retain the old shapes and use the same fields as the asse
   ]);
   assert.ok(swarmPlanV022InputSchema.safeParse({ ...write, pool }).success);
   assert.ok(swarmPlanV022InputSchema.safeParse({ ...write, tasks: [task], pool: [] }).success);
+});
+
+test("candidate is a one-based integer on tasks, slots and fanout", () => {
+  for (const candidate of [1, 2, 6, 0, -1, 7, 1.25, "2", null, true, NaN, Infinity]) {
+    const valid = candidate === 1 || candidate === 2 || candidate === 6;
+    for (const input of [
+      { tasks: [{ ...task, candidate }] },
+      { tasks: [{ ...task, claimMode: "collaborative", slots: [{}, { candidate }] }] },
+      { fanout: { roleId: task.roleId, titlePrefix: "Test", goalTemplate: "{scope}", count: 1, targets: ["a"], candidate } },
+    ]) {
+      assert.equal(swarmPlanV022InputSchema.safeParse({ ...write, ...input }).success, valid, JSON.stringify(input));
+    }
+  }
 });
 
 test("worker posts retain strict path, dependency, role and sensitive-text checks", () => {

@@ -132,6 +132,8 @@ test("Commander describes the active pool, isolation and configured participatio
   const pooled = prompt({});
   assert.match(pooled, /team_swarm_plan.*pool按角色设工人数.*工人自动续领.*claimMode=collaborative.*2–8人.*只读.*独立worktree/);
   assert.match(pooled, /dependsOn串起实现→复核\/测试流水线.*跨模块约定发黑板contract/);
+  assert.match(pooled, /异构会诊.*tasks\/slots\/fanout传candidate.*1主模型.*2起为花名册候选.*勿借autoDispatch:false切模型/);
+  assert.doesNotMatch(prompt({ poolEnabled: false }), /传candidate/);
   assert.match(pooled, /工人直接对端协作.*勿要求「做完回我」替代黑板流转.*多视角审查\/会诊设claimMode=collaborative/);
   assert.match(prompt({ dispatchStyle: "aggressive" }), /冲突排队.*并行写用worktree/);
   assert.match(prompt({ maxParticipants: 2 }), /限2人/);

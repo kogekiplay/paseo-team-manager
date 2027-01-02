@@ -12,7 +12,8 @@ import {
   resolveSwarmPoolPolicy, type ResolvedSwarmPoolPolicy,
 } from "./swarm-mode.ts";
 import {
-  hasSwarmBatchConflict, rejectSensitiveSwarmText, sanitizeSwarmReadableMessage, swarmWritePathsConflict, type SwarmConflictTask,
+  effectiveSwarmSeatCandidate, hasSwarmBatchConflict, rejectSensitiveSwarmText, sanitizeSwarmReadableMessage,
+  swarmWritePathsConflict, type SwarmConflictTask,
 } from "./swarm-plan.ts";
 import { matchesSwarmRunScope } from "./swarm-scope.ts";
 import { managedPoolTask, propagateSwarmFailure, rankSwarmPoolTasks, type SwarmPoolCandidate } from "./swarm-task-pool.ts";
@@ -59,6 +60,7 @@ const sendBackInput = z.strictObject({
 // the same coordinator lock as the board write. They are never worker arguments.
 export interface SwarmAssignmentContext extends Omit<SwarmClaimContext, "workspaceId"> {
   worker: PoolWorker;
+  workerCandidate?: number;
   workerEpoch: number;
   policy?: ResolvedSwarmPoolPolicy;
   verifiedWorktree?: boolean;
@@ -121,7 +123,8 @@ function locked(board: SwarmBoard, { task, slot }: SwarmPoolCandidate, context: 
 function eligibility(board: SwarmBoard, candidate: SwarmPoolCandidate, context: SwarmAssignmentContext): SwarmBoardError | undefined {
   const { worker } = context;
   const { task, slot } = candidate;
-  if ((slot?.roleId ?? task.roleId) !== worker.roleId) return { ok: false, code: "ROLE_MISMATCH" };
+  if ((slot?.roleId ?? task.roleId) !== worker.roleId ||
+      (context.workerCandidate ?? 1) !== effectiveSwarmSeatCandidate(task, slot)) return { ok: false, code: "ROLE_MISMATCH" };
   const parent = task.parentTaskId && board.tasks.find(t => t.taskId === task.parentTaskId);
   if (parent ? !parent.allowLeadSpawn || parent.parentTaskId || parent.cancelRequested ||
       parent.ownerAgentId !== worker.parentAgentId || parent.status === "failed" || parent.status === "done"
