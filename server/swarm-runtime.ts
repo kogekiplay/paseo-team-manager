@@ -5326,14 +5326,13 @@ export class SwarmRuntimeService {
       activeTurnAgentIds: bell?.getActiveTurnAgentIds(rootCommanderId) ?? new Set<string>(),
       desktopLockAgentIds: this.options.getDesktopProtectedAgentIds?.(),
     };
-    // Use cached waits to rule out idle seats. Owners and the Commander still
-    // get a fresh status and queue check before deciding on a reminder.
+    // Cached waits rule out idle seats. Background commands can end between
+    // turns, so check their current state with inspectAgent when Stall is due.
     const forecast = evaluateSwarmStall({
       ...input, busyCapacity: busyCapacity(), pendingWakeupAgentIds: new Set(),
       members: directory.members.map(member => {
         const live = member.workerId && !member.claimId ? view.context.agentsById.get(member.agentId) : undefined;
-        return { ...member, status: "idle", waitingOn: live?.waitingOn, backgroundWork: live?.snapshot.backgroundWork,
-          queue: { held: false, items: [] } };
+        return { ...member, status: "idle", waitingOn: live?.waitingOn, queue: { held: false, items: [] } };
       }),
     });
     if (forecast.triggerScheduler) {

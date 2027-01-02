@@ -2462,6 +2462,32 @@ test("late turn.after cannot pause a resident's next claim and zero desired drai
   assert.equal(f.state().board.tasks[2].status, "pending");
 });
 
+test("Watchdog refreshes stale resident background work before reminding the Commander about another role", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const f = await fixture(t);
+  await f.plan({ operationId: "start", pool: pool(1), tasks: [{ ...task("review"), roleId: "reviewer", priority: 9 }] });
+  const agent = Object.assign(f.agent(), { status: "idle", backgroundWork: { count: 1, runningCount: 1 } });
+  success(await f.board({ action: "read" }));
+  await f.runtime["scheduler"](f.paseo, scope.serverId).flush(rootKey);
+  await f.runtime.flush();
+  assert.equal(f.worker().assignment, null);
+  const cached = f.runtime["views"].get(rootKey)!.context.agentsById.get(agent.id)!.snapshot;
+  const ref = f.paseo.agents.ref.bind(f.paseo.agents);
+  const resident = ref(agent.id);
+  const refresh = t.mock.method(resident, "refresh");
+  t.mock.method(f.paseo.agents, "ref", (id: string) => id === agent.id ? resident : ref(id));
+
+  // The command exits without a turn or another directory scan.
+  agent.backgroundWork = { count: 0, runningCount: 0 };
+  assert.equal(cached.backgroundWork?.runningCount, 1);
+  t.mock.timers.tick(180_000);
+  await f.runtime.flush();
+  assert.ok(refresh.mock.callCount() > 0);
+  assert.equal(f.state().stallState?.reminderCount, 1);
+  assert.ok(f.state().journal?.events.some(event => event.kind === "peer_wake" && event.wakeReason === "stall" &&
+    event.targetAgentId === f.root.id && event.taskId === "review" && event.summary === "dispatch_ready"));
+});
+
 test("Stall reminds the Commander when both residents are waiting after the limit drops to one", async t => {
   const f = await fixture(t);
   f.settings.swarmMode.targetConcurrency = 2;
